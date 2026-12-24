@@ -1,10 +1,10 @@
-import { baseType, DIALECTS, isMy, isPg, kindOfType, literal, prettyRef, qualify, quoteId } from '../shared/dialects.ts'
+import { baseType, DIALECTS, isMy, isPg, kindOfType, literal, prettyId, prettyRef, qualify, quoteId } from '../shared/dialects.ts'
 import { createFormatter } from '../shared/formats.ts'
 import { splitStatements } from '../shared/split.ts'
 import { addForeignKeys, createTable, exactColumn, indexDdl } from '../shared/sqlgen.ts'
 import type { ColumnInfo, DataSource, DbKind, ForeignKeyInfo, ObjInfo, TableInfo } from '../shared/types.ts'
 import { aliasType, DbError, type Connection, type Driver, query, tryQuery } from './drivers/base.ts'
-import { type Out, quiet } from './transfer.ts'
+import { quiet } from './transfer.ts'
 
 /** `ddl` writes statements that make the tables where there are none. `empty` is for tables that are there: their rows are replaced, and nothing else about them. No dump ever drops anything. */
 interface DumpOptions {
@@ -12,6 +12,8 @@ interface DumpOptions {
   data: boolean
   empty: boolean
 }
+/** A file, or a database that runs it as it comes. */
+type Target = { write(text: string): Promise<void> }
 type Row = Record<string, any>
 type Code = { name: string; kind: ObjInfo['kind']; text: string }
 
@@ -168,7 +170,7 @@ class Dump {
     private readonly driver: Driver,
     source: DataSource,
     private readonly schema: string,
-    private readonly out: Out,
+    private readonly out: Target,
     private readonly progress: (s: string) => void
   ) {
     this.kind = source.kind
@@ -385,27 +387,31 @@ class Dump {
       // Columns this account may not read are not even listed; this asks for them.
       if (isMy(kind)) await conn.run(`SELECT * FROM ${at} LIMIT 0`, quiet)
       await conn
-        .run(`SELECT ${cols.map(pick).join(', ')} FROM ${this.own ? 'ONLY ' : ''}${at}`, {
-          columns: (c) => {
-            f = createFormatter({
-              format: 'sql-insert',
-              columns: c.map((x, i) => ({
-                ...x,
-                type: baseType(cols[i]!),
-                kind: shape(cols[i]!) ? 'binary' : kindOfType(baseType(cols[i]!))
-              })),
-              sql: { kind, file: true, table: t, ref: { schema: this.schema, name: t.name, kind: 'table' } }
-            })
+        .run(
+          `SELECT ${cols.map(pick).join(', ')} FROM ${this.own ? 'ONLY ' : ''}${at}`,
+          {
+            columns: (c) => {
+              f = createFormatter({
+                format: 'sql-insert',
+                columns: c.map((x, i) => ({
+                  ...x,
+                  type: baseType(cols[i]!),
+                  kind: shape(cols[i]!) ? 'binary' : kindOfType(baseType(cols[i]!))
+                })),
+                sql: { kind, file: true, table: t, ref: { schema: this.schema, name: t.name, kind: 'table' } }
+              })
+            },
+            rows: async (r) => {
+              let s = ''
+              for (const x of r) s += f!.row(x)
+              await out.write(s)
+              rows += r.length
+              this.progress(`${t.name}: ${rows}`)
+              return true
+            }
           },
-          rows: async (r) => {
-            let s = ''
-            for (const x of r) s += f!.row(x)
-            await out.write(s)
-            rows += r.length
-            this.progress(`${t.name}: ${rows}`)
-            return true
-          }
-        })
+          { written: true }
+        )
         .catch((e: Error) => {
           if (this.own && /row-level security/i.test(e.message)) this.hidden(t.name, 'row-level security hides rows from this account')
           throw e
@@ -722,12 +728,13 @@ END;
     const objects = (await driver.objects(conn, schema)).filter(
       (x) => !names || (x.kind === 'trigger' && x.detail !== undefined && has.has(x.detail))
     )
+    // CockroachDB names the database too, which may be another one where this runs.
+    const db = crdb ? `${prettyId(kind, (await this.rows('SELECT current_database() AS d'))[0]!['d'])}.${prettyId(kind, schema)}.` : ''
     // An object that is there already is an error, not something to replace.
     const text = async (x: ObjInfo) => {
       try {
-        return (
-          (await driver.ddl?.(conn, { ...x, schema }))?.trim().replace(/^CREATE OR REPLACE /, isMy(kind) || crdb ? '$&' : 'CREATE ') ?? ''
-        )
+        const d = (await driver.ddl?.(conn, { ...x, schema }))?.trim() ?? ''
+        return isMy(kind) ? d : (crdb ? d.replaceAll(db, `${prettyId(kind, schema)}.`) : d).replace(/^CREATE OR REPLACE /, 'CREATE ')
       } catch (e) {
         return `-- ${x.name}: ${(e as Error).message.replace(/\s+/g, ' ')}`
       }
@@ -1025,7 +1032,7 @@ export async function dump(
   schema: string,
   tables: string[] | undefined,
   o: DumpOptions,
-  out: Out,
+  out: Target,
   progress: (s: string) => void
 ): Promise<void> {
   if (o.empty && (o.ddl || !o.data)) throw new DbError('Emptying the tables first goes with their rows only, not with their structure')

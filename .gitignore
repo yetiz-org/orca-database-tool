@@ -6,8 +6,8 @@
 .orca-preparing
 tmp/
 
-# Workbench files the plugin creates in a workspace (they hold SQL drafts)
-.orca-db/
+# Workbench files (they hold SQL drafts)
+*.orcadb
 
 # Dependencies and test caches; dist is what Orca loads, so it is committed
 node_modules/

@@ -388,6 +388,70 @@ for (const [name, c] of Object.entries(CASES))
       await h.service.stop()
     }
   })
+for (const [name, c] of Object.entries(CASES))
+  test(`${name}: a file runs, and a schema is copied with all there is in it`, async () => {
+    const h = await connect(c.src, c.pw),
+      my = /MySQL|MariaDB/.test(name),
+      drop = my ? 'drop database if exists dm_c' : 'drop schema if exists dm_c cascade',
+      see = async (o: { catalog?: string; schema?: string } = {}) => {
+        const out: unknown[] = []
+        for (const q of c.seen) {
+          const s = await h.run(o.schema ? q.replaceAll(c.a, o.schema) : q, o.catalog ? { catalog: o.catalog, session: 'other' } : {}),
+            l = s.statements[0]!
+          assert.equal(l.error, undefined, q)
+          out.push((await h.m['result.page']({ id: l.result!.id, offset: 0, limit: 500 })).rows)
+        }
+        // CockroachDB shows the database in the text of a view.
+        if (o.catalog) return JSON.parse(JSON.stringify(out).replaceAll(`${o.catalog}.`, 'defaultdb.'))
+        return o.schema ? JSON.parse(JSON.stringify(out).replaceAll(o.schema, c.a)) : out
+      },
+      copy = async (to: { catalog?: string; schema: string }, o: { make?: boolean; data?: boolean; tables?: string[] } = {}) => {
+        const s = await h.wait(
+          await h.m['copy.schema']({ from: { ds: h.ds, schema: c.a }, to: { ds: h.ds, ...to }, make: false, data: true, ...o })
+        )
+        return s.error ?? (s.value as { tables: number; left: string[]; failed: string[] })
+      }
+    try {
+      for (const x of [...c.clean, drop]) await h.run(x)
+      await all(h, c.make)
+      const made = await see()
+      // The file is taken in pieces, as the window sends it.
+      const sql = Buffer.from(await dump(h, c.a, undefined, false))
+      await all(h, c.empty)
+      let file: string | undefined
+      for (let i = 0; i < sql.length; i += 1000)
+        file = await h.m['file.put']({ ...(file ? { id: file } : {}), data: sql.subarray(i, i + 1000).toString('base64') })
+      const ran = await h.wait(await h.m['script.start']({ ds: h.ds, file: file! }))
+      assert.equal(ran.error, undefined)
+      assert.deepEqual((ran.value as any).failed, [])
+      assert.deepEqual(await see(), made, 'from the file')
+      assert.match(String(await copy({ schema: c.a })), /^Already in .*Nothing was copied\.$/)
+      if (my || name === 'PostgreSQL') {
+        assert.deepEqual(await copy({ schema: 'dm_c' }, { make: true }), { tables: my ? 2 : 4, left: [], failed: [] })
+        assert.deepEqual(await see({ schema: 'dm_c' }), made, 'under another name')
+        assert.match(String(await copy({ schema: 'dm_c' }, { make: true })), /exists/)
+        await h.run(drop)
+        assert.deepEqual(await copy({ schema: 'dm_c' }, { make: true, data: false }), { tables: my ? 2 : 4, left: [], failed: [] })
+        assert.deepEqual(await h.rows('select * from dm_c.p'), [])
+      }
+      if (/PostgreSQL|SQL Server|Cockroach/.test(name)) {
+        await h.run('drop database if exists dm_o')
+        await all(h, ['create database dm_o'])
+        const r = await copy({ catalog: 'dm_o', schema: c.a }, { make: true })
+        assert.ok(typeof r === 'object', String(r))
+        // Roles belong to one database of SQL Server.
+        assert.equal(r.failed.length, name === 'SQL Server' ? 4 : 0, r.failed.join('\n'))
+        const there = await see({ catalog: 'dm_o' })
+        if (name === 'SQL Server') there[1] = made[1]
+        assert.deepEqual(there, made, 'in another database')
+      }
+      assert.deepEqual(await see(), made, 'the first one is as it was')
+    } finally {
+      await h.m['ds.disconnect']({ id: h.ds, force: true })
+      for (const x of [...c.clean, drop, 'drop database if exists dm_o']) await h.run(x)
+      await h.service.stop()
+    }
+  })
 test('triggers that cannot be switched off keep a dump from replacing rows', async () => {
   for (const [src, mk, S, pw] of [
     [

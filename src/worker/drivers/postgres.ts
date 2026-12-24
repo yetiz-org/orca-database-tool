@@ -40,6 +40,7 @@ class PgConnection implements Connection {
   open = true
   private types = new Map<number, string>()
   private notices: string[] = []
+  private tx = false
   private constructor(
     readonly client: InstanceType<typeof Client>,
     private readonly config: { host: string; port: number }
@@ -68,6 +69,10 @@ class PgConnection implements Connection {
     })
     client.on('notice', (n) => {
       if (n.message && c.notices.length < 200) c.notices.push(`${n.severity ?? 'NOTICE'}: ${n.message}`)
+    })
+    // After every statement the server says whether a transaction is open.
+    ;(client as any).connection.on('readyForQuery', (m: { status: string }) => {
+      c.tx = m.status !== 'I'
     })
     await client.connect().catch((e: Error) => {
       // A login that failed half way would otherwise stay open until the server gives up on it.
@@ -113,8 +118,11 @@ class PgConnection implements Connection {
     // commit, or the end of the connection.
     const breaker = new Breaker(),
       wire = (this.client as any).connection as NodeJS.EventEmitter
-    const late = (e: Error) => {
-        if ((cursor as any).state === 'done') breaker.trip(e)
+    const late = (e: Error & { severity?: string }) => {
+        if ((cursor as any).state !== 'done') return
+        // Whether the transaction is over comes after its error, unless the connection is.
+        if (/^(FATAL|PANIC)$/.test(e.severity ?? '')) breaker.trip(e)
+        else wire.once('readyForQuery', () => breaker.trip(e))
       },
       lost = () => {
         this.open = false
@@ -196,6 +204,9 @@ class PgConnection implements Connection {
   async close(): Promise<void> {
     this.open = false
     await this.client.end().catch(() => {})
+  }
+  inTx(): boolean {
+    return this.tx
   }
   async begin(isolation?: string): Promise<void> {
     await this.client.query(`BEGIN${isolation ? ` ISOLATION LEVEL ${isolation}` : ''}`)

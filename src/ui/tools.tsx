@@ -19,12 +19,14 @@ export function Pick({
   label,
   v,
   set,
-  accept = (s) => DIALECTS[s.kind].editStructure
+  accept = (s) => DIALECTS[s.kind].editStructure,
+  noSchema
 }: {
   label: string
   v: Side
   set: (s: Side) => void
   accept?: (s: DataSource) => boolean
+  noSchema?: boolean
 }) {
   const list = useCell(sources).filter(accept),
     [cats, setCats] = useState<string[]>([]),
@@ -72,7 +74,7 @@ export function Pick({
           ))}
         </select>
       )}
-      {schemas.length > 0 && (
+      {schemas.length > 0 && !noSchema && (
         <select class="sel" aria-label="Schema" value={v.schema} onChange={(e) => set({ ...v, schema: e.currentTarget.value })}>
           {schemas.map((s) => (
             <option key={s}>{s}</option>

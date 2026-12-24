@@ -1,4 +1,4 @@
-import type { Cell, DbKind, ValueKind } from './types.ts'
+import type { Cell, DbKind, ValueKind, Written } from './types.ts'
 
 interface Dialect {
   kind: DbKind
@@ -386,8 +386,9 @@ function partiql(v: any): string {
     .join(', ')}}`
 }
 
-export function literal(kind: DbKind, value: Cell, type?: string, valueKind?: ValueKind): string {
+export function literal(kind: DbKind, value: Cell | Written, type?: string, valueKind?: ValueKind): string {
   if (value === null) return 'NULL'
+  if (typeof value === 'object') return value.sql
   if (typeof value === 'boolean')
     return kind === 'sqlserver' || kind === 'oracle' || kind === 'sqlite' ? (value ? '1' : '0') : value ? 'TRUE' : 'FALSE'
   // A plain number is a NUMBER to Oracle, which ends at 1e126.

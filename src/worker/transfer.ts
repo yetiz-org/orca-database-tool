@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { createWriteStream, existsSync, type WriteStream } from 'node:fs'
-import { copyFile, mkdtemp, open, rm, stat } from 'node:fs/promises'
+import { appendFile, copyFile, mkdtemp, open, rm, stat } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { baseType, isCql, isMy, isPg, kindOfType, literal, qualify, quoteId } from '../shared/dialects.ts'
@@ -27,7 +27,10 @@ export class Files {
     this.map.set(id, { path, name, timer })
     return { id, path }
   }
-  private at(id: string) {
+  async append(id: string, data: Uint8Array): Promise<void> {
+    await appendFile(this.at(id).path, data, { mode: 0o600 })
+  }
+  at(id: string) {
     const f = this.map.get(id)
     if (!f) throw new DbError('This export has expired; run it again')
     return f

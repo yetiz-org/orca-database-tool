@@ -23,7 +23,18 @@ const EXT: Record<ExportFormat, [string, string, string]> = {
 const STARTER = { ext: 'txt', head: '', row: '${#}. …', between: '\\n', foot: '\\n' }
 type Saved = typeof STARTER
 type From = Parameters<typeof startExport>[0]['from']
-const startExport = (p: Parameters<import('../worker/service.ts').Methods['export.start']>[0]) => call('export.start', p)
+export const startExport = (p: Parameters<import('../worker/service.ts').Methods['export.start']>[0]) => call('export.start', p)
+export async function readBack(f: { file: string; size: number }): Promise<ArrayBuffer> {
+  const out = new Uint8Array(f.size)
+  for (let at = 0; at < f.size;) {
+    const r = await call('file.read', { id: f.file, offset: at, length: 600000 })
+    const s = atob(r.data)
+    for (let i = 0; i < s.length; i++) out[at + i] = s.charCodeAt(i)
+    at += s.length
+    if (!s.length) break
+  }
+  return out.buffer
+}
 /** Orca's save dialog takes at most 64 MiB. */
 const SAVE_MAX = 60 * 1048576
 
@@ -86,22 +97,11 @@ function Export({ o: { ds, from: from0, name, ref, key, title }, close }: { o: E
       setState({ error: (e as Error).message })
     }
   }
-  const read = async (f: { file: string; size: number }): Promise<ArrayBuffer> => {
-    const out = new Uint8Array(f.size)
-    for (let at = 0; at < f.size;) {
-      const r = await call('file.read', { id: f.file, offset: at, length: 600000 })
-      const s = atob(r.data)
-      for (let i = 0; i < s.length; i++) out[at + i] = s.charCodeAt(i)
-      at += s.length
-      if (!s.length) break
-    }
-    return out.buffer
-  }
   // The file is read before the button is offered: the save dialog opens only straight from a press.
   const [data, setData] = useState<ArrayBuffer>()
   useEffect(() => {
     const f = state.file
-    if (f && host.files && f.size <= SAVE_MAX) read(f).then(setData, failed)
+    if (f && host.files && f.size <= SAVE_MAX) readBack(f).then(setData, failed)
   }, [state.file])
   const save = async () => {
     try {

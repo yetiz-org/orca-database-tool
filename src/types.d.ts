@@ -22,7 +22,8 @@ declare module 'orca/worker' {
       ): Promise<{
         workspaces: { id: string; name: string; path: string; hostId: string | null; project?: string | null; projectId?: string | null }[]
       }>
-      call(method: 'workspace.readContext'): Promise<{ workspaceId?: string } | null>
+      call(method: 'workspace.readContext'): Promise<{ workspaceId?: string; displayName: string } | null>
+      call(method: 'project.list'): Promise<{ projects: { id: string; name: string }[] }>
       call(method: 'statusBar.update', params: { id: string; text: string; tone: string }): Promise<unknown>
       call(method: 'editor.open', params: { workspaceId: string; path: string }): Promise<unknown>
     }

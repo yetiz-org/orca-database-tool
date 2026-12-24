@@ -136,14 +136,19 @@ export function stripLeading(sql: string, family: Family): string {
   }
 }
 
-/** Splits a script into statements, keeping offsets into the source. */
-export function splitStatements(sql: string, kind: DbKind): Statement[] {
+/** Splits a script into statements, keeping offsets into the source. With `part`, `sql` is whole lines of a longer script: while there is more, the last statement is left out, and `part` says where that starts. */
+export function splitStatements(sql: string, kind: DbKind, part?: { delimiter: string; end: number; more: boolean }): Statement[] {
   const family = familyOf(kind)
+  if (part) part.end = sql.length
   if (family === 'redis') return splitLines(sql)
-  if (family === 'mssql') return splitGo(sql).flatMap((b) => splitBatch(sql, b))
+  if (family === 'mssql') {
+    const l = splitGo(sql)
+    if (part?.more) part.end = l.pop()!.start
+    return l.flatMap((b) => splitBatch(sql, b))
+  }
   const out: Statement[] = []
   let start = 0,
-    delimiter = ';',
+    delimiter = part?.delimiter ?? ';',
     i = 0,
     depth = 0
   let block = false // inside a body that owns its semicolons
@@ -228,7 +233,8 @@ export function splitStatements(sql: string, kind: DbKind): Statement[] {
     }
     i++
   }
-  push(sql.length, sql.length)
+  if (part?.more) Object.assign(part, { delimiter, end: start })
+  else push(sql.length, sql.length)
   return out
 }
 

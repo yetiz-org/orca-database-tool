@@ -36,16 +36,32 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       orca.host.call('statusBar.update', { id: 'connections', text, tone }).catch(() => {})
     },
     async workspaces() {
-      const [all, now] = await Promise.all([orca.host.call('workspace.list'), orca.host.call('workspace.readContext')])
-      return all.workspaces.map((w) => ({
+      const [all, now] = await Promise.all([
+          orca.host.call('workspace.list').then(
+            (r) => r.workspaces,
+            () => []
+          ),
+          orca.host.call('workspace.readContext')
+        ]),
+        id = now?.workspaceId
+      const list = all.map((w) => ({
         id: w.id,
         path: w.path,
         name: w.name,
         local: !w.hostId || w.hostId === 'local',
         // Without an identity of its own, the workspace in focus is named by project and path.
-        focused: !!now?.workspaceId && [w.id, `${w.projectId}::${w.path}`].includes(now.workspaceId),
-        project: projectOf(w)
+        focused: !!id && [w.id, `${w.projectId}::${w.path}`].includes(id),
+        project: projectOf(w) as Project | undefined
       }))
+      if (!id || list.some((w) => w.focused)) return list
+      // Orca never lists a workspace of a paired server, but names it by project and path as well.
+      const [, projectId, path = ''] = /^([^:]+)::(.+?)(?:::workspace:[0-9a-f-]{36})?$/.exec(id) ?? [],
+        at = { id, path, name: now.displayName, local: false, focused: true }
+      if (!projectId) return [...list, { ...at, project: undefined }]
+      const known =
+        all.find((w) => w.projectId === projectId)?.project ||
+        (await orca.host.call('project.list').catch(() => undefined))?.projects.find((x) => x.id === projectId)?.name
+      return [...list, { ...at, project: { key: projectId, name: known || path.split(/[\\/]/).filter(Boolean).at(-1) || now.displayName } }]
     },
     openFile: async (workspaceId, path) => {
       await orca.host.call('editor.open', { workspaceId, path })
@@ -75,10 +91,7 @@ export function projectOf(w: {
   project?: string | null
   projectId?: string | null
 }): Project {
-  const on = w.hostId ?? 'local'
-  return w.projectId
-    ? { key: `${on}|${w.projectId}`, name: w.project || w.name }
-    : { key: `${on}|path:${w.path}`, name: w.project || w.name }
+  return { key: w.projectId || `${w.hostId ?? 'local'}|path:${w.path}`, name: w.project || w.name }
 }
 export async function deactivate(): Promise<void> {
   await service?.stop()

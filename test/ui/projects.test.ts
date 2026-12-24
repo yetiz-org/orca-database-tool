@@ -97,6 +97,21 @@ describe('each project has its own connections', { concurrency: false }, () => {
     await h.show(p, 'w1')
     await shown('shop')
   })
+  test('a workspace of a paired server has its project too, though Orca never lists it', async () => {
+    const was = (await names()).sort()
+    await h.show(p, 'w3', { nameless: true, paired: true })
+    // Its folder gives the name, as nothing else does.
+    await p.locator('.proj', { hasText: 'w3' }).waitFor()
+    assert.deepEqual((await names()).sort(), ['舊連線', '部落格庫'].sort())
+    // Not even the project is told: then nothing of the others is shown.
+    await h.show(p, 'w3', { paired: true })
+    await p.locator('.proj').waitFor({ state: 'detached' })
+    await p.waitForTimeout(300)
+    assert.deepEqual(await names(), ['舊連線'])
+    await h.show(p, 'w1')
+    await p.locator('.proj', { hasText: 'shop' }).waitFor()
+    assert.deepEqual((await names()).sort(), was)
+  })
   test('tabs stay with their project, and keep what was typed', async () => {
     await node('商店庫').click({ button: 'right' })
     await menu('新增主控台').click()

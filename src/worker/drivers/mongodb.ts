@@ -567,6 +567,37 @@ export const mongodb: Driver = {
       ...(ref.kind === 'view' ? { readOnlyReason: 'view' } : {})
     }
   },
+  async copy(from, ref, to, target, where, step) {
+    const docs = (from as MongoConnection).client
+        .db(ref.schema)
+        .collection(ref.name)
+        .find(where?.trim() ? (parseValue(where) as Document) : {}, {
+          promoteLongs: false,
+          promoteValues: false,
+          bsonRegExp: true,
+          batchSize: 1000
+        }),
+      into = (to as MongoConnection).client.db(target.schema).collection(target.name)
+    let part: Document[] = [],
+      n = 0
+    const flush = async () => {
+      if (!part.length) return
+      try {
+        await into.insertMany(part)
+      } catch (e: any) {
+        throw new DbError(e.message, { code: String(e.code ?? ''), saved: n + (e.insertedCount ?? 0) })
+      }
+      step((n += part.length))
+      part = []
+    }
+    for await (const d of docs) {
+      part.push(d)
+      // At the end of what the server sent at once, which is never much.
+      if (!docs.bufferedCount()) await flush()
+    }
+    await flush()
+    return n
+  },
   async applyChanges(c, ref, changes: RowChange[], dryRun) {
     const m = c as MongoConnection,
       coll = m.client.db(ref.schema).collection(ref.name),

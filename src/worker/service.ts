@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto'
 import { createReadStream, existsSync } from 'node:fs'
-import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { baseType, DIALECTS, isCql, isMy, isPg, kindOfType, literal, qualify, quoteId } from '../shared/dialects.ts'
 import { classify, codeOnly, familyOf, hasComment, stripLeading } from '../shared/split.ts'
-import { changeSql, createTable, mongoColl, selectPage, truncateTable } from '../shared/sqlgen.ts'
+import { changeSql, createSchema, createTable, mongoColl, selectPage, truncateTable, wholeCopy } from '../shared/sqlgen.ts'
 import {
+  bareKey,
   type Cell,
   type Column,
   type ColumnInfo,
@@ -50,7 +51,9 @@ import {
   translateTable
 } from './transfer.ts'
 import { dump } from './dump.ts'
+import { fromBytes, moved, Script, unowned, utf8 } from './script.ts'
 
+type Side = Awaited<ReturnType<typeof openConnection>> & { source: DataSource }
 /** What the service needs from Orca; tests pass their own. */
 export interface Host {
   storage: { get(key: string): Promise<unknown>; set(key: string, value: any): Promise<void>; delete(key: string): Promise<void> }
@@ -62,7 +65,16 @@ export interface Host {
   }
   post(event: string, payload: any): void
   status(text: string, tone: 'neutral' | 'warning'): void
-  workspaces(): Promise<{ id: string; path: string; name: string; local: boolean; focused: boolean; project: Project }[]>
+  workspaces(): Promise<
+    {
+      id: string
+      path: string
+      name: string
+      local: boolean
+      focused: boolean
+      /** Left out when Orca does not tell. */ project?: Project | undefined
+    }[]
+  >
   /** `path` is relative to the workspace. */
   openFile(workspaceId: string, path: string): Promise<void>
 }
@@ -121,7 +133,10 @@ export class Service {
   async start(): Promise<void> {
     // Version 0.1.0 kept one project for each source.
     const saved = (await this.host.storage.get('dataSources')) as (DataSource & { project?: Project })[] | null
-    this.sources = (saved ?? []).map(({ project, ...s }) => (project ? { ...s, projects: [project] } : s))
+    this.sources = (saved ?? []).map(({ project, ...s }) => {
+      const l = project ? [project] : s.projects
+      return l ? { ...s, projects: [...new Map(l.map((p) => [bareKey(p.key), { ...p, key: bareKey(p.key) }])).values()] } : s
+    })
     this.history = ((await this.host.storage.get('history')) as HistoryItem[] | null) ?? []
     this.announce()
   }
@@ -189,7 +204,9 @@ export class Service {
         sources: this.sources,
         /** The one the window is looking at, or null when it shows none. */
         project: shown?.project ?? null,
-        projects: [...new Map(spaces.map((x) => [x.project.key, x.project])).values()],
+        /** It shows one, but Orca does not tell whose. */
+        unknown: shown ? !shown.project : !!workspaceId,
+        projects: [...new Map(spaces.flatMap((x) => (x.project ? [[x.project.key, x.project]] : []))).values()],
         secrets: await this.host.secrets.available(),
         ...this.sessions.stats()
       }
@@ -230,6 +247,17 @@ export class Service {
       this.host.post('sources', {})
       return s
     },
+    /** Puts a data source right before or after another one in the list. */
+    'ds.place': async (p: { id: string; to: string; after: boolean }) => {
+      const s = this.source(p.id),
+        l = this.sources.filter((x) => x !== s),
+        i = l.findIndex((x) => x.id === p.to)
+      if (i < 0) return
+      l.splice(i + (p.after ? 1 : 0), 0, s)
+      this.sources = l
+      await this.saveSources()
+      this.host.post('sources', {})
+    },
     'ds.delete': async (p: { id: string }) => {
       this.sessions.closeWhere((d) => d === p.id)
       this.sources = this.sources.filter((x) => x.id !== p.id)
@@ -244,7 +272,8 @@ export class Service {
     },
     /** Every database this account can see. */
     'ds.databases': (p: { source: DataSource; secrets?: Secrets }) => this.probe(p, (c, d) => (d.catalogs ?? d.schemas)(c)),
-    'ds.disconnect': async (p: { id: string }) => {
+    'ds.disconnect': async (p: { id: string; force?: boolean }) => {
+      if (!p.force && this.sessions.inTx(p.id)) throw new DbError('A transaction is still open', { code: 'IN_TX' })
       this.sessions.closeWhere((d) => d === p.id)
     },
     'ds.forgetHost': async (p: { host: string }) => {
@@ -255,7 +284,7 @@ export class Service {
     /** Reads .env files of local workspaces for connection URLs. Runs only when asked. */
     'ds.detect': async (p: { project?: string } = {}) => {
       const out: { source: Partial<DataSource>; password?: string; from: string }[] = []
-      for (const w of (await this.host.workspaces()).filter((x) => x.local && (!p.project || x.project.key === p.project))) {
+      for (const w of (await this.host.workspaces()).filter((x) => x.local && (!p.project || x.project?.key === p.project))) {
         const names = (await readdir(w.path).catch(() => [])).filter(
           (n) => /^\.env(\.|$)|^database\.url$/.test(n) && !/example|sample/.test(n)
         )
@@ -647,16 +676,21 @@ export class Service {
                   const writable = p.options.format.startsWith('sql-')
                     ? (table?.columns.filter((c) => c.generated).map((c) => c.name) ?? [])
                     : []
-                  if (!writable.length) await o.conn.run(sql, sink)
+                  const exact = { written: p.options.format.startsWith('sql-') }
+                  if (!writable.length) await o.conn.run(sql, sink, exact)
                   else {
                     let keep: number[] = []
-                    await o.conn.run(sql, {
-                      columns: (c) => {
-                        keep = c.map((_, i) => i).filter((i) => !writable.includes(c[i]!.name))
-                        sink.columns(keep.map((i) => c[i]!))
+                    await o.conn.run(
+                      sql,
+                      {
+                        columns: (c) => {
+                          keep = c.map((_, i) => i).filter((i) => !writable.includes(c[i]!.name))
+                          sink.columns(keep.map((i) => c[i]!))
+                        },
+                        rows: (r) => sink.rows(r.map((x) => keep.map((i) => x[i]!)))
                       },
-                      rows: (r) => sink.rows(r.map((x) => keep.map((i) => x[i]!)))
-                    })
+                      exact
+                    )
                   }
                 }
               } finally {
@@ -680,6 +714,60 @@ export class Service {
     'file.read': (p: { id: string; offset: number; length: number }) => this.files.read(p.id, p.offset, p.length),
     'file.downloads': (p: { id: string }) => this.files.toDownloads(p.id),
     'file.drop': (p: { id: string }) => this.files.drop(p.id),
+    /** Takes a file in pieces. */
+    'file.put': async (p: { id?: string; data: string }) => {
+      const id = p.id ?? (await this.files.create('')).id
+      await this.files.append(id, Buffer.from(p.data, 'base64'))
+      return id
+    },
+    /** Runs an SQL file on a connection of its own, so that nothing it sets stays. */
+    'script.start': async (p: { ds: string; catalog?: string; schema?: string; file: string; keepGoing?: boolean }) => {
+      const source = this.source(p.ds)
+      if (source.readOnly) throw new DbError('This data source is read-only', { code: 'READ_ONLY' })
+      let live: Connection | undefined
+      return this.job(
+        async (j) => {
+          try {
+            const { path } = this.files.at(p.file),
+              { size } = await stat(path),
+              o = await openConnection(source, await this.secretsOf(p.ds), p.catalog, this.sessions.tunnels)
+            live = o.conn
+            try {
+              if (p.schema && o.conn.use) await o.conn.use(p.schema)
+              let text: TextDecoder | undefined,
+                read = 0
+              const bytes = isMy(source.kind)
+              const script = new Script(o.conn, source.kind, {
+                ...(p.keepGoing ? { optional: /^/ } : {}),
+                ...(bytes ? { edit: (s) => (text ? s : fromBytes(s)) } : {}),
+                step: () => {
+                  this.progress(j, `${Math.floor((read / size) * 100)}% · ${script.statements}`)
+                  if (j.cancelled) throw new DbError('Cancelled')
+                }
+              })
+              for await (const b of createReadStream(path, { highWaterMark: 1 << 18 }) as AsyncIterable<Buffer>) {
+                const wide = b[0] === 0xff && b[1] === 0xfe
+                if (!read && (wide || !bytes)) text = new TextDecoder(wide ? 'utf-16le' : 'utf-8', { fatal: true })
+                read += b.length
+                await script.write(text ? utf8(text, b) : b.toString('latin1'))
+              }
+              await script.write(text ? utf8(text) : '')
+              await script.end()
+              return { statements: script.statements, failed: script.failed }
+            } finally {
+              this.forgetShapes(p.ds)
+              await o.conn.close()
+              o.release()
+            }
+          } finally {
+            await this.files.drop(p.file)
+          }
+        },
+        async () => {
+          await live?.cancel()
+        }
+      ).id
+    },
     'import.open': async (p: { ds: string; ref: ObjRef; columns: string[]; create?: TableInfo; truncate?: boolean }) => {
       const source = this.source(p.ds)
       if (source.readOnly) throw new DbError('This data source is read-only', { code: 'READ_ONLY' })
@@ -738,138 +826,91 @@ export class Service {
       return i.writer.written
     },
     'import.close': async (p: { id: string; commit: boolean }) => this.endImport(p.id, p.commit),
-    'copy.start': async (p: { from: { ds: string; ref: ObjRef; where?: string }; to: { ds: string; ref: ObjRef }; create: boolean }) => {
-      const a = this.source(p.from.ds),
-        b = this.source(p.to.ds)
-      if (b.readOnly) throw new DbError('The target data source is read-only', { code: 'READ_ONLY' })
-      const live: Connection[] = []
-      return this.job(
-        async (j) => {
-          const src = await openConnection(a, await this.secretsOf(a.id), p.from.ref.catalog, this.sessions.tunnels)
-          live.push(src.conn)
-          try {
-            const table = (await src.driver.describe(src.conn, p.from.ref.schema ?? '', p.from.ref.name))[0]
-            if (!table) throw new DbError(`${p.from.ref.name} was not found`)
-            const dst = await openConnection(b, await this.secretsOf(b.id), p.to.ref.catalog, this.sessions.tunnels)
-            live.push(dst.conn)
-            let tx = false,
-              made = false
-            try {
-              if (isMy(a.kind) && isMy(b.kind)) await oneZone(src.conn, dst.conn, !!p.from.where)
-              const target = translateTable(table, a.kind, b.kind, p.to.ref)
-              // Without it the text would get the code page the other database happens to use.
-              if (p.create && a.kind === 'sqlserver' && b.kind === 'sqlserver') {
-                const l = await collations(src.conn, p.from.ref)
-                for (const [i, c] of target.columns.entries()) target.columns[i] = await settle(dst.conn, c, l.get(c.name))
-              }
-              if (p.create && DIALECTS[b.kind].editStructure)
-                for (const s of createTable(b.kind, target)) {
-                  await dst.conn.run(s, quiet)
-                  made = true
-                }
-              const info = p.create ? target : (await dst.driver.describe(dst.conn, p.to.ref.schema ?? '', p.to.ref.name))[0]
-              tx = hasTx(b) && !!dst.conn.begin
-              if (tx) await dst.conn.begin!()
-              // DynamoDB fixes the types of its keys only.
-              const fixed = (c: ColumnInfo) => !c.generated && (b.kind !== 'dynamodb' || info?.primaryKey?.columns.includes(c.name))
-              const types = new Map((info?.columns ?? []).filter(fixed).map((c) => [c.name, baseType(c)]))
-              // The driver of SQL Server gives decimals as text, so the table itself is asked.
-              const given = new Map(src.driver.browse ? [] : table.columns.map((c) => [c.name, baseType(c)]))
-              const typeOf = (c: Column) => {
-                const type = types.get(c.name) ?? given.get(c.name) ?? c.type,
-                  parts = type.split(' | ')
-                // Only DynamoDB marks the text in a column of several types that could be taken for something else.
-                if (b.kind !== 'dynamodb' || a.kind === 'dynamodb') return type
-                return parts.every((x) => kindOfType(x) === kindOfType(parts[0]!)) ? parts[0]! : 'text'
-              }
-              let writer: RowWriter | undefined,
-                earlier = 0,
-                keep: number[] = [],
-                fit: ReturnType<typeof fitTimes>
-              const put = async (columns: Column[], rows: Cell[][]) => {
-                if (!writer) {
-                  // Without a fixed structure, the target's columns are only those of a few of its rows.
-                  const any = !types.size || !DIALECTS[b.kind].editStructure
-                  keep = columns.map((_, i) => i).filter((i) => any || types.has(columns[i]!.name))
-                  writer = new RowWriter(
-                    dst.conn,
-                    dst.driver,
-                    b.kind,
-                    p.to.ref,
-                    keep.map((i) => {
-                      const c = columns[i]!,
-                        type = typeOf(c)
-                      return { name: c.name, type, kind: kindOfType(type) }
-                    }),
-                    info
-                  )
-                  fit = fitTimes(
-                    a.kind,
-                    b.kind,
-                    keep.map((i) => typeOf(columns[i]!))
-                  )
-                }
-                if (rows.length) await writer.write(rows.map((r) => fit(keep.map((i) => r[i]!))))
-                this.progress(j, String(earlier + writer.written))
-                if (j.cancelled) throw new DbError('Cancelled')
-              }
-              if (src.driver.browse)
-                for (let offset = 0, more = true; more; offset += 1000) {
-                  const r = await src.driver.browse(src.conn, p.from.ref, {
-                    offset,
-                    limit: 1000,
-                    ...(p.from.where ? { where: p.from.where } : {})
-                  })
-                  earlier += writer?.written ?? 0
-                  writer = undefined
-                  await put(r.columns, r.rows)
-                  more = r.hasMore && r.rows.length > 0
-                }
-              else {
-                let columns: Column[] = []
-                await src.conn.run(exportSelect(a, table, p.from), {
-                  columns: (c) => {
-                    columns = c
-                  },
-                  rows: async (r) => {
-                    await put(columns, r)
-                    return true
-                  }
-                })
-              }
-              await writer?.finish()
-              if (tx) {
-                await dst.conn.commit!()
-                tx = false
-              }
-              made = false
-              // Oracle's sequence does not follow the rows, and moving it would commit them.
-              const id = b.kind === 'oracle' && p.create && writer?.written ? info?.columns.find((c) => c.auto) : undefined
-              if (id)
-                await dst.conn.run(
-                  `ALTER TABLE ${qualify(b.kind, p.to.ref)} MODIFY (${quoteId(b.kind, id.name)} GENERATED BY DEFAULT AS IDENTITY (START WITH LIMIT VALUE))`,
-                  quiet
-                )
-              return { rows: earlier + (writer?.written ?? 0) }
-            } catch (e) {
-              if (tx) await dst.conn.rollback!().catch(() => {})
-              // The table was made for this copy; left behind, it would stop the next try.
-              if (made) await dst.conn.run(`DROP TABLE ${qualify(b.kind, p.to.ref)}`, quiet).catch(() => {})
-              throw e
-            } finally {
-              await dst.conn.close()
-              dst.release()
-            }
-          } finally {
-            await src.conn.close()
-            src.release()
+    'copy.start': async (p: { from: { ds: string; ref: ObjRef; where?: string }; to: { ds: string; ref: ObjRef }; create: boolean }) =>
+      this.between(p.from.ds, p.from.ref.catalog, p.to.ds, p.to.ref.catalog, async (j, src, dst) => ({
+        rows: await this.copyTable(src, dst, p.from, p.to.ref, p.create, (n) => {
+          this.progress(j, String(n))
+          if (j.cancelled) throw new DbError('Cancelled')
+        })
+      })),
+    /** Tables that are there already are left alone: then nothing is copied at all. */
+    'copy.schema': async (p: {
+      from: { ds: string; catalog?: string; schema: string }
+      to: { ds: string; catalog?: string; schema: string }
+      /** All of them, and everything else in the schema, when left out. */
+      tables?: string[]
+      make: boolean
+      data: boolean
+    }) =>
+      this.between(p.from.ds, p.from.catalog, p.to.ds, p.to.catalog, async (j, src, dst) => {
+        const a = src.source.kind,
+          b = dst.source.kind,
+          { schema } = p.to,
+          step = (s: string) => {
+            this.progress(j, s)
+            if (j.cancelled) throw new DbError('Cancelled')
           }
-        },
-        async () => {
-          await Promise.all(live.map((c) => c.cancel().catch(() => {})))
+        const every = await src.driver.objects(src.conn, p.from.schema),
+          rows = every.filter((x) => x.kind === 'table' || x.kind === 'collection'),
+          names = p.tables ?? rows.map((x) => x.name)
+        if (p.make) {
+          const sql = createSchema(b, schema)
+          if (!sql) throw new DbError(`${DIALECTS[b].label} cannot make a schema from a name alone`)
+          const set =
+            a === b && isMy(a)
+              ? await query(
+                  src.conn,
+                  'SELECT default_character_set_name AS s, default_collation_name AS c FROM information_schema.schemata WHERE schema_name = ?',
+                  [p.from.schema]
+                )
+              : []
+          await dst.conn.run(set[0] ? `${sql} CHARACTER SET ${set[0]['s']} COLLATE ${set[0]['c']}` : sql, quiet)
+        } else {
+          const there = new Set((await dst.driver.objects(dst.conn, schema)).map((x) => x.name.toLowerCase())),
+            both = names.filter((n) => there.has(n.toLowerCase()))
+          if (both.length)
+            throw new DbError(
+              `Already in ${schema || dst.source.name}: ${both.slice(0, 5).join(', ')}${both.length > 5 ? ` (+${both.length - 5})` : ''}. Nothing was copied.`,
+              { code: 'EXISTS' }
+            )
         }
-      ).id
-    },
+        if (wholeCopy(a, b, p.from.schema, schema)) {
+          const script = new Script(dst.conn, b, {
+            edit: (s) => moved(unowned(s, b), b, p.from.schema, schema),
+            // An account or a role of the one server need not be known to the other.
+            optional: /^(GRANT|DENY|CREATE POLICY)\b/
+          })
+          try {
+            await dump(src.conn, src.driver, src.source, p.from.schema, p.tables, { ddl: true, data: p.data, empty: false }, script, step)
+            await script.end()
+          } catch (e: any) {
+            if (/^(postgres|greenplum|sqlserver|sqlite)$/.test(b)) throw e
+            throw new DbError(`${e.message}\nWhat was copied before this stays.`, { code: e.code })
+          }
+          return { tables: names.length, left: [], failed: script.failed }
+        }
+        const kind = b === 'mongodb' || b === 'couchbase' ? 'collection' : 'table'
+        for (const [i, name] of names.entries()) {
+          const at = `${i + 1}/${names.length} ${name}`
+          try {
+            await this.copyTable(
+              src,
+              dst,
+              { ref: { schema: p.from.schema, name, kind: rows.find((x) => x.name === name)?.kind ?? 'table' }, rows: p.data },
+              { ...(schema ? { schema } : {}), name, kind },
+              true,
+              (n) => step(`${at}: ${n}`)
+            )
+          } catch (e: any) {
+            throw new DbError(`${name}: ${e.message}${i ? `\nThe ${i} tables before it were copied and stay.` : ''}`, { code: e.code })
+          }
+        }
+        return {
+          tables: names.length,
+          left: p.tables ? [] : every.filter((x) => !rows.includes(x) && x.kind !== 'sequence').map((x) => x.name),
+          failed: []
+        }
+      }),
     /** Where a name is used: foreign keys, and the source text of views, routines and triggers. */
     'usages.start': async (p: { ds: string; catalog?: string; schema: string; name: string }) => {
       const s = this.source(p.ds)
@@ -1093,13 +1134,17 @@ export class Service {
       const w = (await this.host.workspaces()).find((x) => x.focused)
       if (!w) return { opened: false, reason: 'no-workspace' }
       if (!w.local || !existsSync(w.path)) return { opened: false, reason: 'remote' }
-      const dir = join(w.path, '.orca-db'),
-        file = join(dir, 'workbench.orcadb')
+      const dir = join(w.path, '.orca/database'),
+        file = join(dir, 'workbench.orcadb'),
+        // Its place up to 0.2.0.
+        old = join(w.path, '.orca-db')
+      await mkdir(dirname(dir), { recursive: true })
+      if (existsSync(old) && !existsSync(dir)) await rename(old, dir)
       await mkdir(dir, { recursive: true })
       // The folder ignores itself, so it never shows up in the project's changes.
       if (!existsSync(join(dir, '.gitignore'))) await writeFile(join(dir, '.gitignore'), '*\n')
       if (!existsSync(file)) await writeFile(file, p.text ?? '')
-      await this.host.openFile(w.id, '.orca-db/workbench.orcadb')
+      await this.host.openFile(w.id, '.orca/database/workbench.orcadb')
       return { opened: true }
     }
   }
@@ -1131,6 +1176,166 @@ export class Service {
   }
   private meta<T>(ds: string, catalog: string | undefined, fn: (c: Connection, d: Driver) => Promise<T>): Promise<T> {
     return this.sessions.get(ds, catalog, 'meta').use(fn)
+  }
+
+  /** A job with a connection of its own to each of two databases. */
+  private between(
+    from: string,
+    fromCatalog: string | undefined,
+    to: string,
+    toCatalog: string | undefined,
+    run: (j: Job, src: Side, dst: Side) => Promise<unknown>
+  ): string {
+    const a = this.source(from),
+      b = this.source(to)
+    if (b.readOnly) throw new DbError('The target data source is read-only', { code: 'READ_ONLY' })
+    const live: Connection[] = []
+    const side = async (source: DataSource, catalog: string | undefined) => {
+      const o = await openConnection(source, await this.secretsOf(source.id), catalog, this.sessions.tunnels)
+      live.push(o.conn)
+      return { ...o, source }
+    }
+    return this.job(
+      async (j) => {
+        const src = await side(a, fromCatalog)
+        try {
+          const dst = await side(b, toCatalog)
+          try {
+            return await run(j, src, dst)
+          } finally {
+            this.forgetShapes(to)
+            await dst.conn.close()
+            dst.release()
+          }
+        } finally {
+          await src.conn.close()
+          src.release()
+        }
+      },
+      async () => {
+        await Promise.all(live.map((c) => c.cancel().catch(() => {})))
+      }
+    ).id
+  }
+  /** How many rows went over. */
+  private async copyTable(
+    src: Side,
+    dst: Side,
+    from: { ref: ObjRef; where?: string; rows?: boolean },
+    to: ObjRef,
+    create: boolean,
+    step: (rows: number) => void
+  ): Promise<number> {
+    const a = src.source.kind,
+      b = dst.source.kind
+    const table = (await src.driver.describe(src.conn, from.ref.schema ?? '', from.ref.name))[0]
+    if (!table) throw new DbError(`${from.ref.name} was not found`)
+    let tx = false,
+      made = false
+    try {
+      if (isMy(a) && isMy(b)) await oneZone(src.conn, dst.conn, !!from.where)
+      const target = translateTable(table, a, b, to)
+      // Without it the text would get the code page the other database happens to use.
+      if (create && a === 'sqlserver' && b === 'sqlserver') {
+        const l = await collations(src.conn, from.ref)
+        for (const [i, c] of target.columns.entries()) target.columns[i] = await settle(dst.conn, c, l.get(c.name))
+      }
+      if (create && DIALECTS[b].editStructure)
+        for (const s of createTable(b, target)) {
+          await dst.conn.run(s, quiet)
+          made = true
+        }
+      if (from.rows === false) return 0
+      if (src.driver.copy && a === b) return await src.driver.copy(src.conn, from.ref, dst.conn, to, from.where, step)
+      const info = create ? target : (await dst.driver.describe(dst.conn, to.schema ?? '', to.name))[0]
+      tx = hasTx(dst.source) && !!dst.conn.begin
+      if (tx) await dst.conn.begin!()
+      // DynamoDB fixes the types of its keys only.
+      const fixed = (c: ColumnInfo) => !c.generated && (b !== 'dynamodb' || info?.primaryKey?.columns.includes(c.name))
+      const types = new Map((info?.columns ?? []).filter(fixed).map((c) => [c.name, baseType(c)]))
+      // The driver of SQL Server gives decimals as text, so the table itself is asked.
+      const given = new Map(src.driver.browse ? [] : table.columns.map((c) => [c.name, baseType(c)]))
+      const typeOf = (c: Column) => {
+        const type = types.get(c.name) ?? given.get(c.name) ?? c.type,
+          parts = type.split(' | ')
+        // Only DynamoDB marks the text in a column of several types that could be taken for something else.
+        if (b !== 'dynamodb' || a === 'dynamodb') return type
+        return parts.every((x) => kindOfType(x) === kindOfType(parts[0]!)) ? parts[0]! : 'text'
+      }
+      let writer: RowWriter | undefined,
+        earlier = 0,
+        keep: number[] = [],
+        fit: ReturnType<typeof fitTimes>
+      const put = async (columns: Column[], rows: Cell[][]) => {
+        if (!writer) {
+          // Without a fixed structure, the target's columns are only those of a few of its rows.
+          const any = !types.size || !DIALECTS[b].editStructure
+          keep = columns.map((_, i) => i).filter((i) => any || types.has(columns[i]!.name))
+          writer = new RowWriter(
+            dst.conn,
+            dst.driver,
+            b,
+            to,
+            keep.map((i) => {
+              const c = columns[i]!,
+                type = typeOf(c)
+              return { name: c.name, type, kind: kindOfType(type) }
+            }),
+            info
+          )
+          fit = fitTimes(
+            a,
+            b,
+            keep.map((i) => typeOf(columns[i]!))
+          )
+        }
+        if (rows.length) await writer.write(rows.map((r) => fit(keep.map((i) => r[i]!))))
+        step(earlier + writer.written)
+      }
+      if (src.driver.browse)
+        for (let offset = 0, more = true; more; offset += 1000) {
+          const r = await src.driver.browse(src.conn, from.ref, { offset, limit: 1000, ...(from.where ? { where: from.where } : {}) })
+          earlier += writer?.written ?? 0
+          writer = undefined
+          await put(r.columns, r.rows)
+          more = r.hasMore && r.rows.length > 0
+        }
+      else {
+        let columns: Column[] = []
+        await src.conn.run(
+          exportSelect(src.source, table, from),
+          {
+            columns: (c) => {
+              columns = c
+            },
+            rows: async (r) => {
+              await put(columns, r)
+              return true
+            }
+          },
+          { written: a === b }
+        )
+      }
+      await writer?.finish()
+      if (tx) {
+        await dst.conn.commit!()
+        tx = false
+      }
+      made = false
+      // Oracle's sequence does not follow the rows, and moving it would commit them.
+      const id = b === 'oracle' && create && writer?.written ? info?.columns.find((c) => c.auto) : undefined
+      if (id)
+        await dst.conn.run(
+          `ALTER TABLE ${qualify(b, to)} MODIFY (${quoteId(b, id.name)} GENERATED BY DEFAULT AS IDENTITY (START WITH LIMIT VALUE))`,
+          quiet
+        )
+      return earlier + (writer?.written ?? 0)
+    } catch (e) {
+      if (tx) await dst.conn.rollback!().catch(() => {})
+      // The table was made for this copy; left behind, it would stop the next try.
+      if (made) await dst.conn.run(`DROP TABLE ${qualify(b, to)}`, quiet).catch(() => {})
+      throw e
+    }
   }
 
   private job(run: (j: Job) => Promise<unknown>, cancel: () => Promise<void> = async () => {}): { id: string; state: JobState } {

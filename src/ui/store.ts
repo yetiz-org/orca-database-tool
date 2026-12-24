@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'preact/hooks'
-import type { DataSource, ObjRef, Project } from '../shared/types.ts'
+import { type DataSource, type ObjRef, type Project, bareKey } from '../shared/types.ts'
 import { ApiError, call, host, uuid } from './api.ts'
 import { t } from './i18n.ts'
 
@@ -54,10 +54,12 @@ export const allSources = new Cell_<DataSource[]>([])
 export const sources = new Cell_<DataSource[]>([])
 /** Null while Orca shows no workspace; then every source is listed. */
 export const project = new Cell_<Project | null>(null)
+/** Orca shows a workspace, but not whose it is: then only what all projects share is listed. */
+export const unknown = new Cell_(false)
 /** Every project Orca has open. */
 export const projects = new Cell_<Project[]>([])
 export const within = (s: DataSource, p: Project): boolean => !!s.projects?.some((x) => x.key === p.key)
-export const here = (s: DataSource): boolean => !project.value || !s.projects || within(s, project.value)
+export const here = (s: DataSource): boolean => !s.projects || (project.value ? within(s, project.value) : !unknown.value)
 /** The side panel stays while the project changes. A tab of another project is only out of sight, with its edits. */
 export const inView = (x: Tab): boolean => mode !== 'panel' || !project.value || !x.project || x.project === project.value.key
 export const connected = new Cell_<string[]>([])
@@ -179,6 +181,7 @@ async function readSources(): Promise<void> {
     now = h.project
   allSources.set(h.sources)
   projects.set(h.projects)
+  unknown.set(h.unknown)
   if (was !== now?.key) {
     const d = doc.value
     if (was && d.active) front.set(was, d.active)
@@ -276,7 +279,8 @@ export async function boot(): Promise<void> {
   } else {
     const saved = await host.storage.get('panel').catch(() => null)
     if (saved) {
-      doc.set(parseDoc(JSON.stringify(saved)))
+      const d = parseDoc(JSON.stringify(saved))
+      doc.set({ ...d, tabs: d.tabs.map((x) => (x.project ? { ...x, project: bareKey(x.project) } : x)) })
       for (const x of doc.value.tabs) opened.add(x.id)
     }
     let timer: ReturnType<typeof setTimeout> | undefined

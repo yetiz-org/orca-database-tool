@@ -81,6 +81,7 @@ export async function open() {
   }
   let focused: string | null = null,
     nameless = false,
+    paired = false,
     failing = 0
   const spaces = [
     ['w1', 'shop', 'p1', 'main'],
@@ -114,12 +115,17 @@ export async function open() {
           : m === 'workspace.list'
             ? failing-- > 0
               ? Promise.reject(new Error('host not reachable'))
-              : { workspaces: focused ? spaces : [] }
-            : m === 'workspace.readContext'
-              ? focused
-                ? { workspaceId: nameless ? spaces.filter((x) => x.id === focused).map((x) => `${x.projectId}::${x.path}`)[0] : focused }
-                : null
-              : {}
+              : { workspaces: !focused ? [] : paired ? spaces.filter((x) => x.projectId !== 'p2') : spaces }
+            : m === 'project.list'
+              ? { projects: [] }
+              : m === 'workspace.readContext'
+                ? focused
+                  ? {
+                      displayName: focused,
+                      workspaceId: nameless ? spaces.filter((x) => x.id === focused).map((x) => `${x.projectId}::${x.path}`)[0] : focused
+                    }
+                  : null
+                : {}
     }
   }
   await main.default(api)
@@ -177,10 +183,11 @@ export async function open() {
       handlers.clear()
       await main.default(api)
     },
-    /** Shows another workspace, the way Orca does: the worker can ask, and every frame is told, but not the id of one that has none but its path. `down`: how often Orca fails to list them first. */
-    async show(p: Page, id: string | null, o: { nameless?: boolean; down?: number } = {}) {
+    /** Shows another workspace, the way Orca does: the worker can ask, and every frame is told, but not the id of one that has none but its path. `down`: how often Orca fails to list them first. `paired`: blog is on a paired server, and Orca never lists it. */
+    async show(p: Page, id: string | null, o: { nameless?: boolean; down?: number; paired?: boolean } = {}) {
       focused = id
       nameless = !!o.nameless
+      paired = !!o.paired
       failing = o.down ?? 0
       await p.evaluate(
         ([x, hide]) => {

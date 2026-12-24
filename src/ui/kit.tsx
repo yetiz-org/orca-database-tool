@@ -25,7 +25,7 @@ const PATHS: Record<string, string> = {
   plug: 'M5.500 2v3M10.500 2v3M4 5h8v2.500a4 4 0 01-8 0zM8 11.500V14',
   unplug: 'M5.500 2v3M10.500 2v3M4 5h8v2.500a4 4 0 01-8 0zM8 11.500V14M2 2l12 12',
   refresh: 'M13 8a5 5 0 11-1.500-3.500M13 2v3h-3',
-  gear: 'M8 5.800a2.200 2.200 0 100 4.400 2.200 2.200 0 000-4.400zM8 1.500v2M8 12.500v2M1.500 8h2M12.500 8h2M3.400 3.400l1.400 1.400M11.200 11.200l1.400 1.400M12.600 3.400l-1.400 1.400M4.800 11.200l-1.400 1.400',
+  gear: 'M6.1 3.5L6.3 1.5L9.7 1.5L9.9 3.5L11 4.1L12.7 3.3L14.5 6.3L12.9 7.4L12.9 8.6L14.5 9.7L12.7 12.7L11 11.9L9.9 12.5L9.7 14.5L6.3 14.5L6.1 12.5L5 11.9L3.3 12.7L1.5 9.7L3.1 8.6L3.1 7.4L1.5 6.3L3.3 3.3L5 4.1zM8 5.9a2.1 2.1 0 100 4.2 2.1 2.1 0 000-4.2z',
   trash: 'M3 4.500h10M6 4.500V3h4v1.500M4.500 4.500l.6 9h5.800l.6-9M7 7v4M9 7v4',
   copy: 'M5.500 5.500h8v8h-8zM10.500 5.500v-3h-8v8h3',
   save: 'M8 2v8M4.500 7L8 10.500 11.500 7M3 13.500h10',
@@ -227,7 +227,11 @@ export async function promptBox(o: { title: string; label: string; value?: strin
 }
 
 // ---- menus ---------------------------------------------------------------
-export type MenuItem = { label: string; icon?: string; key?: string; run: () => unknown; disabled?: boolean; danger?: boolean } | null
+export type MenuItem =
+  | ({ label: string; icon?: string; key?: string; disabled?: boolean; danger?: boolean } & (
+      { run: () => unknown; items?: undefined } | { /** A menu of its own. */ items: MenuItem[] }
+    ))
+  | null
 const menu = new Cell_<{ x: number; y: number; items: MenuItem[]; back: HTMLElement | null } | null>(null)
 export function openMenu(e: { clientX: number; clientY: number; preventDefault(): void }, items: MenuItem[], at?: HTMLElement): void {
   e.preventDefault()
@@ -235,16 +239,11 @@ export function openMenu(e: { clientX: number; clientY: number; preventDefault()
   menu.set({ x: r ? r.left : e.clientX, y: r ? r.bottom + 2 : e.clientY, items, back: document.activeElement as HTMLElement | null })
 }
 export function Menu({ onError }: { onError: (e: unknown) => void }) {
-  const m = useCell(menu),
-    ref = useRef<HTMLDivElement>(null)
+  const m = useCell(menu)
   useLayoutEffect(() => {
-    if (!m || !ref.current) return
-    const b = ref.current.getBoundingClientRect()
-    ref.current.style.left = `${Math.max(4, Math.min(m.x, innerWidth - b.width - 6))}px`
-    ref.current.style.top = `${Math.max(4, Math.min(m.y, innerHeight - b.height - 6))}px`
-    ref.current.querySelector<HTMLElement>('button:not(:disabled)')?.focus()
+    if (!m) return
     const off = (e: Event) => {
-      if (!ref.current?.contains(e.target as Node)) menu.set(null)
+      if (!(e.target as Element).closest?.('.menu')) menu.set(null)
     }
     const blur = () => menu.set(null)
     addEventListener('pointerdown', off, true)
@@ -255,22 +254,75 @@ export function Menu({ onError }: { onError: (e: unknown) => void }) {
     }
   }, [m])
   if (!m) return null
-  const items = m.items.filter((x, i, a) => x || (i > 0 && a[i - 1] && i < a.length - 1))
+  const close = () => {
+    menu.set(null)
+    m.back?.focus()
+  }
+  const run = (f: () => unknown) => {
+    close()
+    try {
+      const r = f()
+      if (r instanceof Promise) r.catch(onError)
+    } catch (e) {
+      onError(e)
+    }
+  }
+  return <Items items={m.items} at={{ left: m.x, right: m.x, top: m.y, bottom: m.y }} run={run} close={close} />
+}
+function Items({
+  items: all,
+  at,
+  still,
+  run,
+  close
+}: {
+  items: MenuItem[]
+  /** The entry it belongs to, or a point. */
+  at: { left: number; right: number; top: number; bottom: number }
+  /** Opened by pointing at it, so the focus stays where it was. */
+  still?: boolean
+  run: (f: () => unknown) => void
+  close: () => void
+}) {
+  const ref = useRef<HTMLDivElement>(null),
+    [sub, setSub] = useState<{ i: number; still: boolean; at: { left: number; right: number; top: number; bottom: number } }>()
+  const buttons = () => [...ref.current!.querySelectorAll<HTMLElement>(':scope > button:not(:disabled)')]
+  useLayoutEffect(() => {
+    setSub(undefined)
+    const b = ref.current!.getBoundingClientRect(),
+      fits = (x: number) => x >= 4 && x + b.width <= innerWidth - 4,
+      point = at.left === at.right,
+      // With no room on either side it goes below or above, never under the pointer.
+      beside = point ? undefined : [at.right, at.left - b.width].find(fits),
+      top = point ? at.top : beside !== undefined ? at.top - 5 : at.bottom + b.height > innerHeight ? at.top - b.height : at.bottom
+    ref.current!.style.left = `${beside ?? Math.max(4, Math.min(at.left, innerWidth - b.width - 6))}px`
+    ref.current!.style.top = `${Math.max(4, Math.min(top, innerHeight - b.height - 6))}px`
+    if (!still) buttons()[0]?.focus()
+  }, [all])
+  const items = all.filter((x, i, a) => x || (i > 0 && a[i - 1] && i < a.length - 1)),
+    open = (i: number, e: Element, still: boolean) => {
+      const r = e.getBoundingClientRect()
+      setSub({ i, still, at: r })
+    },
+    inner = sub && items[sub.i]?.items
   return (
     <div
       class="menu"
       role="menu"
       ref={ref}
-      style={{ left: m.x, top: m.y }}
+      style={{ left: at.right, top: at.top }}
       onKeyDown={(e) => {
-        const f = [...ref.current!.querySelectorAll<HTMLElement>('button:not(:disabled)')],
-          i = f.indexOf(document.activeElement as HTMLElement)
+        const f = buttons(),
+          on = document.activeElement as HTMLElement,
+          i = f.indexOf(on)
         if (e.key === 'ArrowDown') f[(i + 1) % f.length]?.focus()
         else if (e.key === 'ArrowUp') f[(i - 1 + f.length) % f.length]?.focus()
-        else if (e.key === 'Escape') {
-          menu.set(null)
-          m.back?.focus()
-        } else return
+        else if (e.key === 'ArrowRight' && on.ariaHasPopup) on.click()
+        else if ((e.key === 'ArrowLeft' || e.key === 'Escape') && inner) {
+          ref.current!.querySelectorAll<HTMLElement>(':scope > button')[items.slice(0, sub.i).filter(Boolean).length]?.focus()
+          setSub(undefined)
+        } else if (e.key === 'Escape') close()
+        else return
         e.preventDefault()
         e.stopPropagation()
       }}
@@ -281,27 +333,22 @@ export function Menu({ onError }: { onError: (e: unknown) => void }) {
             type="button"
             key={i}
             role="menuitem"
-            class={x.danger ? 'bad' : ''}
+            class={x.danger ? 'bad' : sub?.i === i ? 'on' : ''}
             disabled={x.disabled}
-            onClick={() => {
-              menu.set(null)
-              m.back?.focus()
-              try {
-                const r = x.run()
-                if (r instanceof Promise) r.catch(onError)
-              } catch (e) {
-                onError(e)
-              }
-            }}
+            aria-haspopup={x.items ? 'menu' : undefined}
+            aria-expanded={x.items ? sub?.i === i : undefined}
+            onMouseEnter={(e) => (x.items ? open(i, e.currentTarget, true) : setSub(undefined))}
+            onClick={(e) => (x.items ? open(i, e.currentTarget, false) : run(x.run))}
           >
             {x.icon ? <Icon n={x.icon} /> : <span style={{ width: 14 }} />}
             {x.label}
-            {x.key && <span class="k">{x.key}</span>}
+            {(x.key || x.items) && <span class="k">{x.items ? <Icon n="right" /> : x.key}</span>}
           </button>
         ) : (
           <hr key={i} />
         )
       )}
+      {inner && <Items key={`${sub.i} ${sub.still}`} items={inner} at={sub.at} still={sub.still} run={run} close={close} />}
     </div>
   )
 }

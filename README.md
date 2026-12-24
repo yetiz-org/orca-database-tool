@@ -26,24 +26,25 @@ Installed from git, the plugin is `yetiz-org.database-tools`; loaded from a fold
 | Where | What it does |
 |---|---|
 | **Database** in the right sidebar | The explorer; tables and consoles also open here in a narrow layout. The buttons at its top connect or disconnect the selected connection and open its settings |
-| **+ → Database Workbench** in the tab bar | A wide workbench (an `.orcadb` file) that keeps its open tabs and SQL, but no passwords |
+| The wide-view button of the explorer, or the command **Database: Open Workbench** | A wide workbench that keeps its open tabs and SQL, but no passwords. Its file is `.orca/database/workbench.orcadb` in the workspace; that folder has a `.gitignore` of its own and never shows up in Git. For workspaces on this computer |
+| **+ → Database Workbench** in the tab bar | The same in a new `.orcadb` file, also on another computer. Orca always creates it at the root of the workspace, so add `*.orcadb` to your `.gitignore` |
 | **Run SQL** view of a `.sql` file | Runs the file; a first line of `-- datasource: name` remembers the data source |
 | **DB** in the status bar | Shows the number of connections and uncommitted transactions; click it to open the workbench |
 
-- **Data sources**: connections per project and the databases each one lists (see below), paste a connection URL, copy the URL of a saved connection, import from `.env`, SSL, SSH tunnel, read-only mode, colors and folders
+- **Data sources**: connections per project and the databases each one lists (see below), paste a connection URL, copy the URL of a saved connection, import from `.env`, SSL, SSH tunnel, read-only mode, colors, folders and an order of your own (drag a connection, or press `Alt+↑` / `Alt+↓`)
 - **Find objects**: `Ctrl+Shift+O` searches the selected database by name (system schemas excluded), without expanding it first
-- **Explorer**: schemas, tables, views, functions, procedures, sequences, triggers and types; the context menu generates SQL, renames, truncates, drops, finds usages, disables or enables triggers and constraints, recompiles, runs functions and procedures, and refreshes materialized views
+- **Explorer**: schemas, tables, views, functions, procedures, sequences, triggers and types; the context menu generates SQL, copies the DDL of an object or of a whole schema or opens it in a console, creates schemas and databases, renames, truncates, drops, finds usages, disables or enables triggers and constraints, recompiles, runs functions and procedures, and refreshes materialized views
 - **Console**: syntax highlighting, completion from the actual schema, checks before running (missing tables or columns, updates or deletes without a condition, and more), `F12` or `Ctrl+click` to go to a definition, multiple result tabs, parameters, manual transactions and isolation levels, cancel, execution plans (tree and flame graph), formatting, saving the text as a `.sql` file, history, SQL snippets (type `sel`, `upd`, `cte` and so on, then pick one), and the structure of a table or column on hover
 - **Results**: bar or line charts, pin a result and compare it with another, sum and average of a selection
 - **Table data**: edit, add, delete and undo, preview the SQL before submitting, WHERE / ORDER BY, follow foreign keys both ways, transpose, automatic refresh, a map view for spatial data, copy in several formats, save a single value to a file or load it from one (up to 16 MB)
 - **Structure**: view DDL, create and alter tables, diagrams (SVG, Mermaid), compare two schemas and generate the SQL to synchronize them
 - **Compare data**: compare two tables row by row, also across databases, and choose which inserts, updates and deletes to apply
 - **Users and permissions**: list users, roles and permissions; create, drop, change passwords, grant and revoke
-- **Moving data**: export to CSV, TSV, Excel, JSON, SQL, Markdown, HTML, XML or your own template; import CSV, TSV and JSON; SQL dump; copy tables between databases; full-text search
+- **Moving data**: export to CSV, TSV, Excel, JSON, SQL, Markdown, HTML, XML or your own template; import CSV, TSV and JSON; SQL dump; run an SQL file; copy a table or a whole schema to another connection (see below); full-text search
 
 ### Connections per project
 
-A new connection belongs to the current project, and can be given to more. When you switch projects in Orca, the list and the sidebar tabs switch too; worktrees of the same repo share one set. Unsubmitted edits and console text are still there when you switch back.
+A new connection belongs to the current project, and can be given to more. This includes workspaces on a paired Orca server. When you switch projects in Orca, the list and the sidebar tabs switch too; worktrees of the same repo share one set. Unsubmitted edits and console text are still there when you switch back.
 
 - Under **Belongs to** on the **Advanced** tab of the settings, tick the projects a connection belongs to, or **All projects**.
 - The context menu can **Move to project** (the current one, and leave the others), **Remove from project** or **Share with all projects**.
@@ -55,6 +56,23 @@ A new connection belongs to the current project, and can be given to more. When 
 **Choose databases…**, in the settings or the connection's context menu, connects and lists every database the account can see. Tick those to show; with none ticked, all are shown. The explorer, the console and the other pickers then list only these, plus the default database of the connection. For Oracle the list holds schemas, for Cassandra and Keyspaces keyspaces.
 
 This only shortens the lists. It is not a permission: SQL in the console can still name any database the account can reach.
+
+### Copy a schema, run an SQL file
+
+Both are under **Move data** in the context menu of a schema (in MySQL, a database). **Run SQL file…** is also in the menu of a connection.
+
+**Copy to another connection…** copies all tables or the ones you tick, with or without their rows, into a new or an existing schema. It never replaces a table: if one is there already, nothing is copied.
+
+| From and to | What is copied |
+|---|---|
+| The same kind of database, and a schema of the same name; for PostgreSQL, Greenplum, MySQL and MariaDB also one of another name | Everything an SQL dump holds: indexes, foreign keys, views, routines and triggers too. What it does not hold, such as owners, is listed at the top of a dump. Ticking tables leaves views and routines out |
+| Anything else | Columns with the nearest types, primary keys and rows. Views and routines that stay behind are listed at the end |
+
+- PostgreSQL, Greenplum, SQL Server and SQLite copy everything or nothing in the first case. Elsewhere, what was copied before an error stays.
+- Permissions for accounts the target does not have are skipped and listed. MySQL views and routines belong to the account that copies them, not to their old `DEFINER`.
+- Under another name, names in the code of views and routines are changed too, except where the code builds them from text.
+
+**Run SQL file…** runs a file of up to 1 GB, one statement after another, on a connection of its own. It stops at the first error and shows the line, or goes on and lists the errors. A transaction that the file opens and never commits is undone; that counts as an error, except on MySQL and MariaDB, where it goes unnoticed. It takes files of this plugin, `mysqldump` and `pg_dump` (plain format, including `COPY … FROM stdin`), and scripts with `GO` or `DELIMITER`. Files are UTF-8, or UTF-16 with a byte order mark.
 
 ### Copy a connection URL
 

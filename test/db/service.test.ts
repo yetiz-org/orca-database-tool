@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -191,8 +191,15 @@ test('workbench file, .env detection, remote workspace', async () => {
       workspaces: [{ id: 'w', path: dir, name: 'proj', local: true, focused: true, project: { key: 'local|p', name: 'proj' } }]
     })
     assert.deepEqual(await h.m['workbench.open']({}), { opened: true })
-    assert.equal(readFileSync(join(dir, '.orca-db/.gitignore'), 'utf8'), '*\n')
-    assert.deepEqual(h.host.opened, ['.orca-db/workbench.orcadb'])
+    assert.equal(readFileSync(join(dir, '.orca/database/.gitignore'), 'utf8'), '*\n')
+    assert.deepEqual(h.host.opened, ['.orca/database/workbench.orcadb'])
+    // The one of 0.2.0 moves there.
+    rmSync(join(dir, '.orca'), { recursive: true })
+    mkdirSync(join(dir, '.orca-db'))
+    writeFileSync(join(dir, '.orca-db/workbench.orcadb'), 'mine')
+    await h.m['workbench.open']({})
+    assert.equal(readFileSync(join(dir, '.orca/database/workbench.orcadb'), 'utf8'), 'mine')
+    assert.equal(existsSync(join(dir, '.orca-db')), false)
     assert.deepEqual(
       (await h.m['ds.detect']()).map((d) => [d.source.host, d.password, d.from]),
       [['h', 'p', 'proj/.env · DATABASE_URL']]

@@ -127,7 +127,14 @@ const SAID: [RegExp, string][] = [
   [/^(.+) has no plan to show here/, '$1 不支援執行計畫'],
   [/^(.+): search is not available/, '$1 不支援全文搜尋'],
   [/^Commit or roll back( first| before.*)$/, '請先提交或回復目前的交易'],
-  [/^(\w+) cannot cancel a running statement/, '$1 無法取消執行中的敘述']
+  [/^(\w+) cannot cancel a running statement/, '$1 無法取消執行中的敘述'],
+  [/^Already in (.+): (.+)\. Nothing was copied\./, '$1 裡已經有這些資料表：$2。沒有複製任何東西。'],
+  [/\nThe (\d+) tables before it were copied and stay\./, '\n在它之前的 $1 張資料表已經複製完成，會保留。'],
+  [/^Line (\d+): only psql knows (\S+)/, '第 $1 行：$2 是 psql 專用的指令'],
+  [/^Line (\d+): COPY … FROM stdin works here without options only/, '第 $1 行：不支援帶選項的 COPY … FROM stdin'],
+  [/^Line (\d+): the rows of COPY do not end/, '第 $1 行：COPY 的資料沒有結尾，檔案可能不完整'],
+  [/^Line (\d+): /, '第 $1 行：'],
+  [/^The file is not UTF-8 text/, '檔案不是 UTF-8 文字檔']
 ]
 export const said = (m: string): string => (zh ? SAID.reduce((s, [a, b]) => s.replace(a, b), m) : m)
 export const t = (chinese: string, english: string): string => (zh ? chinese : english)

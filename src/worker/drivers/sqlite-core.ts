@@ -1,5 +1,5 @@
-import type { Cell, Column } from '../../shared/types.ts'
-import { kindOfType } from '../../shared/dialects.ts'
+import type { Cell, Column, Written } from '../../shared/types.ts'
+import { kindOfType, literal } from '../../shared/dialects.ts'
 import { DbError, type RunInfo, type RunOptions, type Sink, exactNumber, hex, unhex } from './base.ts'
 
 interface Stmt {
@@ -178,7 +178,7 @@ export class LiteCore {
       let left = o.maxRows ?? Infinity,
         batch: Cell[][] = []
       while (!first.done && left > 0) {
-        batch.push(first.value.map(convert))
+        batch.push(first.value.map<unknown>(o.written ? written : convert) as Cell[])
         left--
         if (batch.length >= 500) {
           const more = await sink.rows(batch)
@@ -207,6 +207,16 @@ export class LiteCore {
 function near(sql: string, message: string): number {
   const t = /near "([^"]+)"/.exec(message)?.[1]
   return t ? sql.indexOf(t) + 1 : 0
+}
+function written(v: unknown): Written | null {
+  if (v === null || v === undefined) return null
+  if (v instanceof Uint8Array) return { sql: `X'${hex(v).slice(2)}'` }
+  // A real without a point would become an integer.
+  if (typeof v === 'number')
+    return {
+      sql: Number.isFinite(v) ? (Object.is(v, -0) ? '-0.0' : /[.e]/.test(String(v)) ? String(v) : `${v}.0`) : v > 0 ? '9e999' : '-9e999'
+    }
+  return { sql: typeof v === 'bigint' ? String(v) : literal('sqlite', v as string, 'TEXT', 'text') }
 }
 function convert(v: unknown): Cell {
   if (v === null || v === undefined) return null

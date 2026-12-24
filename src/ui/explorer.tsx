@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { DIALECTS, isCql, prettyId, prettyRef, quoteId } from '../shared/dialects.ts'
 import { hasAccounts, recompile, toggleTrigger, toggles } from '../shared/admin.ts'
-import { dropObject, mongoColl, renameObject, truncateTable } from '../shared/sqlgen.ts'
+import { createSchema, dropObject, mongoColl, renameObject, truncateTable } from '../shared/sqlgen.ts'
 import type { DataSource, ObjInfo, ObjKind, ObjRef, TableInfo } from '../shared/types.ts'
-import { call, copyText } from './api.ts'
+import { type ApiError, call, copyText } from './api.ts'
 import { t } from './i18n.ts'
 import { Btn, Icon, type MenuItem, Spin, confirmBox, mod, openMenu, promptBox } from './kit.tsx'
 import { databasesDialog, detectDialog, listable, othersDialog, sourceDialog } from './sources.tsx'
@@ -31,6 +31,7 @@ import { runSql, tableDialog } from './structure.tsx'
 import { findDialog } from './find.tsx'
 import { usagesDialog } from './tools.tsx'
 import { toUrl } from '../shared/url.ts'
+import { copyDdl, copySchemaDialog, ddlInConsole, runFileDialog, schemaDdlDialog } from './copy.tsx'
 import { copyTableDialog, exportDialog, importDialog } from './transfer.tsx'
 
 type NodeType = 'folder' | 'source' | 'catalog' | 'schema' | 'group' | 'object' | 'columns' | 'column' | 'index' | 'fk' | 'message'
@@ -344,12 +345,41 @@ export function Explorer() {
     refresh(n)
   }
   const disconnect = async (n: Node) => {
-    await call('ds.disconnect', { id: n.ds!.id })
+    try {
+      await call('ds.disconnect', { id: n.ds!.id })
+    } catch (e) {
+      if ((e as ApiError).code !== 'IN_TX') throw e
+      if (
+        !(await confirmBox({
+          title: t(`中斷 ${n.ds!.name}？`, `Disconnect ${n.ds!.name}?`),
+          text: t('還有未提交的交易，中斷後會全部復原。', 'A transaction is still open; its changes will be lost.'),
+          ok: t('中斷並復原', 'Disconnect'),
+          danger: true
+        }))
+      )
+        return
+      await call('ds.disconnect', { id: n.ds!.id, force: true })
+    }
     setOpen((o) => new Set([...o].filter((k) => !k.includes(n.ds!.id))))
   }
   const edit = async (n: Node) => {
     if (await sourceDialog(n.ds)) await reload(n)
   }
+  /** Those listed together with it: they are what it can be moved among. */
+  const beside = (n: Node) =>
+    nodes.filter(
+      (x) =>
+        x.type === 'source' &&
+        x.depth === n.depth &&
+        x.ds!.folder === n.ds!.folder &&
+        x.key.slice(0, -x.ds!.id.length) === n.key.slice(0, -n.ds!.id.length)
+    )
+  const place = async (n: Node, to: Node, after: boolean) => {
+    await call('ds.place', { id: n.ds!.id, to: to.ds!.id, after })
+    await refreshSources()
+  }
+  const wasOpen = useRef(false)
+  const [drag, setDrag] = useState<{ n: Node; to?: Node; after?: boolean }>()
   const activate = (n: Node) => {
     if (n.type === 'object' && n.ref) {
       if (BROWSE.has(n.ref.kind)) openData(n.ds!, n.ref)
@@ -441,10 +471,37 @@ export function Explorer() {
         }
       ]
     if (n.type === 'folder') return [{ label: open.has(n.key) ? t('收合', 'Collapse') : t('展開', 'Expand'), run: () => expand(n) }]
+    const runFile = {
+        label: t('執行 SQL 檔…', 'Run SQL file…'),
+        icon: 'play',
+        disabled: !write,
+        run: async () => {
+          if (await runFileDialog(s!, ctx(n))) refresh(n)
+        }
+      },
+      make: MenuItem[] = createSchema(s!.kind, 'x')
+        ? [
+            {
+              label: d!.catalogs ? t('新增 schema…', 'New schema…') : t('新增資料庫…', 'New database…'),
+              icon: 'plus',
+              disabled: !write,
+              run: async () => {
+                const title = d!.catalogs ? t('新增 schema', 'New schema') : t('新增資料庫', 'New database'),
+                  name = (await promptBox({ title, label: t('名稱', 'Name'), value: '', ok: t('下一步', 'Next') }))?.trim()
+                if (!name || !(await runSql(s!, n.catalog, [createSchema(s!.kind, name)!], { title }))) return
+                // Where only some databases are listed, the new one is among them.
+                if (s!.databases && !d!.catalogs) await call('ds.assign', { id: s!.id, databases: [...s!.databases, name] })
+                await reload(n)
+              }
+            }
+          ]
+        : []
     if (n.type === 'source')
       return [
         { label: t('新增主控台', 'New console'), icon: 'term', run: () => openConsole(s) },
         { label: t('尋找物件…', 'Find object…'), icon: 'search', key: `${mod}⇧O`, run: () => findDialog(s!) },
+        runFile,
+        ...make,
         { label: t('重新整理', 'Refresh'), icon: 'refresh', run: () => refresh(n) },
         live.includes(s!.id)
           ? { label: t('中斷連線', 'Disconnect'), icon: 'unplug', run: () => disconnect(n) }
@@ -560,7 +617,13 @@ export function Explorer() {
         )
     }
     if (n.type === 'catalog')
-      return [{ label: t('新增主控台', 'New console'), icon: 'term', run: () => openConsole(s, ctx(n)) }, accounts, ...common]
+      return [
+        { label: t('新增主控台', 'New console'), icon: 'term', run: () => openConsole(s, ctx(n)) },
+        runFile,
+        ...make,
+        accounts,
+        ...common
+      ]
     if (n.type === 'schema' || n.type === 'group')
       return [
         { label: t('新增主控台', 'New console'), icon: 'term', run: () => openConsole(s, ctx(n)) },
@@ -570,14 +633,6 @@ export function Explorer() {
           disabled: !write || !d!.editStructure,
           run: async () => {
             if (await tableDialog(s!, n.catalog, { ...(n.schema ? { schema: n.schema } : {}) })) refresh(n)
-          }
-        },
-        {
-          label: t('匯入檔案為新資料表…', 'Import file as new table…'),
-          icon: 'up',
-          disabled: !write || s!.kind === 'redis',
-          run: async () => {
-            if (await importDialog({ ds: s!, ...(n.catalog ? { catalog: n.catalog } : {}), schema: n.schema ?? '' })) refresh(n)
           }
         },
         null,
@@ -612,23 +667,62 @@ export function Explorer() {
             })
         },
         {
-          label: t('匯出為 SQL（dump）…', 'Dump to SQL…'),
-          icon: 'save',
+          label: t('產生 DDL…', 'Generate DDL…'),
+          icon: 'braces',
           disabled: !d!.editStructure,
-          run: () =>
-            exportDialog({
-              ds: s!,
-              name: `${n.schema || s!.name}`,
-              title: `${t('匯出', 'Dump')} ${n.schema}`,
-              from: {
-                type: 'dump',
-                schema: n.schema ?? '',
-                ddl: true,
-                data: true,
-                empty: false,
-                ...(n.catalog ? { catalog: n.catalog } : {})
+          run: () => schemaDdlDialog(s!, { ...(n.catalog ? { catalog: n.catalog } : {}), schema: n.schema ?? '' })
+        },
+        {
+          label: t('匯出與匯入', 'Move data'),
+          icon: 'save',
+          items: [
+            {
+              label: t('匯出為 SQL（dump）…', 'Dump to SQL…'),
+              icon: 'save',
+              disabled: !d!.editStructure,
+              run: () =>
+                exportDialog({
+                  ds: s!,
+                  name: `${n.schema || s!.name}`,
+                  title: `${t('匯出', 'Dump')} ${n.schema}`,
+                  from: {
+                    type: 'dump',
+                    schema: n.schema ?? '',
+                    ddl: true,
+                    data: true,
+                    empty: false,
+                    ...(n.catalog ? { catalog: n.catalog } : {})
+                  }
+                })
+            },
+            {
+              label: t('複製到其他連線…', 'Copy to another connection…'),
+              icon: 'copy',
+              disabled: s!.kind === 'redis',
+              run: async () => {
+                const at = { ...(n.catalog ? { catalog: n.catalog } : {}), schema: n.schema ?? '' },
+                  all = await call('tree.objects', { ds: s!.id, ...at }),
+                  to = await copySchemaDialog(
+                    s!,
+                    at,
+                    all.filter((x) => x.kind === 'table' || x.kind === 'collection').map((x) => x.name)
+                  )
+                await refreshSources()
+                for (const x of to ? nodes.filter((y) => y.type === 'source' && y.ds!.id === to && open.has(y.key)) : [])
+                  refresh({ ...x, ds: sourceOf(to!) ?? x.ds! })
               }
-            })
+            },
+            null,
+            {
+              label: t('匯入檔案為新資料表…', 'Import file as new table…'),
+              icon: 'up',
+              disabled: !write || s!.kind === 'redis',
+              run: async () => {
+                if (await importDialog({ ds: s!, ...(n.catalog ? { catalog: n.catalog } : {}), schema: n.schema ?? '' })) refresh(n)
+              }
+            },
+            runFile
+          ]
         },
         null,
         ...common
@@ -657,12 +751,24 @@ export function Explorer() {
       },
       ...(n.kind === 'function' || n.kind === 'procedure' ? [{ label: t('執行…', 'Run…'), icon: 'play', run: () => routine(n) }] : []),
       null,
-      ...(data_ && (sql || coll)
-        ? (['select', 'insert', 'update', 'delete'] as const).map((k, i) => ({
-            label: `${t('產生', 'Generate')} ${coll ? { select: 'find', insert: 'insertOne', update: 'updateOne', delete: 'deleteOne' }[k] : k.toUpperCase()}`,
-            ...(i ? {} : { icon: 'term' }),
-            run: () => generate(n, k)
-          }))
+      ...(n.kind !== 'key'
+        ? [
+            {
+              label: t('產生 SQL', 'Generate SQL'),
+              icon: 'term',
+              items: [
+                ...(data_ && (sql || coll)
+                  ? (['select', 'insert', 'update', 'delete'] as const).map((k) => ({
+                      label: coll ? { select: 'find', insert: 'insertOne', update: 'updateOne', delete: 'deleteOne' }[k] : k.toUpperCase(),
+                      run: () => generate(n, k)
+                    }))
+                  : []),
+                null,
+                { label: t('複製 DDL', 'Copy DDL'), icon: 'copy', run: () => copyDdl(s!, n.ref!) },
+                { label: t('在主控台開啟 DDL', 'DDL in a console'), icon: 'braces', run: () => ddlInConsole(s!, n.ref!) }
+              ]
+            }
+          ]
         : []),
       null,
       ...(table && d!.foreignKeys
@@ -687,43 +793,53 @@ export function Explorer() {
       ...(data_
         ? [
             {
-              label: t('匯出資料…', 'Export data…'),
+              label: t('匯出與匯入', 'Move data'),
               icon: 'save',
-              run: () => exportDialog({ ds: s!, name: n.name, ref: n.ref!, from: { type: 'table', ref: n.ref! } })
+              items: [
+                ...(data_
+                  ? [
+                      {
+                        label: t('匯出資料…', 'Export data…'),
+                        icon: 'save',
+                        run: () => exportDialog({ ds: s!, name: n.name, ref: n.ref!, from: { type: 'table', ref: n.ref! } })
+                      }
+                    ]
+                  : []),
+                ...(table && d!.editStructure
+                  ? [
+                      {
+                        label: t('匯出為 SQL（dump）…', 'Dump to SQL…'),
+                        run: () =>
+                          exportDialog({
+                            ds: s!,
+                            name: n.name,
+                            title: `${t('匯出', 'Dump')} ${n.name}`,
+                            from: {
+                              type: 'dump',
+                              schema: n.schema ?? '',
+                              tables: [n.name],
+                              ddl: true,
+                              data: true,
+                              empty: false,
+                              ...(n.catalog ? { catalog: n.catalog } : {})
+                            }
+                          })
+                      }
+                    ]
+                  : []),
+                ...(table || coll
+                  ? [
+                      {
+                        label: t('匯入檔案…', 'Import file…'),
+                        icon: 'up',
+                        disabled: !write,
+                        run: () => importDialog({ ds: s!, ref: n.ref!, schema: n.schema ?? '' })
+                      },
+                      { label: t('複製到其他資料庫…', 'Copy to another database…'), icon: 'copy', run: () => copyTableDialog(s!, n.ref!) }
+                    ]
+                  : [])
+              ]
             }
-          ]
-        : []),
-      ...(table && d!.editStructure
-        ? [
-            {
-              label: t('匯出為 SQL（dump）…', 'Dump to SQL…'),
-              run: () =>
-                exportDialog({
-                  ds: s!,
-                  name: n.name,
-                  title: `${t('匯出', 'Dump')} ${n.name}`,
-                  from: {
-                    type: 'dump',
-                    schema: n.schema ?? '',
-                    tables: [n.name],
-                    ddl: true,
-                    data: true,
-                    empty: false,
-                    ...(n.catalog ? { catalog: n.catalog } : {})
-                  }
-                })
-            }
-          ]
-        : []),
-      ...(table || coll
-        ? [
-            {
-              label: t('匯入檔案…', 'Import file…'),
-              icon: 'up',
-              disabled: !write,
-              run: () => importDialog({ ds: s!, ref: n.ref!, schema: n.schema ?? '' })
-            },
-            { label: t('複製到其他資料庫…', 'Copy to another database…'), icon: 'copy', run: () => copyTableDialog(s!, n.ref!) }
           ]
         : []),
       null,
@@ -877,7 +993,13 @@ export function Explorer() {
   }
   const onKey = (e: KeyboardEvent) => {
     const n = nodes[i]
-    if (e.key === 'ArrowDown') move(i + 1)
+    if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+      if (n?.type !== 'source') return
+      const l = beside(n),
+        after = e.key === 'ArrowDown',
+        to = l[l.indexOf(n) + (after ? 1 : -1)]
+      if (to) void place(n, to, after).catch(failed)
+    } else if (e.key === 'ArrowDown') move(i + 1)
     else if (e.key === 'ArrowUp') move(i < 0 ? 0 : i - 1)
     else if (e.key === 'Home') move(0)
     else if (e.key === 'End') move(nodes.length - 1)
@@ -1035,17 +1157,42 @@ export function Explorer() {
                 aria-level={n.depth + 1}
                 aria-selected={n.key === sel}
                 aria-expanded={n.leaf ? undefined : open.has(n.key)}
-                class={`node ${n.key === sel ? 'on' : ''}`}
+                class={`node ${n.key === sel ? 'on' : ''} ${drag?.to?.key === n.key ? (drag.after ? 'after' : 'before') : ''}`}
+                draggable={n.type === 'source'}
+                onDragStart={(e) => {
+                  e.dataTransfer!.effectAllowed = 'move'
+                  e.dataTransfer!.setData('text/plain', n.name)
+                  setDrag({ n })
+                }}
+                onDragEnd={() => setDrag(undefined)}
+                onDragOver={(e) => {
+                  if (!drag) return
+                  if (drag.n.key === n.key || !beside(drag.n).includes(n)) {
+                    if (drag.to) setDrag({ n: drag.n })
+                    return
+                  }
+                  e.preventDefault()
+                  const after = e.clientY - e.currentTarget.getBoundingClientRect().top > ROW / 2
+                  if (drag.to?.key !== n.key || drag.after !== after) setDrag({ n: drag.n, to: n, after })
+                }}
+                onDrop={(e) => {
+                  e.preventDefault()
+                  if (drag?.to) void place(drag.n, drag.to, !!drag.after).catch(failed)
+                  setDrag(undefined)
+                }}
                 style={{ top: (r0 + k) * ROW, paddingLeft: 4 + n.depth * 13 }}
                 title={`${n.name}${n.note ? `\n${n.note}` : ''}`}
-                onClick={() => {
+                onClick={(e) => {
                   setSel(n.key)
+                  if (e.detail < 2) wasOpen.current = open.has(n.key)
                   if (n.type === 'source' || n.type === 'folder' || n.type === 'group' || n.type === 'schema' || n.type === 'catalog') {
                     if (!open.has(n.key)) expand(n, true)
                   }
                 }}
                 onDblClick={() => {
                   if (n.type === 'object' || n.leaf) activate(n)
+                  // The first of the two clicks opens it.
+                  else if (wasOpen.current) expand(n, false)
                 }}
                 onContextMenu={(e) => {
                   setSel(n.key)

@@ -389,6 +389,9 @@ export class Sessions {
     }
     return { connected: [...connected], transactions }
   }
+  inTx(ds: string): boolean {
+    return [...this.map].some(([k, s]) => s.inTx && (JSON.parse(k) as string[])[0] === ds)
+  }
   async closeAll(): Promise<void> {
     clearInterval(this.timer)
     const all = [...this.map.values()]

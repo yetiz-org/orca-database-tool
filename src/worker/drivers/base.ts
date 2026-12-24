@@ -26,6 +26,8 @@ export interface RunOptions {
   params?: Bound['params']
   /** Rows the caller can use; drivers may stop there. */
   maxRows?: number
+  /** For SQL: SQLite, where any column holds values of any type, then gives them as `Written`. */
+  written?: boolean
 }
 export interface RunInfo {
   affected?: number
@@ -65,6 +67,15 @@ export interface Driver {
     ref: ObjRef,
     o: { offset: number; limit: number; where?: string; orderBy?: string }
   ): Promise<{ columns: Column[]; rows: Cell[][]; hasMore: boolean; key: string[]; statement: string; readOnlyReason?: string }>
+  /** Copies the rows to a connection of the same kind as they are, where cells would lose their types. Resolves to their number. */
+  copy?(
+    from: Connection,
+    ref: ObjRef,
+    to: Connection,
+    target: ObjRef,
+    where: string | undefined,
+    step: (rows: number) => void
+  ): Promise<number>
   /** Where the database has no COUNT. `where` has been checked. */
   count?(c: Connection, ref: ObjRef, where?: string): Promise<number>
   /** One whole value of a row, where a key alone does not make a filter. */

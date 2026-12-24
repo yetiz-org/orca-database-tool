@@ -491,6 +491,16 @@ const WORD: Partial<Record<ObjRef['kind'], string>> = {
   aggregate: 'AGGREGATE'
 }
 
+/** Whether a schema can be copied with everything in it, by the statements that made it. */
+export const wholeCopy = (a: DbKind, b: DbKind, from: string, to: string): boolean =>
+  a === b && DIALECTS[a].editStructure && (from === to || isMy(a) || a === 'postgres' || a === 'greenplum')
+/** Undefined where that takes more than a name. */
+export const createSchema = (kind: DbKind, name: string): string | undefined =>
+  isMy(kind) || kind === 'clickhouse'
+    ? `CREATE DATABASE ${quoteId(kind, name)}`
+    : isPg(kind) || kind === 'sqlserver'
+      ? `CREATE SCHEMA ${quoteId(kind, name)}`
+      : undefined
 export function dropObject(kind: DbKind, ref: ObjRef, cascade = false): string {
   if (kind === 'mongodb') return `${mongoColl(ref.name)}.drop()`
   if (kind === 'redis') return `DEL ${JSON.stringify(ref.name)}`

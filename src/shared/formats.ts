@@ -181,7 +181,8 @@ export function createFormatter(o: FormatOptions): RowFormatter {
       `UPDATE ${qualify(s.kind, s.ref)} SET ${set.map((i) => `${name(i)} = ${v[i]}`).join(', ')} WHERE ${cols.flatMap((c, i) => (key.includes(c.name) ? [r[i] === null ? `${name(i)} IS NULL` : `${name(i)} = ${v[i]}`] : [])).join(' AND ')}`
     if (s.kind === 'oracle')
       return { start: () => '', end: () => '', row: (r) => (set.length ? oracleRow(cols, r, (v) => update(r, v)) : '') }
-    if (s.kind === 'sqlserver') return { start: () => '', end: () => '', row: (r) => (set.length ? update(r, r.map(value)) + ';\n' : '') }
+    if (s.kind === 'sqlserver' || s.kind === 'sqlite')
+      return { start: () => '', end: () => '', row: (r) => (set.length ? update(r, r.map(value)) + ';\n' : '') }
     return {
       start: () => '',
       end: () => '',

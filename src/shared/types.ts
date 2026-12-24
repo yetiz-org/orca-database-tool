@@ -25,11 +25,13 @@ export const MASK = '••••••'
 /** 'prefer' encrypts when the server can, without checking who it is. */
 export type SslMode = 'disable' | 'prefer' | 'require' | 'verify'
 
-/** A project of Orca. All its worktrees share one; `key` also tells hosts apart. */
+/** A project of Orca. All its worktrees share one, on whichever computer they are. */
 export interface Project {
   key: string
   name: string
 }
+/** Up to 0.2.0 a key began with the host, which Orca does not tell for every workspace. */
+export const bareKey = (key: string): string => key.replace(/^[^|]*\|(?!path:)/, '')
 
 export interface DataSource {
   id: string
@@ -84,6 +86,10 @@ export interface Column {
 
 /** A cell as it travels: binary is '0x…' hex, exact numerics and dates are strings. */
 export type Cell = string | number | boolean | null
+/** A value the way its database writes it, where a cell could stand for more than one. */
+export interface Written {
+  sql: string
+}
 
 export interface ObjRef {
   catalog?: string

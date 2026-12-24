@@ -401,6 +401,7 @@ describe('the built plugin in a browser', { concurrency: false }, () => {
   })
   test('export and import', async () => {
     await node('orders').click({ button: 'right' })
+    await menu('匯出與匯入')
     await menu('匯出資料')
     await p.locator('.dlg').getByRole('button', { name: '匯出' }).click()
     await p.getByRole('button', { name: '另存新檔' }).click()
@@ -408,6 +409,7 @@ describe('the built plugin in a browser', { concurrency: false }, () => {
       (window as any).saved.some((s: any) => s.name === 'orders.csv' && s.text.startsWith('id,customer_id,status,placed\n'))
     )
     await node('shop').click({ button: 'right' })
+    await menu('匯出與匯入')
     await menu('匯入檔案為新資料表')
     await p
       .locator('.dlg input[type=file]')
@@ -496,7 +498,8 @@ describe('the built plugin in a browser', { concurrency: false }, () => {
   })
   test('dump: structure for an empty place, or rows for tables that are there', async () => {
     await node('customers').click({ button: 'right' })
-    await p.getByRole('menuitem', { name: '匯出為 SQL（dump）…' }).click()
+    await menu('匯出與匯入')
+    await menu('匯出為 SQL（dump）…')
     const dlg = p.locator('.dlg'),
       box = (n: string) => dlg.getByLabel(n, { exact: true })
     assert.deepEqual(
