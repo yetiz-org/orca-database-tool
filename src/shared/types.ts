@@ -60,8 +60,10 @@ export interface DataSource {
   jdbc?: { preset?: string; url: string; driverClass?: string; jars?: string; java?: string }
   color?: string
   folder?: string
-  /** The project it belongs to; without one it is there in every project. */
-  project?: Project
+  /** The projects it belongs to; without any it is there in every project. */
+  projects?: Project[]
+  /** The only databases to list, besides the one it connects to; schemas or keyspaces where those are the top level. */
+  databases?: string[]
   readOnly?: boolean
 }
 

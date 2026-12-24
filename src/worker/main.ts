@@ -42,7 +42,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         path: w.path,
         name: w.name,
         local: !w.hostId || w.hostId === 'local',
-        focused: w.id === now?.workspaceId,
+        // Without an identity of its own, the workspace in focus is named by project and path.
+        focused: !!now?.workspaceId && [w.id, `${w.projectId}::${w.path}`].includes(now.workspaceId),
         project: projectOf(w)
       }))
     },

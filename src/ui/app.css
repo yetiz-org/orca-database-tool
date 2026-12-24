@@ -383,10 +383,13 @@ textarea.in {
   background: var(--good);
   flex: none;
 }
-.swatch {
-  width: 3px;
-  align-self: stretch;
+.tint {
+  display: flex;
   flex: none;
+  border-radius: 1px;
+  color: #fff;
+  background: var(--tint);
+  box-shadow: 0 0 0 2px var(--tint);
 }
 .empty {
   display: flex;
@@ -635,6 +638,12 @@ textarea.in {
 }
 .form .row > .in {
   flex: 1;
+}
+.form .row > .cut {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .form .in {
   width: 100%;
@@ -962,6 +971,44 @@ pre.code {
   display: inline-flex;
   gap: 6px;
   align-items: center;
+}
+.hint {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 15px;
+  height: 15px;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: help;
+}
+.hint:not(.warn-t) {
+  color: var(--dim);
+}
+.hint-text {
+  position: fixed;
+  z-index: 40;
+  max-width: 280px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--pop);
+  color: var(--pop-fg);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  box-shadow: 0 8px 28px rgb(0 0 0 / 0.25);
+}
+.picks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  max-height: 170px;
+  overflow: auto;
 }
 .chip {
   font-size: 11px;

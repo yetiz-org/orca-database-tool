@@ -54,7 +54,10 @@ export const allSources = new Cell_<DataSource[]>([])
 export const sources = new Cell_<DataSource[]>([])
 /** Null while Orca shows no workspace; then every source is listed. */
 export const project = new Cell_<Project | null>(null)
-export const here = (s: DataSource): boolean => !project.value || !s.project || s.project.key === project.value.key
+/** Every project Orca has open. */
+export const projects = new Cell_<Project[]>([])
+export const within = (s: DataSource, p: Project): boolean => !!s.projects?.some((x) => x.key === p.key)
+export const here = (s: DataSource): boolean => !project.value || !s.projects || within(s, project.value)
 /** The side panel stays while the project changes. A tab of another project is only out of sight, with its edits. */
 export const inView = (x: Tab): boolean => mode !== 'panel' || !project.value || !x.project || x.project === project.value.key
 export const connected = new Cell_<string[]>([])
@@ -156,18 +159,26 @@ export const badFile = new Cell_('')
 /** Times the open file was replaced from outside. */
 export const outside = new Cell_(0)
 
+/** Null when Orca shows none; undefined when it does not say which, and the worker has to ask. */
 let workspace: string | null | undefined,
-  asked = 0
+  asked = 0,
+  tries = 0
 /** Which tab each project had in front. */
 const front = new Map<string, string>()
-async function refreshSources(): Promise<void> {
+let latest: Promise<void> = Promise.resolve()
+/** Done when what is shown is the newest there is, whoever asked for it. */
+export function refreshSources(): Promise<void> {
+  return (latest = readSources())
+}
+async function readSources(): Promise<void> {
   const n = ++asked,
     h = await call('hello', workspace === undefined ? {} : { workspaceId: workspace })
   // A slower answer must not bring an earlier project back.
-  if (n !== asked) return
+  if (n !== asked) return latest
   const was = project.value?.key,
     now = h.project
   allSources.set(h.sources)
+  projects.set(h.projects)
   if (was !== now?.key) {
     const d = doc.value
     if (was && d.active) front.set(was, d.active)
@@ -180,6 +191,9 @@ async function refreshSources(): Promise<void> {
     }
   }
   sources.set(h.sources.filter(here))
+  // Orca may know a workspace before it lists it, as while another computer connects.
+  if (now || workspace === null) tries = 0
+  else if (tries < 6) setTimeout(() => n === asked && void refreshSources().catch(() => {}), 500 * 2 ** tries++)
   secretsKept.set(h.secrets)
   connected.set(h.connected)
   // Sessions live in the worker, so a new worker means none of the old ones exist.
@@ -276,9 +290,10 @@ export async function boot(): Promise<void> {
   let known: string | null | undefined
   // Also told of every terminal that opens or closes; only another workspace matters.
   host.on?.('workspace.changed', (p) => {
-    const id = p.context?.workspaceId ?? null
-    if (id === known) return
+    const id = p.context && p.context.workspaceId
+    if (id !== undefined && id === known) return
     known = workspace = id
+    tries = 0
     void refreshSources().catch(failed)
   })
   await refreshSources()

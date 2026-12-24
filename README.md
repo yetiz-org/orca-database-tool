@@ -25,15 +25,15 @@ Installed from git, the plugin is `yetiz-org.database-tools`; loaded from a fold
 
 | Where | What it does |
 |---|---|
-| **Database** in the right sidebar | The explorer; tables and consoles also open here in a narrow layout |
+| **Database** in the right sidebar | The explorer; tables and consoles also open here in a narrow layout. The buttons at its top connect or disconnect the selected connection and open its settings |
 | **+ → Database Workbench** in the tab bar | A wide workbench (an `.orcadb` file) that keeps its open tabs and SQL, but no passwords |
 | **Run SQL** view of a `.sql` file | Runs the file; a first line of `-- datasource: name` remembers the data source |
 | **DB** in the status bar | Shows the number of connections and uncommitted transactions; click it to open the workbench |
 
-- **Data sources**: connections per project (see below), paste a connection URL, copy the URL of a saved connection, import from `.env`, SSL, SSH tunnel, read-only mode, colors and folders
+- **Data sources**: connections per project and the databases each one lists (see below), paste a connection URL, copy the URL of a saved connection, import from `.env`, SSL, SSH tunnel, read-only mode, colors and folders
 - **Find objects**: `Ctrl+Shift+O` searches the selected database by name (system schemas excluded), without expanding it first
 - **Explorer**: schemas, tables, views, functions, procedures, sequences, triggers and types; the context menu generates SQL, renames, truncates, drops, finds usages, disables or enables triggers and constraints, recompiles, runs functions and procedures, and refreshes materialized views
-- **Console**: syntax highlighting, completion from the actual schema, checks before running (missing tables or columns, updates or deletes without a condition, and more), `F12` or `Ctrl+click` to go to a definition, multiple result tabs, parameters, manual transactions and isolation levels, cancel, execution plans (tree and flame graph), formatting, history, SQL snippets (type `sel`, `upd`, `cte` and so on, then pick one), and the structure of a table or column on hover
+- **Console**: syntax highlighting, completion from the actual schema, checks before running (missing tables or columns, updates or deletes without a condition, and more), `F12` or `Ctrl+click` to go to a definition, multiple result tabs, parameters, manual transactions and isolation levels, cancel, execution plans (tree and flame graph), formatting, saving the text as a `.sql` file, history, SQL snippets (type `sel`, `upd`, `cte` and so on, then pick one), and the structure of a table or column on hover
 - **Results**: bar or line charts, pin a result and compare it with another, sum and average of a selection
 - **Table data**: edit, add, delete and undo, preview the SQL before submitting, WHERE / ORDER BY, follow foreign keys both ways, transpose, automatic refresh, a map view for spatial data, copy in several formats, save a single value to a file or load it from one (up to 16 MB)
 - **Structure**: view DDL, create and alter tables, diagrams (SVG, Mermaid), compare two schemas and generate the SQL to synchronize them
@@ -43,11 +43,18 @@ Installed from git, the plugin is `yetiz-org.database-tools`; loaded from a fold
 
 ### Connections per project
 
-A new connection belongs to the current project. When you switch projects in Orca, the list and the sidebar tabs switch too; worktrees of the same repo share one set. Unsubmitted edits and console text are still there when you switch back.
+A new connection belongs to the current project, and can be given to more. When you switch projects in Orca, the list and the sidebar tabs switch too; worktrees of the same repo share one set. Unsubmitted edits and console text are still there when you switch back.
 
-- The context menu can **Move to project** (the current one) or **Share with all projects**; the **Advanced** tab of the settings can change this too. Connections made by earlier versions are shared with all projects.
-- To find a connection of another project, use **⋯ → Show connections of other projects** at the top right of the explorer. With no workspace open, all connections are listed.
-- Connections are stored in Orca, never in the project folder, and are not shared with the repo. A project that is removed from Orca and added again may count as a new one; move its old connections over as above.
+- Under **Belongs to** on the **Advanced** tab of the settings, tick the projects a connection belongs to, or **All projects**.
+- The context menu can **Move to project** (the current one, and leave the others), **Remove from project** or **Share with all projects**.
+- The explorer lists only the connections of the current project and those shared with all projects. To use one of another project, choose **⋯ → Add from another project…** at the top right.
+- Connections are stored in Orca, never in the project folder, and are not shared with the repo. A project that is removed from Orca and added again may count as a new one; bring its old connections back with **Add from another project…**.
+
+### Choose the databases of a connection
+
+**Choose databases…**, in the settings or the connection's context menu, connects and lists every database the account can see. Tick those to show; with none ticked, all are shown. The explorer, the console and the other pickers then list only these, plus the default database of the connection. For Oracle the list holds schemas, for Cassandra and Keyspaces keyspaces.
+
+This only shortens the lists. It is not a permission: SQL in the console can still name any database the account can reach.
 
 ### Copy a connection URL
 
@@ -174,7 +181,7 @@ Choose **Amazon DynamoDB** as the database type and enter the AWS region. Sign i
 - Running native tools such as `pg_dump` and `mysqldump` (there is a built-in SQL dump); mapping DDL files
 - Scripts in custom exports, which use templates only
 - SQL refactoring (extract a CTE or function, add aliases)
-- Choosing which schemas to show (system schemas can only be shown or hidden together)
+- Choosing which schemas of one PostgreSQL or SQL Server database to show (system schemas can only be shown or hidden together)
 - Editing a CSV file as a table (it can be imported into one); a notebook mode for the console
 - Results inside the editor; tracking local changes to object source; run configurations for scripts; tSQLt and utPLSQL tests
 - Introspection levels, linked server mapping, table sampling, per-cell language, a full SQL log (only query history), driver diagnostics

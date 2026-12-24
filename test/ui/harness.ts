@@ -79,7 +79,9 @@ export async function open() {
     default: (o: unknown) => Promise<void>
     deactivate: () => Promise<void>
   }
-  let focused: string | null = null
+  let focused: string | null = null,
+    nameless = false,
+    failing = 0
   const spaces = [
     ['w1', 'shop', 'p1', 'main'],
     ['w2', 'shop', 'p1', 'feature'],
@@ -110,10 +112,12 @@ export async function open() {
         m === 'secrets.protection'
           ? { status: 'os-keyring' }
           : m === 'workspace.list'
-            ? { workspaces: focused ? spaces : [] }
+            ? failing-- > 0
+              ? Promise.reject(new Error('host not reachable'))
+              : { workspaces: focused ? spaces : [] }
             : m === 'workspace.readContext'
               ? focused
-                ? { workspaceId: focused }
+                ? { workspaceId: nameless ? spaces.filter((x) => x.id === focused).map((x) => `${x.projectId}::${x.path}`)[0] : focused }
                 : null
               : {}
     }
@@ -173,13 +177,18 @@ export async function open() {
       handlers.clear()
       await main.default(api)
     },
-    /** Shows another workspace, the way Orca does: the worker can ask, and every frame is told. */
-    async show(p: Page, id: string | null) {
+    /** Shows another workspace, the way Orca does: the worker can ask, and every frame is told, but not the id of one that has none but its path. `down`: how often Orca fails to list them first. */
+    async show(p: Page, id: string | null, o: { nameless?: boolean; down?: number } = {}) {
       focused = id
-      await p.evaluate((x) => {
-        for (const f of (window as any).watch ?? [])
-          f({ context: x === null ? null : { workspaceId: x, branch: 'main', displayName: x, terminals: [] } })
-      }, id)
+      nameless = !!o.nameless
+      failing = o.down ?? 0
+      await p.evaluate(
+        ([x, hide]) => {
+          for (const f of (window as any).watch ?? [])
+            f({ context: x === null ? null : { ...(hide ? {} : { workspaceId: x }), branch: 'main', displayName: x, terminals: [] } })
+        },
+        [id, nameless] as const
+      )
     },
     host,
     commands,

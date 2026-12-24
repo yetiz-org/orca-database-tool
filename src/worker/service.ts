@@ -119,7 +119,9 @@ export class Service {
     )
   }
   async start(): Promise<void> {
-    this.sources = ((await this.host.storage.get('dataSources')) as DataSource[] | null) ?? []
+    // Version 0.1.0 kept one project for each source.
+    const saved = (await this.host.storage.get('dataSources')) as (DataSource & { project?: Project })[] | null
+    this.sources = (saved ?? []).map(({ project, ...s }) => (project ? { ...s, projects: [project] } : s))
     this.history = ((await this.host.storage.get('history')) as HistoryItem[] | null) ?? []
     this.announce()
   }
@@ -172,12 +174,6 @@ export class Service {
     this.memory.set(id, mem)
     return kept
   }
-  /** Which project a window is looking at, or null when it shows none. */
-  private async project(workspaceId?: string | null): Promise<Project | null> {
-    if (workspaceId === null) return null
-    const w = (await this.host.workspaces().catch(() => [])).find((x) => (workspaceId ? x.id === workspaceId : x.focused))
-    return w ? w.project : null
-  }
   private saveSources(): Promise<void> {
     this.saving = this.saving.catch(() => {}).then(() => this.host.storage.set('dataSources', this.sources))
     return this.saving
@@ -185,13 +181,19 @@ export class Service {
 
   readonly methods = {
     /** `workspaceId`: the workspace a window says it shows now; without it, the one Orca has in focus. */
-    hello: async (p: { workspaceId?: string | null } = {}) => ({
-      epoch: this.epoch,
-      sources: this.sources,
-      project: await this.project(p.workspaceId),
-      secrets: await this.host.secrets.available(),
-      ...this.sessions.stats()
-    }),
+    hello: async ({ workspaceId }: { workspaceId?: string | null } = {}) => {
+      const spaces = await this.host.workspaces().catch(() => []),
+        shown = workspaceId === null ? undefined : spaces.find((x) => (workspaceId ? x.id === workspaceId : x.focused))
+      return {
+        epoch: this.epoch,
+        sources: this.sources,
+        /** The one the window is looking at, or null when it shows none. */
+        project: shown?.project ?? null,
+        projects: [...new Map(spaces.map((x) => [x.project.key, x.project])).values()],
+        secrets: await this.host.secrets.available(),
+        ...this.sessions.stats()
+      }
+    },
     'ds.save': async (p: { source: DataSource; secrets?: Secrets }) => {
       const { source: s, secrets } = hideOptions(clean(p.source), p.secrets, await this.secretsOf(p.source.id)),
         i = this.sources.findIndex((x) => x.id === s.id)
@@ -205,14 +207,12 @@ export class Service {
       this.host.post('sources', {})
       return { source: s, kept }
     },
-    /** Gives a source to a project, or to all of them. */
-    'ds.move': async (p: { id: string; project: Project | null }) => {
-      this.source(p.id)
-      this.sources = this.sources.map((s) => {
-        if (s.id !== p.id) return s
-        const { project: _, ...rest } = s
-        return p.project ? { ...rest, project: { key: p.project.key, name: p.project.name } } : rest
-      })
+    /** The projects a source belongs to, or the databases it lists; none of them means all. */
+    'ds.assign': async (p: { id: string; projects?: Project[]; databases?: string[] }) => {
+      const next = { ...this.source(p.id), ...p }
+      if (!next.projects?.length) delete next.projects
+      if (!next.databases?.length) delete next.databases
+      this.sources = this.sources.map((s) => (s.id === p.id ? next : s))
       await this.saveSources()
       this.host.post('sources', {})
     },
@@ -239,18 +239,11 @@ export class Service {
       this.host.post('sources', {})
     },
     'ds.test': async (p: { source: DataSource; secrets?: Secrets }) => {
-      const old = await this.secretsOf(p.source.id),
-        { source: s, secrets } = hideOptions(clean(p.source), p.secrets, old),
-        t0 = performance.now()
-      const given = Object.fromEntries(Object.entries(secrets).filter(([, v]) => v !== undefined))
-      const { conn, release } = await openConnection(s, { ...old, ...given }, undefined, this.sessions.tunnels)
-      try {
-        return { version: conn.version.split('\n')[0], ms: Math.round(performance.now() - t0) }
-      } finally {
-        await conn.close()
-        release()
-      }
+      const t0 = performance.now()
+      return this.probe(p, async (c) => ({ version: c.version.split('\n')[0], ms: Math.round(performance.now() - t0) }))
     },
+    /** Every database this account can see. */
+    'ds.databases': (p: { source: DataSource; secrets?: Secrets }) => this.probe(p, (c, d) => (d.catalogs ?? d.schemas)(c)),
     'ds.disconnect': async (p: { id: string }) => {
       this.sessions.closeWhere((d) => d === p.id)
     },
@@ -294,8 +287,10 @@ export class Service {
       }).id,
 
     // ---- explorer --------------------------------------------------------
-    'tree.catalogs': (p: { ds: string }) => this.meta(p.ds, undefined, async (c, d) => (d.catalogs ? d.catalogs(c) : [])),
-    'tree.schemas': (p: { ds: string; catalog?: string }) => this.meta(p.ds, p.catalog, (c, d) => d.schemas(c)),
+    'tree.catalogs': (p: { ds: string }) =>
+      this.meta(p.ds, undefined, async (c, d) => (d.catalogs ? this.chosen(p.ds, await d.catalogs(c)) : [])),
+    'tree.schemas': (p: { ds: string; catalog?: string }) =>
+      this.meta(p.ds, p.catalog, async (c, d) => (d.catalogs ? d.schemas(c) : this.chosen(p.ds, await d.schemas(c)))),
     'tree.objects': (p: { ds: string; catalog?: string; schema: string }) => this.meta(p.ds, p.catalog, (c, d) => d.objects(c, p.schema)),
     'tree.table': (p: { ds: string; ref: ObjRef }) =>
       this.meta(p.ds, p.ref.catalog, async (c, d) => (await d.describe(c, p.ref.schema ?? '', p.ref.name))[0] ?? null),
@@ -1116,6 +1111,24 @@ export class Service {
     if (!d) throw new DbError('This comparison is no longer in memory; run it again')
     return d
   }
+  /** Connects with settings that may not be saved yet, for one question. */
+  private async probe<T>(p: { source: DataSource; secrets?: Secrets }, ask: (c: Connection, d: Driver) => Promise<T>): Promise<T> {
+    const old = await this.secretsOf(p.source.id),
+      { source: s, secrets } = hideOptions(clean(p.source), p.secrets, old),
+      given = Object.fromEntries(Object.entries(secrets).filter(([, v]) => v !== undefined))
+    const { conn, driver, release } = await openConnection(s, { ...old, ...given }, undefined, this.sessions.tunnels)
+    try {
+      return await ask(conn, driver)
+    } finally {
+      await conn.close()
+      release()
+    }
+  }
+  /** Those the source is set to list. The one it is connected to stays, since statements run there. */
+  private chosen<T extends { name: string; current: boolean }>(ds: string, all: T[]): T[] {
+    const only = this.source(ds).databases
+    return only ? all.filter((x) => x.current || only.includes(x.name)) : all
+  }
   private meta<T>(ds: string, catalog: string | undefined, fn: (c: Connection, d: Driver) => Promise<T>): Promise<T> {
     return this.sessions.get(ds, catalog, 'meta').use(fn)
   }
@@ -1629,7 +1642,7 @@ function exportSelect(s: DataSource, table: TableInfo | undefined, f: { ref: Obj
 /** Keeps only known fields, so nothing secret typed elsewhere ends up in plain storage. */
 function clean(s: DataSource): DataSource {
   if (!DIALECTS[s.kind]) throw new DbError(`Unknown database kind ${s.kind}`)
-  const { id, name, kind, host, port, database, user, file, ssl, ssh, aws, options, jdbc, color, folder, project, readOnly } = s
+  const { id, name, kind, host, port, database, user, file, ssl, ssh, aws, options, jdbc, color, folder, projects, databases, readOnly } = s
   if (!name?.trim()) throw new DbError('Enter a name')
   if (
     jdbc?.url &&
@@ -1654,7 +1667,8 @@ function clean(s: DataSource): DataSource {
       jdbc,
       color,
       folder,
-      project: project ? { key: project.key, name: project.name } : undefined,
+      projects: projects?.length ? projects.map(({ key, name }) => ({ key, name })) : undefined,
+      databases: databases?.length ? databases : undefined,
       readOnly
     })
   ) as DataSource

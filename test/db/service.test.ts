@@ -60,6 +60,47 @@ test('error position, notices, parameters, big cells, several databases', async 
     await h.service.stop()
   }
 })
+test('a source lists only the databases chosen for it', async () => {
+  const my = { kind: 'mysql' as const, ...at('mysql', 3306), user: 'root', ssl: { mode: 'prefer' as const } }
+  for (const [src, tree] of [
+    [pg, 'tree.catalogs'],
+    [my, 'tree.schemas']
+  ] as const) {
+    const h = await connect(src),
+      names = async () => (await h.m[tree]({ ds: h.ds })).map((x) => x.name),
+      saved = () => (h.host.data.get('dataSources') as any[])[0]
+    try {
+      for (const n of ['odbt_a', 'odbt_b', 'odbt_c']) {
+        await h.run(`drop database if exists ${n}`)
+        ok(await h.run(`create database ${n}`))
+      }
+      const { sources } = await h.m.hello(),
+        every = await h.m['ds.databases']({ source: sources[0]! }),
+        now = every.filter((x) => x.current).map((x) => x.name)
+      assert.deepEqual(
+        await names(),
+        every.map((x) => x.name)
+      )
+      assert.ok(['odbt_a', 'odbt_b', 'odbt_c'].every((n) => every.some((x) => x.name === n)))
+      await h.m['ds.assign']({ id: h.ds, databases: ['odbt_a', 'odbt_c', 'gone'] })
+      assert.deepEqual((await names()).sort(), ['odbt_a', 'odbt_c', ...now].sort(), 'those chosen, and the one it is connected to')
+      assert.equal((await h.m['ds.databases']({ source: saved() })).length, every.length, 'the list to choose from stays whole')
+      // The projects are another choice, and neither touches the other.
+      await h.m['ds.assign']({ id: h.ds, projects: [{ key: 'a', name: 'A' }] })
+      assert.deepEqual([saved().databases, saved().projects.length], [['odbt_a', 'odbt_c', 'gone'], 1])
+      await h.m['ds.assign']({ id: h.ds, databases: [] })
+      assert.ok(!('databases' in saved()) && saved().projects.length === 1)
+      assert.deepEqual(
+        await names(),
+        every.map((x) => x.name)
+      )
+      await assert.rejects(h.m['ds.databases']({ source: { ...sources[0]!, id: 'new' }, secrets: { password: 'wrong' } }))
+      for (const n of ['odbt_a', 'odbt_b', 'odbt_c']) ok(await h.run(`drop database ${n}`))
+    } finally {
+      await h.service.stop()
+    }
+  }
+})
 test('copy between databases', async () => {
   const h = await connect(pg),
     my = await connect({ kind: 'mysql', ...at('mysql', 3306), user: 'root', ssl: { mode: 'prefer' } })
@@ -179,19 +220,34 @@ test('sources belong to projects', async () => {
   try {
     const at = async (workspaceId?: string | null) => (await h.m.hello(workspaceId === undefined ? {} : { workspaceId })).project?.key
     assert.deepEqual([await at(), await at('a2'), await at('b1'), await at('gone'), await at(null)], ['a', 'a', 'b', undefined, undefined])
+    const a = { key: 'a', name: 'A' },
+      b = { key: 'b', name: 'B' }
+    assert.deepEqual((await h.m.hello()).projects, [a, b])
     const s = (
       await h.m['ds.save']({
-        source: { id: '', name: 'one', kind: 'sqlite', file: '/x.db', project: { key: 'a', name: 'A', more: 1 } as any },
+        source: { id: '', name: 'one', kind: 'sqlite', file: '/x.db', projects: [{ key: 'a', name: 'A', more: 1 } as any, b] },
         secrets: { password: 'pw' }
       })
     ).source
-    assert.deepEqual(s.project, { key: 'a', name: 'A' })
-    await h.m['ds.move']({ id: s.id, project: { key: 'b', name: 'B' } })
-    assert.deepEqual((await h.m.hello()).sources[0]!.project, { key: 'b', name: 'B' })
-    assert.equal((await h.m['ds.duplicate']({ id: s.id })).project!.key, 'b')
-    await h.m['ds.move']({ id: s.id, project: null })
-    assert.ok(!('project' in (h.host.data.get('dataSources') as any[])[0]))
-    await assert.rejects(h.m['ds.move']({ id: 'nope', project: null }), /no longer exists/)
+    assert.deepEqual(s.projects, [a, b])
+    await h.m['ds.assign']({ id: s.id, projects: [b] })
+    assert.deepEqual((await h.m.hello()).sources[0]!.projects, [b])
+    assert.deepEqual((await h.m['ds.duplicate']({ id: s.id })).projects, [b])
+    await h.m['ds.assign']({ id: s.id, projects: [] })
+    assert.ok(!('projects' in (h.host.data.get('dataSources') as any[])[0]))
+    assert.ok(!('projects' in (await h.m['ds.save']({ source: { ...s, id: 'none', projects: [] } })).source))
+    await assert.rejects(h.m['ds.assign']({ id: 'nope', projects: [] }), /no longer exists/)
+    // What version 0.1.0 saved.
+    const { projects: _, ...old } = s
+    await h.host.storage.set('dataSources', [
+      { ...old, project: a },
+      { ...old, id: 'all' }
+    ])
+    await h.service.start()
+    assert.deepEqual((await h.m.hello()).sources, [
+      { ...old, projects: [a] },
+      { ...old, id: 'all' }
+    ])
     const pg = { id: s.id, name: 'x', kind: 'postgres' as const, host: 'h', port: 1, user: 'u' }
     assert.deepEqual(await h.m['ds.url']({ source: pg }), { url: 'postgresql://u:pw@h:1', password: true })
     assert.deepEqual(await h.m['ds.url']({ source: pg, password: '' }), { url: 'postgresql://u@h:1', password: false })

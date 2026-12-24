@@ -503,9 +503,11 @@ describe('the built plugin in a browser', { concurrency: false }, () => {
       [await box('結構').isChecked(), await box('資料').isChecked(), await box('先清空既有資料列').isChecked()],
       [true, true, false]
     )
+    await dlg.locator('.hint').hover()
     await dlg.getByText('不會刪除或改動既有的資料表').waitFor()
     await box('先清空既有資料列').check()
     assert.deepEqual([await box('結構').isChecked(), await box('資料').isChecked()], [false, true])
+    await dlg.locator('.hint').hover()
     await dlg.getByText('資料表本身、權限與觸發程序都不動').waitFor()
     await shot(p, '11b-dump')
     await box('結構').check()

@@ -5,7 +5,7 @@ import { DIALECTS } from '../shared/dialects.ts'
 import { classify, codeOnly, findParams, splitStatements } from '../shared/split.ts'
 import { aliasOf } from '../shared/lint.ts'
 import type { Cell, DataSource, JobState, PlanNode, ResultSet, StatementResult, TableInfo } from '../shared/types.ts'
-import { ApiError, call, copyText, follow } from './api.ts'
+import { ApiError, call, copyText, follow, host } from './api.ts'
 import { type EditorHandle, SqlEditor } from './editor.tsx'
 import { Grid, type Range, summarize } from './grid.tsx'
 import { nRows, t } from './i18n.ts'
@@ -134,7 +134,7 @@ export function Console({ tab }: { tab: ConsoleTab }) {
     return () => {
       on = false
     }
-  }, [ds?.id, tab.catalog])
+  }, [ds?.id, ds?.databases?.join('\0'), tab.catalog])
   useEffect(() => {
     if (tx.open) dirty.set(tab.id, t('有未提交的交易', 'has an open transaction'))
     else dirty.delete(tab.id)
@@ -475,6 +475,19 @@ export function Console({ tab }: { tab: ConsoleTab }) {
                 },
                 null,
                 { label: t('格式化 SQL', 'Format SQL'), icon: 'braces', key: '⇧Alt+F', disabled: !d?.formatter || locked, run: tidy },
+                ...(host.files && !sqlFile.value
+                  ? [
+                      {
+                        label: t('存成 .sql 檔…', 'Save as a .sql file…'),
+                        icon: 'save',
+                        disabled: !tab.sql.trim(),
+                        run: () =>
+                          host
+                            .files!.saveAs({ suggestedName: `${tab.title}.sql`, mimeType: 'application/sql', data: tab.sql })
+                            .catch(failed)
+                      }
+                    ]
+                  : []),
                 {
                   label: t('匯出查詢結果到檔案…', 'Export query to file…'),
                   icon: 'save',

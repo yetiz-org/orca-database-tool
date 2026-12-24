@@ -6,24 +6,26 @@ import type { DataSource, ObjInfo, ObjKind, ObjRef, TableInfo } from '../shared/
 import { call, copyText } from './api.ts'
 import { t } from './i18n.ts'
 import { Btn, Icon, type MenuItem, Spin, confirmBox, mod, openMenu, promptBox } from './kit.tsx'
-import { detectDialog, sourceDialog } from './sources.tsx'
+import { databasesDialog, detectDialog, listable, othersDialog, sourceDialog } from './sources.tsx'
 import {
   allSources,
   closeTab,
   connected,
   doc,
   failed,
-  here,
   project,
   mode,
   openConsole,
   openData,
   openDdl as openDdlOf,
   openTab,
+  refreshSources,
+  sourceOf,
   sources,
   toast,
   uid,
-  useCell
+  useCell,
+  within
 } from './store.ts'
 import { runSql, tableDialog } from './structure.tsx'
 import { findDialog } from './find.tsx'
@@ -82,12 +84,9 @@ const GROUPS: [ObjKind, () => string][] = [
 const BROWSE = new Set<ObjKind>(['table', 'view', 'matview', 'collection', 'key'])
 
 export function Explorer() {
-  const mine = useCell(sources),
-    all = useCell(allSources),
+  const list = useCell(sources),
+    others = useCell(allSources).length - list.length,
     at = useCell(project),
-    [others, setOthers] = useState(false),
-    foreign = all.filter((s) => !here(s)),
-    list = others ? all : mine,
     live = useCell(connected),
     [open, setOpen] = useState(new Set<string>()),
     [data, setData] = useState(new Map<string, unknown>()),
@@ -124,7 +123,7 @@ export function Explorer() {
     const d = n.ds && DIALECTS[n.ds.kind]
     if (n.type === 'source')
       return fetch_(n.key, async () =>
-        d!.catalogs && !n.ds!.database
+        d!.catalogs && (!n.ds!.database || n.ds!.databases)
           ? { catalogs: await call('tree.catalogs', { ds: n.ds!.id }) }
           : { schemas: await call('tree.schemas', at) }
       )
@@ -182,7 +181,9 @@ export function Explorer() {
             depth: dep,
             ...(c.current ? { note: t('預設', 'default') } : {})
           })
-        const l = (x.schemas ?? []).filter((s) => system || !d.systemSchemas?.test(s.name) || s.current)
+        const l = (x.schemas ?? []).filter(
+          (s) => system || !d.systemSchemas?.test(s.name) || s.current || n.ds!.databases?.includes(s.name)
+        )
         // A database without schemas shows its objects directly.
         if (l.length === 1 && l[0]!.name === '') {
           const s: Node = { ...base, key: `${n.key}/s:`, type: 'schema', name: '', icon: 'schema', schema: '', depth: n.depth }
@@ -288,39 +289,41 @@ export function Explorer() {
       out.push(n)
       if (!n.leaf && open.has(n.key)) kids(n)
     }
-    const sourceNode = (s: DataSource, depth: number) =>
+    const sourceNode = (s: DataSource, depth: number, under = '') =>
       add({
-        key: s.id,
+        key: under + s.id,
         type: 'source',
         name: s.name,
         icon: 'db',
         note: [
           DIALECTS[s.kind].label,
-          s.readOnly && t('唯讀', 'read-only'),
-          at ? !s.project && t('所有專案', 'all projects') : s.project?.name
+          s.readOnly && 'RO',
+          !s.projects
+            ? at && t('所有專案', 'all projects')
+            : at && s.projects.length > 1 && t(`${s.projects.length} 個專案`, `${s.projects.length} projects`)
         ]
           .filter(Boolean)
           .join(' · '),
         ds: s,
         depth
       })
-    // Those of other projects stand apart, each under its project's name.
-    const list_ = list.filter(here),
-      folders = [...new Set(list_.map((s) => s.folder).filter((f): f is string => !!f))].sort()
+    // With no project in view, each one's connections are under its name.
+    const loose = at ? list : list.filter((s) => !s.projects)
+    if (!at)
+      for (const [key, name] of new Map(list.flatMap((s) => (s.projects ?? []).map((x) => [x.key, x.name])))) {
+        const n: Node = { key: `project:${key}`, type: 'folder', name, icon: 'schema', depth: 0 }
+        out.push(n)
+        if (open.has(n.key)) for (const s of list.filter((x) => within(x, { key, name }))) sourceNode(s, 1, `${n.key}/`)
+      }
+    const folders = [...new Set(loose.map((s) => s.folder).filter((f): f is string => !!f))].sort()
     for (const f of folders) {
       const n: Node = { key: `folder:${f}`, type: 'folder', name: f, icon: 'schema', depth: 0 }
       out.push(n)
-      if (open.has(n.key)) for (const s of list_.filter((x) => x.folder === f)) sourceNode(s, 1)
+      if (open.has(n.key)) for (const s of loose.filter((x) => x.folder === f)) sourceNode(s, 1)
     }
-    for (const s of list_.filter((x) => !x.folder)) sourceNode(s, 0)
-    if (others)
-      for (const [key, name] of new Map(foreign.map((s) => [s.project!.key, s.project!.name]))) {
-        const n: Node = { key: `project:${key}`, type: 'folder', name, note: t('其他專案', 'another project'), icon: 'schema', depth: 0 }
-        out.push(n)
-        if (open.has(n.key)) for (const s of foreign.filter((x) => x.project!.key === key)) sourceNode(s, 1)
-      }
+    for (const s of loose.filter((x) => !x.folder)) sourceNode(s, 0)
     return out
-  }, [list, open, data, loading, filter, system, at, others])
+  }, [list, open, data, loading, filter, system, at])
 
   const refresh = (n: Node) => {
     const root =
@@ -330,6 +333,22 @@ export function Explorer() {
     setData((m) => new Map([...m].filter(([k]) => k !== root.key && !k.startsWith(root.key + '/'))))
     void load(root, true)
     for (const x of nodes) if (x.key.startsWith(root.key + '/') && open.has(x.key) && x.type !== 'group') void load(x, true)
+  }
+  /** After its settings changed: they decide what is loaded. */
+  const reload = async (n: Node) => {
+    await refreshSources()
+    refresh({ ...n, ds: sourceOf(n.ds!.id) ?? n.ds! })
+  }
+  const connect = (n: Node) => {
+    setOpen((o) => new Set(o).add(n.key))
+    refresh(n)
+  }
+  const disconnect = async (n: Node) => {
+    await call('ds.disconnect', { id: n.ds!.id })
+    setOpen((o) => new Set([...o].filter((k) => !k.includes(n.ds!.id))))
+  }
+  const edit = async (n: Node) => {
+    if (await sourceDialog(n.ds)) await reload(n)
   }
   const activate = (n: Node) => {
     if (n.type === 'object' && n.ref) {
@@ -427,15 +446,9 @@ export function Explorer() {
         { label: t('新增主控台', 'New console'), icon: 'term', run: () => openConsole(s) },
         { label: t('尋找物件…', 'Find object…'), icon: 'search', key: `${mod}⇧O`, run: () => findDialog(s!) },
         { label: t('重新整理', 'Refresh'), icon: 'refresh', run: () => refresh(n) },
-        {
-          label: t('中斷連線', 'Disconnect'),
-          icon: 'stop',
-          disabled: !live.includes(s!.id),
-          run: async () => {
-            await call('ds.disconnect', { id: s!.id })
-            setOpen((o) => new Set([...o].filter((k) => !k.startsWith(s!.id))))
-          }
-        },
+        live.includes(s!.id)
+          ? { label: t('中斷連線', 'Disconnect'), icon: 'unplug', run: () => disconnect(n) }
+          : { label: t('連線', 'Connect'), icon: 'plug', run: () => connect(n) },
         {
           label: t('使用者與權限', 'Users and permissions'),
           icon: 'key',
@@ -447,11 +460,13 @@ export function Explorer() {
             )
         },
         null,
+        { label: t('設定…', 'Properties…'), icon: 'gear', run: () => edit(n) },
         {
-          label: t('設定…', 'Properties…'),
-          icon: 'gear',
+          label: t('選擇資料庫…', 'Choose databases…'),
+          icon: 'db',
+          disabled: !listable(s!.kind),
           run: async () => {
-            if (await sourceDialog(s)) refresh(n)
+            if (await databasesDialog(s!)) await reload(n)
           }
         },
         {
@@ -462,21 +477,30 @@ export function Explorer() {
             if (copyText(toUrl(s!))) toast(t('已複製，不含密碼', 'Copied, without the password'))
           }
         },
-        ...(at && s!.project?.key !== at.key
+        ...(at && s!.projects?.length !== 1
           ? [
               {
                 label: t(`移到專案「${at.name}」`, `Move to project ${at.name}`),
                 icon: 'schema',
-                run: () => call('ds.move', { id: s!.id, project: at })
+                run: () => call('ds.assign', { id: s!.id, projects: [at] })
               }
             ]
           : []),
-        ...(s!.project
+        ...(at && s!.projects && s!.projects.length > 1
+          ? [
+              {
+                label: t(`從專案「${at.name}」移除`, `Remove from project ${at.name}`),
+                icon: 'schema',
+                run: () => call('ds.assign', { id: s!.id, projects: s!.projects!.filter((x) => x.key !== at.key) })
+              }
+            ]
+          : []),
+        ...(s!.projects
           ? [
               {
                 label: t('改為所有專案共用', 'Share with all projects'),
                 icon: 'schema',
-                run: () => call('ds.move', { id: s!.id, project: null })
+                run: () => call('ds.assign', { id: s!.id, projects: [] })
               }
             ]
           : []),
@@ -877,6 +901,8 @@ export function Explorer() {
     e.preventDefault()
   }
   const chosen = nodes[i],
+    source = chosen?.type === 'source' ? chosen : undefined,
+    linked = !!source && live.includes(source.ds!.id),
     pickedDs = chosen?.ds ?? (list.length === 1 ? list[0] : undefined)
   const seek = () => {
       if (pickedDs) void findDialog(pickedDs, chosen?.catalog)
@@ -895,20 +921,9 @@ export function Explorer() {
     return () => removeEventListener('keydown', f)
   }, [])
   const tools: MenuItem[] = [
-    ...(foreign.length || others
-      ? [
-          {
-            label: others
-              ? t('隱藏其他專案的連線', 'Hide connections of other projects')
-              : t(`顯示其他專案的連線（${foreign.length}）`, `Show connections of other projects (${foreign.length})`),
-            icon: 'schema',
-            run: () => setOthers(!others)
-          },
-          null
-        ]
-      : []),
     { label: t('尋找物件…', 'Find object…'), icon: 'search', key: `${mod}⇧O`, disabled: !pickedDs, run: seek },
     { label: t('從 .env 匯入…', 'Import from .env…'), icon: 'up', run: () => detectDialog() },
+    ...(others ? [{ label: t('加入其他專案的連線…', 'Add from another project…'), icon: 'schema', run: () => othersDialog() }] : []),
     {
       label: t('比較結構', 'Compare structure'),
       icon: 'diff',
@@ -931,6 +946,13 @@ export function Explorer() {
           disabled={!list.length}
           onClick={() => openConsole(pickedDs, chosen ? ctx(chosen) : {})}
         />
+        <Btn
+          icon={linked ? 'unplug' : 'plug'}
+          title={linked ? t('中斷連線', 'Disconnect') : t('連線', 'Connect')}
+          disabled={!source || loading.has(source.key)}
+          onClick={() => (linked ? void disconnect(source!).catch(failed) : connect(source!))}
+        />
+        <Btn icon="gear" title={t('設定', 'Properties')} disabled={!source} onClick={() => void edit(source!).catch(failed)} />
         <Btn icon="refresh" title={t('重新整理', 'Refresh')} disabled={!chosen?.ds} onClick={() => chosen && refresh(chosen)} />
         <span class="sp" />
         {mode === 'panel' && (
@@ -988,19 +1010,12 @@ export function Explorer() {
         <div class="empty">
           <Icon n="db" />
           <h3>
-            {at && all.length
-              ? t('這個專案還沒有資料來源', 'This project has no data sources yet')
-              : t('還沒有資料來源', 'No data sources yet')}
+            {others ? t('這個專案還沒有資料來源', 'This project has no data sources yet') : t('還沒有資料來源', 'No data sources yet')}
           </h3>
           <p>{t('新增一個連線，就能瀏覽資料表、執行查詢與編輯資料。', 'Add a connection to browse tables, run queries and edit data.')}</p>
           <Btn kind="go" icon="plus" label={t('新增資料來源', 'New data source')} onClick={() => sourceDialog()} />
           <Btn label={t('從 .env 匯入…', 'Import from .env…')} onClick={() => detectDialog()} />
-          {foreign.length > 0 && (
-            <Btn
-              label={t(`顯示其他專案的連線（${foreign.length}）`, `Show connections of other projects (${foreign.length})`)}
-              onClick={() => setOthers(true)}
-            />
-          )}
+          {others > 0 && <Btn label={t('加入其他專案的連線…', 'Add from another project…')} onClick={() => othersDialog()} />}
         </div>
       ) : (
         <div
@@ -1037,7 +1052,6 @@ export function Explorer() {
                   openMenu(e, menu(n))
                 }}
               >
-                {n.ds?.color && <span class="swatch" style={{ background: n.ds.color }} />}
                 <span
                   class={`tw ${open.has(n.key) ? 'open' : ''}`}
                   onClick={(e) => {
@@ -1048,9 +1062,15 @@ export function Explorer() {
                 >
                   {loading.has(n.key) ? <Spin /> : !n.leaf && <Icon n="right" />}
                 </span>
-                {n.icon && <Icon n={n.icon} {...(n.color ? { c: n.color } : n.bad ? { c: 'var(--bad)' } : {})} />}
+                {n.type === 'source' && n.ds!.color ? (
+                  <span class="tint" style={{ '--tint': n.ds!.color }}>
+                    <Icon n="db" />
+                  </span>
+                ) : (
+                  n.icon && <Icon n={n.icon} {...(n.color ? { c: n.color } : n.bad ? { c: 'var(--bad)' } : {})} />
+                )}
                 <span class={`nm ${n.bad ? 'bad-t' : n.type === 'message' ? 'dim' : ''}`}>{n.name}</span>
-                {n.type === 'source' && live.includes(n.key) && <span class="live" title={t('已連線', 'Connected')} />}
+                {n.type === 'source' && live.includes(n.ds!.id) && <span class="live" title={t('已連線', 'Connected')} />}
                 <span class="nt">{n.note}</span>
               </div>
             ))}

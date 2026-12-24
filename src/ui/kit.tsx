@@ -1,5 +1,5 @@
 import type { ComponentChildren, JSX } from 'preact'
-import { useLayoutEffect, useRef } from 'preact/hooks'
+import { useLayoutEffect, useRef, useState } from 'preact/hooks'
 import { t } from './i18n.ts'
 import { Cell_, toasts, useCell } from './store.ts'
 
@@ -22,6 +22,8 @@ const PATHS: Record<string, string> = {
   x: 'M4 4l8 8M12 4l-8 8',
   play: 'M5 3l8 5-8 5z',
   stop: 'M4 4h8v8H4z',
+  plug: 'M5.500 2v3M10.500 2v3M4 5h8v2.500a4 4 0 01-8 0zM8 11.500V14',
+  unplug: 'M5.500 2v3M10.500 2v3M4 5h8v2.500a4 4 0 01-8 0zM8 11.500V14M2 2l12 12',
   refresh: 'M13 8a5 5 0 11-1.500-3.500M13 2v3h-3',
   gear: 'M8 5.800a2.200 2.200 0 100 4.400 2.200 2.200 0 000-4.400zM8 1.500v2M8 12.500v2M1.500 8h2M12.500 8h2M3.400 3.400l1.400 1.400M11.200 11.200l1.400 1.400M12.600 3.400l-1.400 1.400M4.800 11.200l-1.400 1.400',
   trash: 'M3 4.500h10M6 4.500V3h4v1.500M4.500 4.500l.6 9h5.800l.6-9M7 7v4M9 7v4',
@@ -300,6 +302,76 @@ export function Menu({ onError }: { onError: (e: unknown) => void }) {
           <hr key={i} />
         )
       )}
+    </div>
+  )
+}
+/** Help that keeps out of the way: a mark, and its text while it is pointed at or focused. */
+export function Hint({ text, warn }: { text: string; warn?: boolean }) {
+  const [at, setAt] = useState<Record<string, number>>(),
+    show = (e: Event) => {
+      const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
+      setAt({
+        left: Math.max(8, Math.min(r.left - 8, innerWidth - 288)),
+        ...(r.bottom > innerHeight * 0.65 ? { bottom: innerHeight - r.top + 6 } : { top: r.bottom + 6 })
+      })
+    },
+    hide = () => setAt(undefined)
+  return (
+    <span
+      class={`hint ${warn ? 'warn-t' : ''}`}
+      role="img"
+      aria-label={text}
+      tabIndex={0}
+      onMouseEnter={show}
+      onMouseLeave={hide}
+      onFocus={show}
+      onBlur={hide}
+    >
+      !
+      {at && (
+        <span class="hint-text" style={at}>
+          {text}
+        </span>
+      )}
+    </span>
+  )
+}
+/** Ticks some of a list, or all of it by ticking none. The last one stays, so that a slip does not turn into everything. */
+export function Picks({
+  label,
+  all,
+  items,
+  value,
+  onChange
+}: {
+  label: string
+  all: string
+  /** `fixed`: always part of the choice. */
+  items: { key: string; name: string; note?: string; fixed?: boolean }[]
+  value: string[] | undefined
+  onChange: (keys: string[]) => void
+}) {
+  return (
+    <div class="picks" role="group" aria-label={label}>
+      <label class="chk">
+        <input type="checkbox" checked={!value} disabled={!value} onChange={() => onChange([])} />
+        {all}
+      </label>
+      {items.map((x) => {
+        const on = !!value && (!!x.fixed || value.includes(x.key))
+        return (
+          <label class="chk" key={x.key}>
+            <input
+              type="checkbox"
+              checked={on}
+              disabled={on && (x.fixed || value!.length === 1)}
+              onChange={() => onChange(on ? value!.filter((k) => k !== x.key) : [...(value ?? []), x.key])}
+            />
+            {x.name}
+            {x.note && <span class="dim">{x.note}</span>}
+          </label>
+        )
+      })}
     </div>
   )
 }

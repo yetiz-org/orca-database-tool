@@ -4,7 +4,7 @@ import { type Parsed, guessDelimiter, guessTypes, parseDelimited, parseJsonRows,
 import type { Cell, DataSource, ExportFormat, ObjRef, TableInfo } from '../shared/types.ts'
 import { call, host, runJob } from './api.ts'
 import { nRows, t } from './i18n.ts'
-import { Btn, Dlg, Spin, confirmBox, openDialog } from './kit.tsx'
+import { Btn, Dlg, Hint, Spin, confirmBox, openDialog } from './kit.tsx'
 import { failed, sources, toast, useCell } from './store.ts'
 
 const EXT: Record<ExportFormat, [string, string, string]> = {
@@ -191,19 +191,21 @@ function Export({ o: { ds, from: from0, name, ref, key, title }, close }: { o: E
                     {l}
                   </label>
                 ))}
-              </div>
-              <div class="full note">
-                {dump.empty
-                  ? t(
-                      '用在已經有這些資料表的地方：清空資料列再放入檔案裡的資料，全部成功才算數。資料表本身、權限與觸發程序都不動。',
-                      'For a place that has these tables: their rows make way for the ones in the file, all or none. The tables themselves, their permissions and triggers are left alone.'
-                    )
-                  : dump.ddl
-                    ? t(
-                        '用在還沒有這些資料表的地方。不會刪除或改動既有的資料表；沒有寫入的項目列在檔案開頭。',
-                        'For a place that does not have these tables yet. Existing tables are neither dropped nor changed. What is not included is listed at the top of the file.'
-                      )
-                    : t('只加入資料列，既有的資料會保留。', 'Only adds rows; those already there are kept.')}
+                <Hint
+                  text={
+                    dump.empty
+                      ? t(
+                          '用在已經有這些資料表的地方：清空資料列再放入檔案裡的資料，全部成功才算數。資料表本身、權限與觸發程序都不動。',
+                          'For a place that has these tables: their rows make way for the ones in the file, all or none. The tables themselves, their permissions and triggers are left alone.'
+                        )
+                      : dump.ddl
+                        ? t(
+                            '用在還沒有這些資料表的地方。不會刪除或改動既有的資料表；沒有寫入的項目列在檔案開頭。',
+                            'For a place that does not have these tables yet. Existing tables are neither dropped nor changed. What is not included is listed at the top of the file.'
+                          )
+                        : t('只加入資料列，既有的資料會保留。', 'Only adds rows; those already there are kept.')
+                  }
+                />
               </div>
             </>
           ) : (
@@ -246,7 +248,17 @@ function Export({ o: { ds, from: from0, name, ref, key, title }, close }: { o: E
                     ] as const
                   ).map(([k, l]) => (
                     <>
-                      <label>{l}</label>
+                      <label class="chk">
+                        {l}
+                        {k === 'row' && (
+                          <Hint
+                            text={t(
+                              '用 ${欄位名稱} 放入值，${#} 是列號。可加格式：${name|json}、${name|sql}、${name|csv}、${name|html}。換行寫 \\n，Tab 寫 \\t。',
+                              'Use ${column} for a value and ${#} for the row number. Formats: ${name|json}, ${name|sql}, ${name|csv}, ${name|html}. Write \\n for a new line and \\t for a tab.'
+                            )}
+                          />
+                        )}
+                      </label>
                       {k === 'row' ? (
                         <textarea
                           class="in"
@@ -265,12 +277,6 @@ function Export({ o: { ds, from: from0, name, ref, key, title }, close }: { o: E
                       )}
                     </>
                   ))}
-                  <div class="full note">
-                    {t(
-                      '用 ${欄位名稱} 放入值，${#} 是列號。可加格式：${name|json}、${name|sql}、${name|csv}、${name|html}。換行寫 \\n，Tab 寫 \\t。',
-                      'Use ${column} for a value and ${#} for the row number. Formats: ${name|json}, ${name|sql}, ${name|csv}, ${name|html}. Write \\n for a new line and \\t for a tab.'
-                    )}
-                  </div>
                 </>
               )}
               {sqlOut && !ref && (

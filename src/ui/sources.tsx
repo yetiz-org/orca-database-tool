@@ -5,8 +5,8 @@ import { type DataSource, type DbKind, type Secrets, type SslMode } from '../sha
 import { isSecret, keyspacesHost, keyspacesRegion, parseUrl, signIn, toUrl } from '../shared/url.ts'
 import { ApiError, call, copyText, runJob, uuid } from './api.ts'
 import { t } from './i18n.ts'
-import { Btn, Dlg, Spin, openDialog } from './kit.tsx'
-import { failed, project, secretsKept, toast } from './store.ts'
+import { Btn, Dlg, Hint, Picks, Spin, openDialog } from './kit.tsx'
+import { allSources, failed, here, project, projects, secretsKept, toast, useCell } from './store.ts'
 
 const KINDS: DbKind[] = [
   'postgres',
@@ -89,7 +89,7 @@ const fresh = (kind: DbKind): DataSource => {
     ...(kind === 'keyspaces' || kind === 'dynamodb' ? { aws: { auth: 'key' as const } } : {}),
     ...(ssl === 'disable' ? {} : { ssl: { mode: ssl } }),
     ...(kind === 'jdbc' ? { jdbc: { preset: 'h2', url: JDBC_PRESETS[0]!.url } } : {}),
-    ...(project.value ? { project: project.value } : {})
+    ...(project.value ? { projects: [project.value] } : {})
   }
 }
 const optionsText = (o?: Record<string, string>) =>
@@ -143,7 +143,8 @@ function Form({
     [url, setUrl] = useState(''),
     [opts, setOpts] = useState(optionsText(from?.options)),
     [state, setState] = useState<{ busy?: string; ok?: string; error?: string; code?: string }>({}),
-    [missing, setMissing] = useState<string[]>([])
+    [missing, setMissing] = useState<string[]>([]),
+    [names, setNames] = useState<Listed>()
   const d = DIALECTS[s.kind],
     set = (p: Partial<DataSource>) => {
       setS((o) => ({ ...o, ...p }))
@@ -156,6 +157,8 @@ function Form({
     if (s.kind === 'jdbc' && s.jdbc?.preset) call('jdbc.missing', { preset: s.jdbc.preset }).then(setMissing, () => {})
     else setMissing([])
   }, [s.kind, s.jdbc?.preset])
+  // What another server or account sees is another list.
+  useEffect(() => setNames(undefined), [s.kind, s.host, s.port, s.user, s.database, s.jdbc?.url])
   const onAws = s.kind === 'dynamodb' || s.kind === 'keyspaces',
     aws = signIn(s),
     keyed = onAws && aws.auth === 'key',
@@ -169,7 +172,7 @@ function Form({
   const pickSsh = (
     <select
       class="sel"
-      style={{ maxWidth: 'none' }}
+      style={{ flex: 1, maxWidth: 'none' }}
       aria-label={t('SSH 連線', 'SSH')}
       value={!ssh.enabled ? '' : ssh.alias ? `a:${ssh.alias}` : 'own'}
       onChange={(e) => {
@@ -211,16 +214,24 @@ function Form({
     delete x.options
     return { ...x, ...(Object.keys(options).length ? { options } : {}) }
   }
+  /** Those Orca has open, and those it was given before. */
+  const known = [...new Map([...(from?.projects ?? []), ...(s.projects ?? []), ...useCell(projects)].map((p) => [p.key, p])).values()].sort(
+      (a, b) => a.name.localeCompare(b.name)
+    ),
+    pick = <K extends 'projects' | 'databases'>(k: K, list: NonNullable<DataSource[K]>) => {
+      const { [k]: _, ...rest } = s
+      setS((list.length ? { ...rest, [k]: list } : rest) as DataSource)
+    }
   /** What is about this entry, or about the way to the server, and so in no URL. */
   const own = () => {
-    const { color, folder, readOnly, ssh, project: p } = s
+    const { color, folder, readOnly, ssh, projects: p } = s
     return {
-      project: undefined,
+      projects: undefined,
       ...(ssh ? { ssh } : {}),
       ...(color ? { color } : {}),
       ...(folder ? { folder } : {}),
       ...(readOnly ? { readOnly } : {}),
-      ...(p ? { project: p } : {})
+      ...(p ? { projects: p } : {})
     } as Partial<DataSource>
   }
   const link = url || (isNew ? '' : toUrl(built()))
@@ -244,6 +255,15 @@ function Form({
         )
     } catch (e) {
       failed(e)
+    }
+  }
+  const list = async () => {
+    setState({ busy: t('讀取資料庫清單', 'Reading the list of databases') })
+    try {
+      setNames(await call('ds.databases', { source: built(), secrets: sec }))
+      setState({})
+    } catch (e) {
+      setState({ error: (e as Error).message, ...((e as ApiError).code ? { code: (e as ApiError).code! } : {}) })
     }
   }
   const act = async (what: 'test' | 'save') => {
@@ -283,6 +303,7 @@ function Form({
       ...r.source,
       ...(mode ? { ssl: { ...(mode === 'disable' ? {} : files), mode } } : {}),
       ...own(),
+      ...(s.databases && r.source.kind === s.kind && r.source.host === s.host ? { databases: s.databases } : {}),
       id: s.id,
       name: s.name || r.source.name || '',
       ...(r.source.kind === 'jdbc'
@@ -413,12 +434,12 @@ function Form({
                       onClick={() => copy(true)}
                     />
                   )}
+                  {(ssh.enabled || ssl.ca || ssl.cert) && (
+                    <Hint text={t('網址不含 SSH 與憑證檔的設定', 'The URL leaves out SSH and certificate files')} />
+                  )}
                 </>
               )}
             </div>
-            {!isNew && (ssh.enabled || ssl.ca || ssl.cert) && (
-              <div class="dim">{t('網址不含 SSH 與憑證檔的設定', 'The URL leaves out SSH and certificate files')}</div>
-            )}
           </div>
           <label>{t('資料庫類型', 'Database')}</label>
           <select
@@ -600,7 +621,18 @@ function Form({
               <label>{keyed ? 'Access key ID' : t('使用者', 'User')}</label>
               {text('user')}
               <label>{keyed ? 'Secret access key' : t('密碼', 'Password')}</label>
-              {pass('password')}
+              <div class="row">
+                {pass('password')}
+                {!secretsKept.value && (
+                  <Hint
+                    warn
+                    text={t(
+                      '這台電腦沒有可用的系統鑰匙圈，密碼不會寫入磁碟，重新啟動後需再輸入一次。',
+                      'This computer has no OS key store. Passwords are never written to disk and must be entered again after a restart.'
+                    )}
+                  />
+                )}
+              </div>
             </>
           )}
           {net && (
@@ -620,27 +652,36 @@ function Form({
               {text('database', { postgres: 'postgres', oracle: 'FREEPDB1', redis: '0', dynamodb: 'us-east-1' }[s.kind as string] ?? '')}
             </>
           )}
-          {sshable && (
+          {listable(s.kind) && (
             <>
-              <label>{t('SSH 連線', 'SSH')}</label>
-              {pickSsh}
-              {ssh.enabled && (
-                <div class="full note">
-                  {t(
-                    '主機要填從 SSH 主機看出去的位址，例如 localhost。',
-                    'Enter the database host as the SSH host sees it, such as localhost.'
-                  )}
+              <label>{t('顯示', 'Show')}</label>
+              {names ? (
+                <Picks {...databasePicks(s, names)} onChange={(l) => pick('databases', l)} />
+              ) : (
+                <div class="row">
+                  <span class="cut" title={s.databases?.join('\n')}>
+                    {s.databases?.join(', ') ?? t('所有資料庫', 'All databases')}
+                  </span>
+                  <Btn kind="line" label={t('選擇資料庫…', 'Choose databases…')} disabled={!!state.busy} onClick={list} />
                 </div>
               )}
             </>
           )}
-          {!secretsKept.value && s.kind !== 'sqlite' && (
-            <div class="full note">
-              {t(
-                '這台電腦沒有可用的系統鑰匙圈，密碼不會寫入磁碟，重新啟動後需再輸入一次。',
-                'This computer has no OS key store. Passwords are never written to disk and must be entered again after a restart.'
-              )}
-            </div>
+          {sshable && (
+            <>
+              <label>{t('SSH 連線', 'SSH')}</label>
+              <div class="row">
+                {pickSsh}
+                {ssh.enabled && (
+                  <Hint
+                    text={t(
+                      '主機要填從 SSH 主機看出去的位址，例如 localhost。',
+                      'Enter the database host as the SSH host sees it, such as localhost.'
+                    )}
+                  />
+                )}
+              </div>
+            </>
           )}
         </div>
       )}
@@ -708,16 +749,14 @@ function Form({
                     </div>
                   )}
                   <label>{t('私鑰密碼', 'Passphrase')}</label>
-                  <div>
+                  <div class="row">
                     {pass('sshPassphrase')}
-                    <div class="dim">
-                      {t('私鑰有密碼且不在 SSH agent 裡時才要填', 'Only for a key that has one and is not in the SSH agent')}
-                    </div>
+                    <Hint text={t('私鑰有密碼且不在 SSH agent 裡時才要填', 'Only for a key that has one and is not in the SSH agent')} />
                   </div>
                   <label>{t('SSH 密碼', 'SSH password')}</label>
-                  <div>
+                  <div class="row">
                     {pass('sshPassword')}
-                    <div class="dim">{t('主機要求用密碼登入時才要填', 'Only when the host asks for one')}</div>
+                    <Hint text={t('主機要求用密碼登入時才要填', 'Only when the host asks for one')} />
                   </div>
                 </>
               )}
@@ -741,6 +780,19 @@ function Form({
                       value={ssh.port}
                       onInput={(e) => set({ ssh: { ...ssh, port: Number(e.currentTarget.value) } })}
                     />
+                    <Hint
+                      text={
+                        s.kind === 'jdbc'
+                          ? t(
+                              'JDBC URL 裡的主機要寫從 SSH 主機看出去的位址，並寫明連接埠。',
+                              'In the JDBC URL, write the host as the SSH host sees it, with its port.'
+                            )
+                          : t(
+                              '「一般」分頁的資料庫主機，要填從 SSH 主機看出去的位址，例如 localhost。',
+                              'On the General page, enter the database host as the SSH host sees it, such as localhost.'
+                            )
+                      }
+                    />
                   </div>
                   <label>{t('SSH 使用者', 'SSH user')}</label>
                   <input
@@ -750,17 +802,6 @@ function Form({
                     value={ssh.user}
                     onInput={(e) => set({ ssh: { ...ssh, user: e.currentTarget.value } })}
                   />
-                  <div class="full note">
-                    {s.kind === 'jdbc'
-                      ? t(
-                          'JDBC URL 裡的主機要寫從 SSH 主機看出去的位址，並寫明連接埠。',
-                          'In the JDBC URL, write the host as the SSH host sees it, with its port.'
-                        )
-                      : t(
-                          '「一般」分頁的資料庫主機，要填從 SSH 主機看出去的位址，例如 localhost。',
-                          'On the General page, enter the database host as the SSH host sees it, such as localhost.'
-                        )}
-                  </div>
                   <label>{t('驗證方式', 'Sign in with')}</label>
                   <select
                     class="sel"
@@ -796,7 +837,7 @@ function Form({
               {ssh.enabled && (
                 <>
                   <label />
-                  <div>
+                  <div class="row">
                     <label class="chk">
                       <input
                         type="checkbox"
@@ -808,12 +849,13 @@ function Form({
                       />
                       {t('忽略主機金鑰檢查', 'Ignore host key checking')}
                     </label>
-                    <div class={ssh.ignoreHostKey ? 'warn-t' : 'dim'}>
-                      {t(
+                    <Hint
+                      warn={!!ssh.ignoreHostKey}
+                      text={t(
                         '不核對 SSH 主機（含跳板）的身分，也就分辨不出冒充的主機。適合金鑰常變動的測試機，正式環境請勿使用。',
                         'Does not check who the SSH hosts are, jump hosts included, so an impostor goes unnoticed. For test machines whose key keeps changing, not for production.'
                       )}
-                    </div>
+                    />
                   </div>
                 </>
               )}
@@ -849,28 +891,21 @@ function Form({
           </div>
           <label>{t('資料夾', 'Folder')}</label>
           {text('folder')}
-          {(s.project ?? project.value) && (
+          {known.length > 0 && (
             <>
               <label>{t('屬於', 'Belongs to')}</label>
-              <select
-                class="sel"
-                style={{ maxWidth: 'none' }}
-                aria-label={t('屬於', 'Belongs to')}
-                value={s.project?.key ?? ''}
-                onChange={(e) => {
-                  const k = e.currentTarget.value,
-                    { project: _, ...rest } = s
-                  setS(k ? { ...rest, project: [project.value, from?.project].find((p) => p?.key === k)! } : rest)
-                }}
-              >
-                {[...new Map([project.value, from?.project, s.project].filter((p) => !!p).map((p) => [p.key, p.name]))].map(([k, n]) => (
-                  <option key={k} value={k}>
-                    {t('專案：', 'Project: ')}
-                    {n}
-                  </option>
-                ))}
-                <option value="">{t('所有專案共用', 'All projects')}</option>
-              </select>
+              <Picks
+                label={t('屬於', 'Belongs to')}
+                all={t('所有專案共用', 'All projects')}
+                items={known}
+                value={s.projects?.map((p) => p.key)}
+                onChange={(keys) =>
+                  pick(
+                    'projects',
+                    known.filter((p) => keys.includes(p.key))
+                  )
+                }
+              />
             </>
           )}
           <label>{t('驅動程式選項', 'Driver options')}</label>
@@ -893,6 +928,104 @@ const autoName = (s: DataSource) =>
       ? JDBC_PRESETS.find((p) => p.id === s.jdbc?.preset)?.label
       : [s.database, s.host && s.host !== 'localhost' ? s.host : ''].filter(Boolean).join('@')) || DIALECTS[s.kind].label
 
+type Listed = { name: string; current: boolean }[]
+export const listable = (k: DbKind) => k !== 'sqlite' && k !== 'dynamodb'
+/** What the server has, its own databases last, and any chosen before that it does not show now. */
+function databasePicks(s: DataSource, all: Listed) {
+  const own = (n: string) => !DIALECTS[s.kind].catalogs && !!DIALECTS[s.kind].systemSchemas?.test(n),
+    gone = (s.databases ?? []).filter((n) => !all.some((x) => x.name === n))
+  return {
+    label: t('顯示的資料庫', 'Databases to show'),
+    all: t('所有資料庫', 'All databases'),
+    items: [
+      ...[...all]
+        .sort((a, b) => Number(own(a.name)) - Number(own(b.name)))
+        .map((x) => ({ key: x.name, name: x.name, ...(x.current ? { fixed: true, note: t('預設', 'default') } : {}) })),
+      ...gone.map((n) => ({ key: n, name: n, note: t('找不到', 'not found') }))
+    ],
+    value: s.databases
+  }
+}
+/** Resolves to true when the choice was saved. */
+export function databasesDialog(s: DataSource): Promise<boolean | undefined> {
+  return openDialog<boolean>((close) => <Databases source={s} close={close} />)
+}
+function Databases({ source, close }: { source: DataSource; close: (saved?: boolean) => void }) {
+  const [all, setAll] = useState<Listed>(),
+    [databases, set] = useState(source.databases),
+    [error, setError] = useState('')
+  useEffect(() => {
+    call('ds.databases', { source }).then(setAll, (e) => setError(e.message))
+  }, [])
+  const save = () =>
+    call('ds.assign', { id: source.id, databases: databases ?? [] }).then(
+      () => close(true),
+      (e) => setError(e.message)
+    )
+  return (
+    <Dlg
+      title={`${t('選擇資料庫', 'Choose databases')} · ${source.name}`}
+      width={480}
+      footer={
+        <>
+          <Btn kind="line" label={t('取消', 'Cancel')} onClick={() => close()} />
+          <Btn kind="go" label={t('儲存', 'Save')} disabled={!all} onClick={save} />
+        </>
+      }
+    >
+      {error && <div class="note bad-t">{error}</div>}
+      {all ? (
+        <Picks {...databasePicks({ ...source, databases } as DataSource, all)} onChange={(l) => set(l.length ? l : undefined)} />
+      ) : (
+        !error && <Spin />
+      )}
+    </Dlg>
+  )
+}
+/** The explorer lists only what belongs here; this is where the rest can be fetched from. */
+export function othersDialog(): Promise<unknown> {
+  return openDialog((close) => <Others close={() => close()} />)
+}
+function Others({ close }: { close: () => void }) {
+  const at = useCell(project),
+    list = useCell(allSources).filter((s) => !here(s))
+  return (
+    <Dlg
+      title={t('加入其他專案的連線', 'Add from another project')}
+      width={560}
+      footer={<Btn kind="line" label={t('關閉', 'Close')} onClick={close} />}
+    >
+      {!list.length ? (
+        <p>{t('其他專案沒有別的連線了。', 'The other projects have no more connections.')}</p>
+      ) : (
+        <div class="list">
+          <table class="t">
+            <tbody>
+              {list.map((s) => (
+                <tr key={s.id}>
+                  <td>{DIALECTS[s.kind].label}</td>
+                  <td>
+                    {s.name}
+                    <div class="dim">{s.projects!.map((p) => p.name).join(', ')}</div>
+                  </td>
+                  <td>
+                    {at && (
+                      <Btn
+                        kind="line"
+                        label={t('加入', 'Add')}
+                        onClick={() => call('ds.assign', { id: s.id, projects: [...s.projects!, at] }).catch(failed)}
+                      />
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Dlg>
+  )
+}
 export function detectDialog(): Promise<unknown> {
   return openDialog((close) => <Detect close={() => close()} />)
 }

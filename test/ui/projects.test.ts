@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { mkdirSync } from 'node:fs'
 import { after, before, describe, test } from 'node:test'
 import type { Page } from 'playwright-core'
-import { PW, at } from '../db/env.ts'
+import { PW, at, connect, ok } from '../db/env.ts'
 import { open } from './harness.ts'
 
 const SHOTS = process.env['ODBT_SHOTS']
@@ -74,10 +74,28 @@ describe('each project has its own connections', { concurrency: false }, () => {
     await node('商店庫').waitFor()
     assert.equal(await node('部落格庫').count(), 0)
     await h.show(p, null)
+    await node('blog').waitFor()
+    assert.deepEqual(await names(), ['shop', 'blog', '舊連線'], 'with no workspace each project has a folder, above what all share')
+    await node('blog').click()
     await node('部落格庫').waitFor()
-    assert.equal((await names()).length, 3, 'with no workspace everything is listed')
+    await shot(p, 'projects-none')
     await h.show(p, 'w1')
-    await node('部落格庫').waitFor({ state: 'detached' })
+    await node('blog').waitFor({ state: 'detached' })
+    assert.deepEqual((await names()).sort(), ['商店庫', '舊連線'].sort())
+  })
+  test('the project is found also when Orca does not name the workspace, or cannot list it at first', async () => {
+    const shown = (x: string) => p.locator('.proj', { hasText: x }).waitFor()
+    await h.show(p, 'w3', { nameless: true })
+    await shown('blog')
+    assert.deepEqual((await names()).sort(), ['舊連線', '部落格庫'].sort())
+    await h.show(p, 'w1', { nameless: true })
+    await shown('shop')
+    assert.deepEqual((await names()).sort(), ['商店庫', '舊連線'].sort(), 'from one to another, both without a name')
+    await h.show(p, 'w3', { down: 2 })
+    await shown('blog')
+    assert.deepEqual((await names()).sort(), ['舊連線', '部落格庫'].sort())
+    await h.show(p, 'w1')
+    await shown('shop')
   })
   test('tabs stay with their project, and keep what was typed', async () => {
     await node('商店庫').click({ button: 'right' })
@@ -110,6 +128,9 @@ describe('each project has its own connections', { concurrency: false }, () => {
     await p.locator('.tab').waitFor({ state: 'detached' })
     await h.show(p, 'w1')
     await p.locator('.grid:visible .c', { hasText: '42' }).waitFor()
+    await p.locator('.btn[title=更多執行方式]:visible').click()
+    await menu('存成 .sql 檔').click()
+    await p.waitForFunction(() => (window as any).saved.at(-1)?.text === 'select 41 + 1 as answer')
   })
   test('closing the others, or all, leaves the tabs of other projects alone', async () => {
     await h.show(p, 'w3')
@@ -128,33 +149,218 @@ describe('each project has its own connections', { concurrency: false }, () => {
     await p.locator('.grid:visible .c', { hasText: '42' }).waitFor()
     await p.locator('.cm-content:visible', { hasText: 'select 41' }).waitFor()
   })
-  test('moving, sharing, and reaching the others', async () => {
+  test('several projects, one, or all of them', async () => {
+    const item = (x: string) => p.locator('.menu button', { hasText: x }),
+      belongs = p.getByRole('group', { name: '屬於' }),
+      box = (x: string) => belongs.getByLabel(x, { exact: true }),
+      settings = async (name: string) => {
+        await node(name).click({ button: 'right' })
+        await menu('設定').click()
+        await p.locator('.dlg').getByRole('button', { name: '進階' }).click()
+      },
+      save = async () => {
+        await p.locator('.dlg').getByRole('button', { name: '儲存' }).click()
+        await p.locator('.dlg').waitFor({ state: 'detached' })
+      },
+      saved = (name: string) =>
+        (h.host.data.get('dataSources') as any[]).find((x) => x.name === name).projects?.map((x: any) => x.name) as string[] | undefined
     await node('舊連線').click({ button: 'right' })
+    assert.deepEqual([await item('從專案').count(), await item('改為所有專案').count()], [0, 0])
     await menu('移到專案「shop」').click()
     await h.show(p, 'w3')
     await node('舊連線').waitFor({ state: 'detached' })
-    await p.locator('.side .btn[title=更多]').click()
-    await menu('顯示其他專案的連線（2）').click()
-    await node('shop').click()
-    await node('商店庫').waitFor()
+    assert.deepEqual(await names(), ['部落格庫'], 'nothing of another project is in the explorer')
+    // Into a second project, from the list of the others.
+    const others = async () => {
+      await p.locator('.side .btn[title=更多]').click()
+      await menu('加入其他專案的連線').click()
+    }
+    await others()
+    const rows = p.locator('.dlg tr')
+    assert.deepEqual((await rows.locator('td:nth-child(2)').allInnerTexts()).sort(), ['商店庫\nshop', '舊連線\nshop'].sort())
     await shot(p, 'projects-others')
-    await node('商店庫').click({ button: 'right' })
-    await menu('改為所有專案共用').click()
-    await p.waitForFunction(() =>
-      [...document.querySelectorAll('.node')].some((x) => /商店庫/.test(x.textContent!) && /所有專案/.test(x.textContent!))
-    )
-    await p.locator('.side .btn[title=更多]').click()
-    await menu('隱藏其他專案的連線').click()
+    await rows.filter({ hasText: '商店庫' }).getByRole('button', { name: '加入' }).click()
+    await rows.filter({ hasText: '商店庫' }).waitFor({ state: 'detached' })
+    await p.locator('.dlg').getByRole('button', { name: '關閉' }).click()
+    await p.locator('.node[aria-level="1"]', { hasText: '商店庫' }).filter({ hasText: '2 個專案' }).waitFor()
+    assert.deepEqual(saved('商店庫'), ['shop', 'blog'])
     assert.deepEqual((await names()).sort(), ['商店庫', '部落格庫'].sort())
-    await node('商店庫').click({ button: 'right' })
-    await menu('設定').click()
-    await p.locator('.dlg').getByRole('button', { name: '進階' }).click()
-    await p.getByLabel('屬於').selectOption({ label: '專案：blog' })
-    await p.locator('.dlg').getByRole('button', { name: '儲存' }).click()
-    await p.locator('.dlg').waitFor({ state: 'detached' })
     await h.show(p, 'w1')
+    await node('舊連線').waitFor()
+    assert.deepEqual((await names()).sort(), ['商店庫', '舊連線'].sort(), 'it is still there in the first')
+    await node('商店庫').click({ button: 'right' })
+    await menu('從專案「shop」移除').click()
+    await node('商店庫').waitFor({ state: 'detached' })
+    assert.deepEqual(saved('商店庫'), ['blog'])
+    // The settings list every project Orca has, and never leave a source without one by accident.
+    await h.show(p, 'w3')
+    await node('商店庫').waitFor()
+    await settings('商店庫')
+    assert.deepEqual(await belongs.locator('label').allInnerTexts(), ['所有專案共用', 'blog', 'shop'])
+    assert.deepEqual([await box('blog').isChecked(), await box('blog').isDisabled(), await box('shop').isChecked()], [true, true, false])
+    await box('shop').check()
+    await shot(p, 'projects-several')
+    await box('blog').uncheck()
+    assert.ok(await box('shop').isDisabled())
+    await save()
+    await node('商店庫').waitFor({ state: 'detached' })
+    assert.deepEqual(saved('商店庫'), ['shop'])
+    await h.show(p, 'w1')
+    await settings('商店庫')
+    await box('所有專案共用').check()
+    assert.deepEqual([await box('所有專案共用').isDisabled(), await box('shop').isChecked()], [true, false])
+    await save()
+    await p.locator('.node', { hasText: '商店庫' }).filter({ hasText: '所有專案' }).waitFor()
+    assert.equal(saved('商店庫'), undefined)
+    // One whose project is no longer in Orca is still within reach.
+    const list = h.host.data.get('dataSources') as any[]
+    await h.host.storage.set('dataSources', [
+      ...list,
+      { ...list.find((x) => x.name === '商店庫'), id: 'far', name: '遠方', projects: [{ key: 'x', name: 'gone' }] }
+    ])
+    await h.reload()
+    await h.show(p, 'w3')
+    await p.waitForTimeout(200)
+    await h.show(p, 'w1')
+    await node('商店庫').waitFor()
+    assert.equal(await node('遠方').count(), 0)
+    await others()
+    await rows.filter({ hasText: '遠方' }).getByRole('button', { name: '加入' }).click()
+    await p.locator('.dlg').getByRole('button', { name: '關閉' }).click()
+    await node('遠方').click({ button: 'right' })
+    await menu('移除…').click()
+    await p.locator('.dlg').getByRole('button', { name: '移除' }).click()
+    await node('遠方').waitFor({ state: 'detached' })
+    await settings('商店庫')
+    await box('blog').check()
+    await save()
     await node('商店庫').waitFor({ state: 'detached' })
     assert.deepEqual(await names(), ['舊連線'])
+  })
+  test('the databases of a connection are listed, and several can be chosen', async () => {
+    const db = await connect({ kind: 'mysql', ...at('mysql', 3306), user: 'root', ssl: { mode: 'prefer' } }),
+      dlg = p.locator('.dlg'),
+      group = p.getByRole('group', { name: '顯示的資料庫' }),
+      box = (x: string) => group.getByLabel(new RegExp(`^${x}`)),
+      shown = async () => (await p.locator('.node[aria-level="2"] .nm').allInnerTexts()).filter((x) => x.startsWith('odbt_'))
+    try {
+      for (const n of ['odbt_one', 'odbt_three', 'odbt_two']) ok(await db.run(`create database if not exists ${n}`))
+      await p.locator('.side .btn[title=新增資料來源]').click()
+      await p.getByLabel('連線網址').fill(`mysql://root:${PW}@${at('mysql', 3306).host}:${at('mysql', 3306).port}/odbt_one`)
+      await p.locator('.dlg label:text-is("名稱") + input').fill('多庫')
+      // Before it is saved.
+      await dlg.getByText('所有資料庫').waitFor()
+      await dlg.getByRole('button', { name: '選擇資料庫' }).click()
+      await group.waitFor()
+      assert.deepEqual([await box('所有資料庫').isChecked(), await box('所有資料庫').isDisabled()], [true, true])
+      await box('odbt_three').check()
+      assert.deepEqual([await box('odbt_one').isChecked(), await box('odbt_one').isDisabled()], [true, true], 'the default one stays')
+      await shot(p, 'databases-settings')
+      await dlg.getByRole('button', { name: '儲存' }).click()
+      await dlg.waitFor({ state: 'detached' })
+      await node('多庫').click()
+      await node('odbt_three').waitFor()
+      assert.deepEqual(await shown(), ['odbt_one', 'odbt_three'])
+      // And from the menu.
+      await node('多庫').click({ button: 'right' })
+      await menu('選擇資料庫').click()
+      await box('odbt_two').check()
+      await box('odbt_three').uncheck()
+      await shot(p, 'databases-menu')
+      await dlg.getByRole('button', { name: '儲存' }).click()
+      await node('odbt_two').waitFor()
+      assert.deepEqual(await shown(), ['odbt_one', 'odbt_two'])
+      await node('多庫').click({ button: 'right' })
+      await menu('設定').click()
+      await dlg.locator('.cut', { hasText: 'odbt_two' }).waitFor()
+      await dlg.getByRole('button', { name: '選擇資料庫' }).click()
+      await box('所有資料庫').check()
+      await dlg.getByRole('button', { name: '儲存' }).click()
+      await dlg.waitFor({ state: 'detached' })
+      await node('odbt_three').waitFor()
+      assert.deepEqual(await shown(), ['odbt_one', 'odbt_three', 'odbt_two'])
+      await node('多庫').click({ button: 'right' })
+      await menu('移除…').click()
+      await dlg.getByRole('button', { name: '移除' }).click()
+      await node('多庫').waitFor({ state: 'detached' })
+    } finally {
+      for (const n of ['odbt_one', 'odbt_three', 'odbt_two']) await db.run(`drop database if exists ${n}`)
+      await db.service.stop()
+    }
+  })
+  test('databases above the schemas are chosen too, also where one is named', async () => {
+    const db = await connect({ kind: 'postgres', ...pg, user: 'postgres' })
+    try {
+      await db.run('drop database if exists odbt_two')
+      ok(await db.run('create database odbt_two'))
+      await add('兩層')
+      await node('兩層').click()
+      await node('public').waitFor()
+      await node('兩層').click({ button: 'right' })
+      await menu('選擇資料庫').click()
+      const group = p.getByRole('group', { name: '顯示的資料庫' })
+      await group.getByLabel('odbt_two').check()
+      await p.locator('.dlg').getByRole('button', { name: '儲存' }).click()
+      await node('odbt_two').waitFor()
+      assert.deepEqual(await p.locator('.node[aria-level="2"] .nm').allInnerTexts(), ['odbt_two', 'postgres'])
+      await node('odbt_two').click()
+      await node('public').waitFor()
+      await node('兩層').click({ button: 'right' })
+      await menu('移除…').click()
+      await p.locator('.dlg').getByRole('button', { name: '移除' }).click()
+      await node('兩層').waitFor({ state: 'detached' })
+    } finally {
+      await db.run('drop database if exists odbt_two with (force)')
+      await db.service.stop()
+    }
+  })
+  test('the bar connects, disconnects and opens the settings of the connection that is picked', async () => {
+    const button = (x: string) => p.locator(`.side .bar .btn[title=${x}]`),
+      row = p.locator('.node[aria-level="1"]', { hasText: '按鈕' })
+    await add('按鈕')
+    await node('按鈕').click()
+    await node('public').click()
+    assert.deepEqual([await button('連線').isDisabled(), await button('設定').isDisabled()], [true, true], 'only with a connection picked')
+    await node('按鈕').click()
+    await button('中斷連線').click()
+    await button('連線').waitFor()
+    assert.deepEqual([await row.locator('.live').count(), await row.getAttribute('aria-expanded')], [0, 'false'])
+    await shot(p, 'bar-off')
+    await button('連線').click()
+    await row.locator('.live').waitFor()
+    await node('public').waitFor()
+    await button('中斷連線').waitFor()
+    await shot(p, 'bar-on')
+    await button('設定').click()
+    assert.equal(await p.locator('.dlg label:text-is("名稱") + input').inputValue(), '按鈕')
+    await p.locator('.dlg').getByRole('button', { name: '取消' }).click()
+    await node('按鈕').click({ button: 'right' })
+    await menu('中斷連線').click()
+    await button('連線').waitFor()
+    await node('按鈕').click({ button: 'right' })
+    await menu('移除…').click()
+    await p.locator('.dlg').getByRole('button', { name: '移除' }).click()
+    await node('按鈕').waitFor({ state: 'detached' })
+  })
+  test('a colour is behind the icon and moves nothing', async () => {
+    const left = (part: string) =>
+        p
+          .locator('.node[aria-level="1"]', { hasText: '舊連線' })
+          .locator(part)
+          .evaluate((e) => e.getBoundingClientRect().x),
+      at = async () => [await left('.tw'), await left('svg.i >> nth=1'), await left('.nm')]
+    const before = await at()
+    await node('舊連線').click({ button: 'right' })
+    await menu('設定').click()
+    await p.locator('.dlg').getByRole('button', { name: '進階' }).click()
+    await p.locator('.dlg').getByRole('button', { name: '#d64545' }).click()
+    await p.getByLabel('只允許查詢，擋下所有寫入').check()
+    await p.locator('.dlg').getByRole('button', { name: '儲存' }).click()
+    await p.locator('.node .tint').waitFor()
+    assert.deepEqual(await at(), before)
+    assert.equal(await p.locator('.node .tint').evaluate((e) => getComputedStyle(e).backgroundColor), 'rgb(214, 69, 69)')
+    assert.equal(await p.locator('.node[aria-level="1"]', { hasText: '舊連線' }).locator('.nt').innerText(), 'PostgreSQL · RO')
+    await shot(p, 'projects-colour')
   })
   test('the settings of a saved connection show its URL', async () => {
     const field = p.getByLabel('連線網址'),
@@ -182,7 +388,7 @@ describe('each project has its own connections', { concurrency: false }, () => {
     await dlg.getByRole('button', { name: '儲存' }).click()
     await dlg.waitFor({ state: 'detached' })
     const s = (h.host.data.get('dataSources') as any[]).find((x) => x.id === 'old')
-    assert.deepEqual([s.name, s.kind, s.project.name], ['舊連線', 'mysql', 'shop'])
+    assert.deepEqual([s.name, s.kind, s.projects.map((x: any) => x.name)], ['舊連線', 'mysql', ['shop']])
     await node('舊連線').click({ button: 'right' })
     await menu('複製連線網址').click()
     await p.waitForFunction(() => (window as any).clip === 'mysql://root@db.example.com:3307/shop')
@@ -202,7 +408,7 @@ describe('each project has its own connections', { concurrency: false }, () => {
         ssl: { mode: 'verify', ca: '/ca.pem' },
         ssh: { enabled: true, host: 'bastion', port: 22, user: 'x', auth: 'key', ignoreHostKey: true },
         options: { sslpassword: '••••••', application_name: 'x' },
-        project: list.find((x) => x.id === 'old').project
+        projects: list.find((x) => x.id === 'old').projects
       }
     await h.host.storage.set('dataSources', [...list, was])
     await h.host.secrets.set('full.options', JSON.stringify({ sslpassword: 's3' }))
@@ -216,7 +422,15 @@ describe('each project has its own connections', { concurrency: false }, () => {
       dlg = p.locator('.dlg'),
       url = await field.inputValue()
     assert.equal(url, 'postgresql://me@db:5432/a?application_name=x&sslmode=verify-full')
-    await dlg.getByText('網址不含 SSH').waitFor()
+    const hint = dlg.getByLabel('網址不含 SSH')
+    assert.equal(await dlg.locator('.hint-text').count(), 0)
+    await hint.hover()
+    await dlg.locator('.hint-text', { hasText: '網址不含 SSH' }).waitFor()
+    await dlg.getByRole('button', { name: 'SSL / SSH' }).click()
+    await dlg.getByLabel('不核對 SSH 主機').focus()
+    await dlg.locator('.hint-text', { hasText: '正式環境請勿使用' }).waitFor()
+    await shot(p, 'hint')
+    await dlg.getByRole('button', { name: '一般' }).click()
     await field.fill(url.replace('/a?', '/b?'))
     await field.blur()
     await dlg.getByRole('button', { name: '儲存' }).click()
@@ -229,7 +443,7 @@ describe('each project has its own connections', { concurrency: false }, () => {
   })
   test('a token that was only typed is not in the URL, and a driver of your own stays', async () => {
     const list = h.host.data.get('dataSources') as any[],
-      project = list.find((x) => x.id === 'old').project
+      projects = list.find((x) => x.id === 'old').projects
     const ks = {
         id: 'ks',
         name: 'KS',
@@ -239,14 +453,14 @@ describe('each project has its own connections', { concurrency: false }, () => {
         user: 'AKIAIOSFODNN7EXAMPLE',
         aws: { auth: 'key' },
         ssl: { mode: 'verify' },
-        project
+        projects
       },
       own = {
         id: 'own',
         name: '自訂',
         kind: 'jdbc',
         jdbc: { preset: 'custom', url: 'jdbc:foo://h/a', jars: '/x/foo.jar', driverClass: 'foo.Driver', java: '/j' },
-        project
+        projects
       }
     await h.host.storage.set('dataSources', [...list, ks, own])
     await h.reload()
