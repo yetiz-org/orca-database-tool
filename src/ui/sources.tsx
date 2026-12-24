@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useState } from 'preact/hooks'
-import { DIALECTS, ping } from '../shared/dialects.ts'
+import { DIALECTS, ping, byNetwork } from '../shared/dialects.ts'
 import { JDBC_PRESETS } from '../shared/jdbc-presets.ts'
 import { type DataSource, type DbKind, type Secrets, type SslMode } from '../shared/types.ts'
 import { isSecret, keyspacesHost, keyspacesRegion, parseUrl, signIn, toUrl } from '../shared/url.ts'
@@ -7,8 +7,9 @@ import { rebased } from '../shared/rebase.ts'
 import { ApiError, call, copyText, runJob, uuid } from './api.ts'
 import { loseTx } from './groups.tsx'
 import { t } from './i18n.ts'
-import { Btn, Dlg, Hint, Picks, Spin, openDialog } from './kit.tsx'
-import { allSources, failed, here, project, projects, secretsKept, toast, useCell } from './store.ts'
+import { Btn, Dlg, Hint, Picks, Spin, openDialog, Swatches } from './kit.tsx'
+import { allSources, failed, here, project, projects, secretsKept, toast, useCell, exit } from './store.ts'
+import { idAt, onLoopback } from '../shared/places.ts'
 
 const KINDS: DbKind[] = [
   'postgres',
@@ -69,7 +70,6 @@ const REGIONS = [
   'cn-north-1',
   'cn-northwest-1'
 ]
-const COLORS = ['', '#d64545', '#d98324', '#c2a21a', '#3f9b5f', '#3c7dd1', '#8a5cc7', '#8b8b95']
 /** Encrypted when the server can: MySQL 8 and SQL Server refuse or expose passwords otherwise. */
 const defaultSsl = (k: DbKind): SslMode =>
   ['postgres', 'mysql', 'mariadb', 'greenplum'].includes(k)
@@ -82,7 +82,7 @@ const defaultSsl = (k: DbKind): SslMode =>
 export const fresh = (kind: DbKind): DataSource => {
   const ssl = defaultSsl(kind)
   return {
-    id: uuid(),
+    id: idAt(uuid(), exit.value.place),
     name: '',
     kind,
     ...(kind === 'sqlite' || kind === 'jdbc' || kind === 'dynamodb'
@@ -135,6 +135,7 @@ export interface Draft {
 /** The settings of one connection. It stays while another one is shown, and so does what was typed. */
 export function Form({
   from,
+  by,
   password,
   isNew,
   shown,
@@ -145,6 +146,7 @@ export function Form({
   close
 }: {
   from: DataSource
+  /** The SSH host it goes out from. */ by: string | null
   password: string | undefined
   isNew: boolean
   shown: boolean
@@ -245,13 +247,15 @@ export function Form({
     }
   /** What is about this entry, or about the way to the server, and so in no URL. */
   const own = () => {
-    const { color, folder, readOnly, ssh, session, projects: p } = s
+    const { color, direct, folder, folderColor, readOnly, ssh, session, projects: p } = s
     return {
       projects: undefined,
       ...(ssh ? { ssh } : {}),
       ...(session ? { session } : {}),
       ...(color ? { color } : {}),
+      ...(direct ? { direct } : {}),
       ...(folder ? { folder } : {}),
+      ...(folderColor ? { folderColor } : {}),
       ...(readOnly ? { readOnly } : {}),
       ...(p ? { projects: p } : {})
     } as Partial<DataSource>
@@ -418,7 +422,7 @@ export function Form({
     <input class="in" value={s[k] ?? ''} placeholder={ph} spellcheck={false} onInput={(e) => set({ [k]: e.currentTarget.value })} />
   )
   const net = s.kind !== 'sqlite' && s.kind !== 'jdbc',
-    sshable = s.kind !== 'sqlite' && s.kind !== 'dynamodb'
+    sshable = byNetwork(s.kind)
   return (
     <section class="edit" hidden={!shown}>
       <div class="body">
@@ -654,6 +658,14 @@ export function Form({
                 <label>{keyed ? 'Secret access key' : t('密碼', 'Password')}</label>
                 <div class="row">
                   {pass('password')}
+                  {by && !s.direct && onLoopback(s) && (
+                    <Hint
+                      text={t(
+                        `在 ${by} 上，localhost 是另一台資料庫伺服器，所以這裡的密碼只用於從 ${by} 連線。`,
+                        `On ${by}, localhost is another server, so this password is only used for connections from ${by}.`
+                      )}
+                    />
+                  )}
                   {!secretsKept.value && (
                     <Hint
                       warn
@@ -890,6 +902,19 @@ export function Form({
                     </div>
                   </>
                 )}
+                <label>{t('遠端工作區', 'Remote workspaces')}</label>
+                <div class="row">
+                  <label class="chk">
+                    <input type="checkbox" checked={!!s.direct} onChange={(e) => set({ direct: e.currentTarget.checked })} />
+                    {t('一律從這台電腦連線', 'Always connect from this computer')}
+                  </label>
+                  <Hint
+                    text={t(
+                      '工作區在另一台主機時，連線預設從那台主機發出。那台主機連不到這個資料庫時，再勾選這項。',
+                      'In a workspace on another machine, connections go out from that machine. Tick this when it cannot reach this database.'
+                    )}
+                  />
+                </div>
               </>
             )}
           </div>
@@ -902,24 +927,7 @@ export function Form({
               {t('只允許查詢，擋下所有寫入', 'Allow queries only and refuse every write')}
             </label>
             <label>{t('顏色', 'Colour')}</label>
-            <div class="row">
-              {COLORS.map((c) => (
-                <button
-                  type="button"
-                  key={c}
-                  aria-label={c || t('無', 'none')}
-                  aria-pressed={(s.color ?? '') === c}
-                  onClick={() => set({ color: c })}
-                  style={{
-                    width: 20,
-                    height: 20,
-                    borderRadius: 10,
-                    border: (s.color ?? '') === c ? '2px solid var(--ring)' : '1px solid var(--line)',
-                    background: c || 'transparent'
-                  }}
-                />
-              ))}
-            </div>
+            <Swatches value={s.color} set={(color) => set({ color })} />
             <label>{t('群組', 'Group')}</label>
             {text('folder')}
             {known.length > 0 && (

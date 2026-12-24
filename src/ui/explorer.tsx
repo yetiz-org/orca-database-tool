@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
-import { DIALECTS, isCql, prettyId, prettyRef, quoteId } from '../shared/dialects.ts'
+import { DIALECTS, isCql, prettyId, prettyRef, quoteId, byNetwork } from '../shared/dialects.ts'
 import { hasAccounts, recompile, toggleTrigger, toggles } from '../shared/admin.ts'
 import { createSchema, dropObject, mongoColl, renameObject, truncateTable } from '../shared/sqlgen.ts'
 import type { DataSource, ObjInfo, ObjKind, ObjRef, Project, TableInfo } from '../shared/types.ts'
 import { call, copyText, host } from './api.ts'
 import { t } from './i18n.ts'
-import { Btn, Icon, type MenuItem, Spin, mod, openMenu, promptBox } from './kit.tsx'
+import { Btn, Icon, type MenuItem, Spin, mod, openMenu, promptBox, Tinted } from './kit.tsx'
 import { detectDialog, sourceDialog } from './manager.tsx'
 import { databasesDialog, fresh, listable, othersDialog } from './sources.tsx'
 import {
@@ -25,7 +25,9 @@ import {
   toast,
   uid,
   useCell,
-  within
+  within,
+  exit,
+  joins
 } from './store.ts'
 import { FolderNotes, folderDialog } from './folder.tsx'
 import { runSql, tableDialog } from './structure.tsx'
@@ -42,10 +44,12 @@ import {
   move as moveRows,
   removeSources,
   rowMenu,
-  useRowDrag
+  useRowDrag,
+  colorOf
 } from './groups.tsx'
 import { copyDdl, copySchemaDialog, copyTableDialog, ddlInConsole, runFileDialog, schemaDdlDialog } from './copy.tsx'
 import { exportDialog, importDialog } from './transfer.tsx'
+import { Exit, RouteNote } from './route.tsx'
 
 type NodeType = 'folder' | 'source' | 'catalog' | 'schema' | 'group' | 'object' | 'columns' | 'column' | 'index' | 'fk' | 'message'
 interface Node {
@@ -55,6 +59,7 @@ interface Node {
   note?: string
   icon: string
   color?: string
+  /** Behind the icon. */ tint?: string | undefined
   ds?: DataSource
   catalog?: string
   schema?: string
@@ -102,7 +107,10 @@ const BROWSE = new Set<ObjKind>(['table', 'view', 'matview', 'collection', 'key'
 /** The project in view, where one would name an entry. */
 const HEAD = '^'
 export function Explorer() {
-  const list = useCell(sources),
+  const out = useCell(exit),
+    via = out.by,
+    joined = useCell(joins),
+    list = useCell(sources),
     others = useCell(allSources).length - list.length,
     at = useCell(project),
     live = useCell(connected),
@@ -318,12 +326,14 @@ export function Explorer() {
         note: [
           DIALECTS[s.kind].label,
           s.readOnly && 'RO',
+          via && (s.direct || !byNetwork(s.kind)) && t('從這台電腦', 'from this computer'),
           !s.projects
             ? at && t('所有專案', 'all projects')
             : at && s.projects.length > 1 && t(`${s.projects.length} 個專案`, `${s.projects.length} projects`)
         ]
           .filter(Boolean)
           .join(' · '),
+        tint: s.color,
         ds: s,
         depth
       })
@@ -338,6 +348,7 @@ export function Explorer() {
           name: group,
           note: String(members.length),
           icon: 'schema',
+          tint: colorOf({ key, group, members }),
           depth,
           row: { key, group, members, project }
         })
@@ -383,6 +394,12 @@ export function Explorer() {
     setOpen((o) => new Set([...o].filter((k) => !about(k) || seen.some((x) => x.key === k))))
     for (const x of seen) if (x.type !== 'group') void load({ ...x, ds: sourceOf(x.ds!.id) ?? x.ds! }, true)
   }
+  const way = useRef(out)
+  useEffect(() => {
+    // The same names may lead to other servers now.
+    if (way.current.place === out.place && way.current.by !== out.by) void reload(list.map((s) => s.id)).catch(failed)
+    way.current = out
+  }, [out])
   const connect = (n: Node) => {
     setOpen((o) => new Set(o).add(n.key))
     refresh(n)
@@ -1137,6 +1154,7 @@ export function Explorer() {
         <Btn icon="more" title={t('更多', 'More')} onClick={(e) => openMenu(e, tools, e.currentTarget)} />
       </div>
       <FolderNotes />
+      <RouteNote />
       {at && (
         <button
           type="button"
@@ -1145,7 +1163,20 @@ export function Explorer() {
           onClick={() => setSel(HEAD)}
           onContextMenu={(e) => {
             setSel(HEAD)
-            openMenu(e, folderMenu({ key: HEAD, members: list }))
+            openMenu(e, [
+              ...folderMenu({ key: HEAD, members: list }),
+              ...(joined
+                ? [
+                    null,
+                    {
+                      label: joined.now
+                        ? t(`和其他主機的「${joined.name}」分開`, `Separate from “${joined.name}” on other machines`)
+                        : t(`和其他主機的「${joined.name}」合併`, `Join with “${joined.name}” on other machines`),
+                      run: () => call('project.same', { key: joined.key, at: joined.at, yes: !joined.now })
+                    }
+                  ]
+                : [])
+            ])
           }}
         >
           {loading.has(HEAD) ? <Spin /> : <Icon n="schema" />}
@@ -1153,6 +1184,7 @@ export function Explorer() {
           {allLive(list, live) && <span class="live" title={t('已連線', 'Connected')} />}
         </button>
       )}
+      {via !== null && <Exit />}
       {list.length > 0 && (
         <div class="filter">
           <label>
@@ -1233,10 +1265,8 @@ export function Explorer() {
                 >
                   {loading.has(n.key) ? <Spin /> : !n.leaf && <Icon n="right" />}
                 </span>
-                {n.type === 'source' && n.ds!.color ? (
-                  <span class="tint" style={{ '--tint': n.ds!.color }}>
-                    <Icon n="db" />
-                  </span>
+                {n.tint ? (
+                  <Tinted n={n.icon} color={n.tint} />
                 ) : (
                   n.icon && <Icon n={n.icon} {...(n.color ? { c: n.color } : n.bad ? { c: 'var(--bad)' } : {})} />
                 )}

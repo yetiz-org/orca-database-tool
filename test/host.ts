@@ -48,7 +48,7 @@ export function fakeHost(
     status: (t) => {
       state.push(t)
     },
-    workspaces: async () => o.workspaces ?? [], // Orca refuses any path but one relative to the workspace.
+    workspaces: async () => (o.workspaces ?? []).map((w) => ({ place: w.local ? '' : w.project?.key, ...w })), // Orca refuses any path but one relative to the workspace.
     openFile: async (_w, p) => {
       if (isAbsolute(p) || p.split(/[\\/]/).includes('..')) throw new Error('path: path must be relative and inside the workspace')
       opened.push(p)

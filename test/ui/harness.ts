@@ -98,6 +98,8 @@ export async function open(paths: Record<string, string> = {}) {
     branch,
     hostId: 'local'
   }))
+  // Copies of shop on two paired servers, which Orca never lists.
+  const elsewhere = ['far', 'other'].map((x) => ({ id: x, projectId: `shop-${x}`, path: '/srv/shop' }))
   // Any other folder is one by itself, as the home of a bot is.
   for (const [id, path] of Object.entries(paths))
     if (!spaces.some((x) => x.id === id))
@@ -127,7 +129,9 @@ export async function open(paths: Record<string, string> = {}) {
                 ? focused
                   ? {
                       displayName: focused,
-                      workspaceId: nameless ? spaces.filter((x) => x.id === focused).map((x) => `${x.projectId}::${x.path}`)[0] : focused
+                      workspaceId: nameless
+                        ? [...spaces, ...elsewhere].filter((x) => x.id === focused).map((x) => `${x.projectId}::${x.path}`)[0]
+                        : focused
                     }
                   : null
                 : {}

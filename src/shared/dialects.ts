@@ -315,6 +315,8 @@ export const DIALECTS: Record<DbKind, Dialect> = {
 
 export const isPg = (k: DbKind) => k === 'postgres' || k === 'cockroachdb' || k === 'redshift' || k === 'greenplum'
 export const isMy = (k: DbKind) => k === 'mysql' || k === 'mariadb'
+/** Not a file, nor a web service of AWS: those are reached from this computer only. */
+export const byNetwork = (k: DbKind) => k !== 'sqlite' && k !== 'dynamodb'
 export const isCql = (k: DbKind) => k === 'cassandra' || k === 'keyspaces'
 const CQL_NATIVE =
   /^(ascii|bigint|blob|boolean|counter|date|decimal|double|float|inet|int|smallint|text|time|timestamp|tinyint|varchar|varint)\b/i

@@ -27,7 +27,8 @@ import {
   sources,
   sqlFile,
   toast,
-  useCell
+  useCell,
+  mode
 } from './store.ts'
 import { chartDialog } from './chart.tsx'
 import { FormatPick } from './formats.tsx'
@@ -36,6 +37,7 @@ import { type Side, resultsDialog } from './results.tsx'
 import { usagesDialog } from './tools.tsx'
 import { exportDialog, exportSelection } from './transfer.tsx'
 import { valueDialog } from './value.tsx'
+import { Exit } from './route.tsx'
 
 type ConsoleTab = Extract<Tab, { kind: 'console' }>
 type Out =
@@ -567,6 +569,7 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
             </option>
           ))}
         </select>
+        {mode === 'sql' && <Exit />}
         {catalogs.length > 1 && (
           <select
             class="sel"

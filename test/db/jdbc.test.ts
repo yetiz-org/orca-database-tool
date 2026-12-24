@@ -1,9 +1,14 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { before } from 'node:test'
+import { before, test } from 'node:test'
 import { start } from '../host.ts'
+import { jarPath } from '../../src/worker/drivers/jdbc.ts'
 import { type Case, relational } from './relational.ts'
+import { config, key, server } from './ssh-server.ts'
 // Needs Java 11 or newer: set JAVA_HOME. Fetches the pinned drivers from Maven Central on the first run.
 const dir = mkdtempSync(join(tmpdir(), 'odbt-jdbc-'))
 process.on('exit', () => rmSync(dir, { recursive: true, force: true }))
@@ -38,3 +43,59 @@ const c = (title: string, preset: string, url: string, version: RegExp, user: st
 })
 // Each file database allows one process at a time, so these use one that several connections can share.
 relational(c('H2 over JDBC', 'h2', `jdbc:h2:file:${join(dir, 'h2')};AUTO_SERVER=TRUE;DB_CLOSE_DELAY=-1`, /H2/, 'sa', {}))
+test('from another machine a driver reaches the server there, and none from here', async () => {
+  let calls = 0
+  const trap = net.createServer((x) => {
+      calls++
+      x.destroy()
+    }),
+    port = async (x: net.Server) => {
+      await new Promise<void>((ok) => x.listen(0, '127.0.0.1', ok))
+      return (x.address() as net.AddressInfo).port
+    },
+    free = net.createServer(),
+    h2 = await port(free),
+    other = await port(trap)
+  await new Promise((ok) => free.close(ok))
+  const java = process.env['JAVA_HOME'] ? join(process.env['JAVA_HOME'], 'bin', 'java') : 'java',
+    db = spawn(java, [
+      '-cp',
+      jarPath('h2-2.3.232.jar'),
+      'org.h2.tools.Server',
+      '-tcp',
+      '-tcpPort',
+      String(h2),
+      '-ifNotExists',
+      '-baseDir',
+      dir
+    ])
+  const h = await start()
+  try {
+    await new Promise((ok) => db.stdout.once('data', ok))
+    const ssh = await server({ key: key('jdbc'), map: { 'db1:9092': { host: '127.0.0.1', port: h2 } } })
+    config(`Host a\n  HostName 127.0.0.1\n  Port ${ssh.port}\n  User u\n  IdentityFile ~/.ssh/jdbc\n`)
+    await h.m['route.set']({ place: 'A', alias: 'a' })
+    const ask = (servers: string, java?: string) =>
+      h.m['ds.test']({
+        source: {
+          id: 'j@A',
+          name: 'j',
+          kind: 'jdbc',
+          user: 'sa',
+          jdbc: { preset: 'h2', url: `jdbc:h2:tcp://${servers}/localhost_copy`, ...(java ? { java } : {}) }
+        }
+      })
+    assert.match((await ask('db1:9092')).version!, /H2/)
+    // The first does not answer, so the driver goes on to the next.
+    for (const next of ['localhost', '127.0.0.1', 'db2']) await assert.rejects(ask(`gone:9092,${next}:${other}`))
+    assert.equal(calls, 0)
+    // One that cannot be confined is not used.
+    const late = join(dir, 'java')
+    writeFileSync(late, '#!/bin/sh\necho \'openjdk version "25.0.1" 2025-10-21\' >&2\n', { mode: 0o755 })
+    await assert.rejects(ask('db1:9092', late), /Java 25 cannot keep/)
+  } finally {
+    await h.service.stop()
+    db.kill()
+    trap.close()
+  }
+})

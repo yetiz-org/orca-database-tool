@@ -13,6 +13,7 @@ export interface ConnectConfig {
   options: Record<string, string>
   /** Traffic goes through a tunnel, so other cluster nodes cannot be reached. */
   tunneled: boolean
+  /** It goes out from another machine, so nothing may be reached from this one. */ away?: boolean
   timeoutMs: number
 }
 

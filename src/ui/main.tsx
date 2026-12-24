@@ -34,10 +34,12 @@ import {
   stuck,
   useCell,
   useKept,
-  view
+  view,
+  exit
 } from './store.ts'
 import { Ddl } from './structure.tsx'
 import { Compare, History, Search } from './tools.tsx'
+import { Exit } from './route.tsx'
 
 const ICON: Record<Tab['kind'], string> = {
   console: 'term',
@@ -226,6 +228,12 @@ function Tabs() {
               />
             )
           })}
+          {mode === 'workbench' && (
+            <>
+              <span class="sp" />
+              <Exit />
+            </>
+          )}
         </div>
       )}
       {!sqlFile.value && all.length > 0 && (
@@ -260,7 +268,8 @@ function Tabs() {
 }
 function App() {
   const small = useCell(narrow),
-    away = useCell(stuck),
+    stays = useCell(stuck),
+    away = useCell(exit) && stays && inView(stays) ? stays : null,
     bare = !!useCell(doc).bare,
     v = useCell(view),
     bad = useCell(badFile),

@@ -387,7 +387,7 @@ test('without a folder nothing goes by the remote, and leaving one keeps the pro
   const url = 'https://git.example.com/org/shop',
     a = await computer('A', url),
     b = await computer('B', url, 'my-shop'),
-    there = { key: 'gone', name: 'shop', git: 'git.example.com/org/shop' }
+    there = { key: 'gone', name: 'old-shop', git: 'git.example.com/org/shop' }
   await a.m['ds.save']({ source: pg('x', { projects: [there] }) })
   const h = await a.m.hello()
   assert.deepEqual([h.sources[0]!.projects, h.project, h.twins], [[there], { key: 'A', name: 'shop' }, []])

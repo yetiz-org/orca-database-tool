@@ -8,6 +8,7 @@ import {
   allLive,
   connectAll,
   disconnectAll,
+  colorOf,
   groupDialog,
   groupItem,
   groupsOf,
@@ -16,9 +17,10 @@ import {
   useRowDrag
 } from './groups.tsx'
 import { t } from './i18n.ts'
-import { Btn, Dlg, Icon, type MenuItem, Spin, confirmBox, openDialog, openMenu } from './kit.tsx'
+import { Btn, Dlg, Icon, type MenuItem, Spin, confirmBox, openDialog, openMenu, Tinted } from './kit.tsx'
 import { type Draft, Form, fresh } from './sources.tsx'
-import { allSources, connected, failed, project, projects, refreshSources, useCell, within } from './store.ts'
+import { allSources, connected, failed, project, projects, refreshSources, useCell, within, exit, sourceOf } from './store.ts'
+import { idAt } from '../shared/places.ts'
 
 interface Added {
   source: DataSource
@@ -86,7 +88,9 @@ function Manager({
   ask: { leave: () => Promise<boolean> }
   close: () => void
 }) {
-  const all = useCell(allSources),
+  // Another workspace may come in view meanwhile; what was typed here stays.
+  const [{ place, by }] = useState(exit.value),
+    all = useCell(allSources).map((s) => sourceOf(idAt(s.id, place))!),
     live = useCell(connected),
     now = useCell(project),
     open = useCell(projects)
@@ -183,7 +187,7 @@ function Manager({
       folder = beside?.group ?? beside?.ds?.folder,
       to = beside?.project === undefined ? now : beside.project
     setSel(new Set())
-    show({ source: { ...s, ...(to ? { projects: [to] } : {}), ...(folder ? { folder } : {}) }, isNew: true })
+    show({ source: { ...s, id: idAt(s.id, place), ...(to ? { projects: [to] } : {}), ...(folder ? { folder } : {}) }, isNew: true })
   }
   const menu = (i: Item): MenuItem[] => {
     if (!i.ds) return rowMenu(i, among(i), () => link(i.members, [i.key]))
@@ -328,15 +332,7 @@ function Manager({
                   >
                     {!i.ds && <Icon n="right" />}
                   </span>
-                  {busy.has(i.key) ? (
-                    <Spin />
-                  ) : i.ds?.color ? (
-                    <span class="tint" style={{ '--tint': i.ds.color }}>
-                      <Icon n="db" />
-                    </span>
-                  ) : (
-                    <Icon n={i.ds ? 'db' : 'schema'} />
-                  )}
+                  {busy.has(i.key) ? <Spin /> : <Tinted n={i.ds ? 'db' : 'schema'} color={colorOf(i)} />}
                   <span class="nm">{i.name}</span>
                   {i.ds && unsaved(i.ds.id) && <span title={t('還沒儲存', 'Not saved yet')}>*</span>}
                   {allLive(i.members, live) && <span class="live" title={t('已連線', 'Connected')} />}
@@ -349,6 +345,7 @@ function Manager({
           <Form
             key={d.source.id}
             from={all.find((s) => s.id === d.source.id) ?? d.source}
+            by={by}
             password={d.password}
             isNew={d.isNew}
             shown={d === shown}
@@ -383,7 +380,9 @@ function Detect({ close }: { close: () => void }) {
   const [list, set] = useState<Awaited<ReturnType<import('../worker/service.ts').Methods['ds.detect']>>>(),
     [error, setError] = useState('')
   useEffect(() => {
-    call('ds.detect', project.value ? { project: project.value.key } : {}).then(set, (e) => setError(e.message))
+    call('ds.detect', { place: exit.value.place, ...(project.value ? { project: project.value.key } : {}) }).then(set, (e) =>
+      setError(e.message)
+    )
   }, [])
   return (
     <Dlg

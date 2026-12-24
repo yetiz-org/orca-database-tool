@@ -4,7 +4,7 @@ import { cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:
 import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { isDeepStrictEqual } from 'node:util'
-import { baseType, DIALECTS, isCql, isMy, isPg, kindOfType, literal, numbered, qualify, quoteId } from '../shared/dialects.ts'
+import { baseType, byNetwork, DIALECTS, isCql, isMy, isPg, kindOfType, literal, numbered, qualify, quoteId } from '../shared/dialects.ts'
 import { classify, codeOnly, familyOf, hasComment, stripLeading } from '../shared/split.ts'
 import {
   type Part,
@@ -43,13 +43,15 @@ import {
 import { isSecret, parseUrl, toUrl } from '../shared/url.ts'
 import { rebased } from '../shared/rebase.ts'
 import { type Account, hasAccounts } from '../shared/admin.ts'
+import { NOWHERE, baseId, idAt, onLoopback, placeIn } from '../shared/places.ts'
 import { accountGrants, listAccounts } from './accounts.ts'
 import { type DataDiff, DataDiffer, type DiffStatus, diffChanges, stillSame } from './datadiff.ts'
 import { DbError, type Connection, type Driver, query, within, tryQuery } from './drivers/base.ts'
 import { downloadJars, missingJars } from './drivers/jdbc.ts'
 import { Projects, gitDir, repoOf } from './projects.ts'
 import { Kept, Results, trimPage } from './results.ts'
-import { Sessions, guard, hasTx, openConnection } from './sessions.ts'
+import { type Opened, Sessions, guard, hasTx, openConnection } from './sessions.ts'
+import { type Leg, openTunnel } from './tunnel.ts'
 import { SharedFolder, alone, answered, foldersFrom, isFolder } from './shared-folder.ts'
 import { sshHosts } from './ssh-config.ts'
 import {
@@ -91,6 +93,8 @@ export interface Host {
       name: string
       local: boolean
       focused: boolean
+      /** The machine it is on, or what it belongs to there: '' for this computer; left out when Orca does not tell. */ place?:
+        string | undefined
       /** Left out when Orca does not tell. */ project?: Project | undefined
     }[]
   >
@@ -111,7 +115,8 @@ interface StatementInput {
   params?: { value: Cell; kind?: Column['kind'] }[]
 }
 
-const SECRET_FIELDS = ['password', 'sshPassword', 'sshPassphrase', 'options'] as const
+const SECRET_FIELDS = ['password', 'sshPassword', 'sshPassphrase', 'options'] as const,
+  HOST_FIELDS = ['sshPassword', 'sshPassphrase'] as const
 
 export class Service {
   /** Changes with every worker start, so a panel can tell its sessions are gone. */
@@ -132,7 +137,16 @@ export class Service {
   private readonly unnamed = new Set<string>()
   private naming: { since: number; done: Promise<void> } | undefined
   private retry: NodeJS.Timeout | undefined
-  private readonly memory = new Map<string, Secrets>()
+  /** Secrets that could not be kept, by their name. */
+  private readonly memory = new Map<string, string>()
+  /** For each place the host of ~/.ssh/config that leads there, or '' to connect from this computer; and every host that ever was one. */
+  private routes: { places: Record<string, string>; hosts: string[] } = { places: {}, hosts: [] }
+  private readonly hostKeys = {
+    get: async (h: string) => ((await this.host.storage.get('sshHosts')) as Record<string, string> | null)?.[h] ?? null,
+    set: async (h: string, f: string) => {
+      await this.host.storage.set('sshHosts', { ...((await this.host.storage.get('sshHosts')) as object | null), [h]: f })
+    }
+  }
   private readonly jobs = new Map<string, Job>()
   private readonly results = new Results()
   private readonly kept = new Kept()
@@ -157,13 +171,8 @@ export class Service {
   constructor(private readonly host: Host) {
     this.sessions = new Sessions(
       (id) => this.source(id),
-      (id) => this.secretsOf(id),
-      {
-        get: async (h) => ((await host.storage.get('sshHosts')) as Record<string, string> | null)?.[h] ?? null,
-        set: async (h, f) => {
-          await host.storage.set('sshHosts', { ...((await host.storage.get('sshHosts')) as object | null), [h]: f })
-        }
-      },
+      (s, catalog) => this.connect(s, catalog),
+      this.hostKeys,
       () => this.announce()
     )
   }
@@ -174,9 +183,14 @@ export class Service {
       const l = project ? [project] : s.projects
       return l ? { ...s, projects: [...new Map(l.map((p) => [bareKey(p.key), { ...p, key: bareKey(p.key) }])).values()] } : s
     })
-    this.projects = new Projects(((await this.host.storage.get('sameProjects')) as Projects['said'] | null) ?? {})
+    this.projects = new Projects(
+      ((await this.host.storage.get('sameProjects')) as Projects['said'] | null) ?? {},
+      ((await this.host.storage.get('pairedProjects')) as Project[] | null) ?? []
+    )
+    this.routes = ((await this.host.storage.get('routes')) as typeof this.routes | null) ?? this.routes
     const dir = (await this.host.storage.get('folder')) as string | null
     this.folder = dir ? new SharedFolder(dir, clean) : undefined
+    this.projects.strict = !!this.folder
     if (this.folder) this.folder.trying = false
     // Not waited for: a drive that does not answer must not keep the window empty.
     void this.pull()
@@ -196,54 +210,114 @@ export class Service {
     )
     this.host.post('connections', s)
   }
-  /** Those of a folder with the projects as this computer calls them. */
+  /** With the projects as this Orca shows them. */
   private get sources(): DataSource[] {
-    return this.folder ? this.raw.map((s) => this.projects.shown(s)) : this.raw
+    return this.raw.map((s) => this.projects.shown(s))
   }
+  /** As used from the place in the id. */
   private source(id: string): DataSource {
-    const s = this.sources.find((x) => x.id === id)
+    const s = this.sources.find((x) => x.id === baseId(id))
     if (!s) throw new DbError('This data source no longer exists', { code: 'NO_SOURCE' })
-    return s
+    return { ...s, id }
   }
 
   // ---- data sources ------------------------------------------------------
+  /** The SSH host a source goes out from; '' for this computer. */
+  private hostOf(s: DataSource): string {
+    const place = placeIn(s.id)
+    if (!place || s.direct || !byNetwork(s.kind)) return ''
+    const alias = this.routes.places[place]
+    // From here it could reach another server of the same address, and give it the password.
+    if (place === NOWHERE) throw new DbError('Orca does not say yet which machine this workspace is on; try again', { code: 'NO_ROUTE' })
+    if (alias === undefined)
+      throw new DbError('This workspace is on another machine; choose in the explorer how to connect from there', { code: 'NO_ROUTE' })
+    return alias
+  }
+  /** The one way to a database. */
+  private async connect(s: DataSource, catalog?: string, given = () => this.secretsOf(s)): Promise<Opened> {
+    const alias = this.hostOf(s),
+      secrets = await given(),
+      exit = alias ? await this.legTo(alias) : null
+    // The passwords are those for the machine it was then.
+    if (this.hostOf(s) !== alias) throw new DbError('The way to this machine was changed meanwhile; try again')
+    return openConnection(s, secrets, catalog, exit, this.sessions.tunnels)
+  }
+  private async legTo(alias: string, given: Secrets = {}): Promise<Leg> {
+    // Without the config its name alone may lead anywhere.
+    if (!(await sshHosts()).some((h) => h.alias === alias)) throw new DbError(`The SSH host ${alias} is no longer in ~/.ssh/config`)
+    const secrets: Secrets = {}
+    for (const f of HOST_FIELDS) {
+      const v = given[f] ?? (await this.secret(`host:${alias}.${f}`))
+      if (v) secrets[f] = v
+    }
+    return { ssh: { enabled: true, host: '', port: 22, user: '', auth: 'key', alias }, secrets }
+  }
+  /** The name a secret is kept by. On another machine localhost is another server, so what signs in there is kept apart. */
+  private secretName(s: DataSource, f: keyof Secrets): string {
+    const place = placeIn(s.id),
+      apart = place && (f === 'password' || f === 'options') && !s.direct && byNetwork(s.kind) && onLoopback(s),
+      host = apart ? (this.routes.places[place] ?? NOWHERE) : ''
+    return `${idAt(s.id, host)}.${f}`
+  }
+  private async secret(name: string): Promise<string | undefined> {
+    return this.memory.get(name) ?? (await this.host.secrets.get(name).catch(() => null)) ?? undefined
+  }
+  /** Keeps it in Orca's encrypted store, or only in memory when this computer has none. */
+  private async keepSecret(name: string, v: string | undefined): Promise<boolean> {
+    this.memory.delete(name)
+    try {
+      if (v === undefined) await this.host.secrets.delete(name)
+      else await this.host.secrets.set(name, v)
+      return true
+    } catch {
+      if (!v) return true
+      this.memory.set(name, v)
+      return false
+    }
+  }
+  /** Every name something of a source may be kept by. */
+  private secretNames(id: string): string[] {
+    return SECRET_FIELDS.flatMap((f) => [
+      `.${f}`,
+      ...(f === 'password' || f === 'options' ? this.routes.hosts.map((h) => `@${h}.${f}`) : [])
+    ]).map((x) => id + x)
+  }
   /** What to connect with. */
-  private async secretsOf(id: string): Promise<Secrets> {
-    const out = await this.stored(id)
-    if (out.password === undefined && this.folder?.hasPassword(id))
+  private async secretsOf(s: DataSource): Promise<Secrets> {
+    const out = await this.stored(s),
+      name = this.secretName(s, 'password'),
+      own = `${baseId(s.id)}.password`
+    if (out.password === undefined && name !== own && ((await this.secret(own)) || this.folder?.hasPassword(baseId(s.id))))
+      throw new DbError(
+        `On ${this.hostOf(s)}, localhost is another server than on this computer; enter its password in the data source settings`,
+        { code: 'NO_PASSWORD' }
+      )
+    if (out.password === undefined && name === own && this.folder?.hasPassword(baseId(s.id)))
       throw new DbError('This computer does not have the password of this connection yet; enter it in the data source settings', {
         code: 'NO_PASSWORD'
       })
     return out
   }
-  private async stored(id: string): Promise<Secrets> {
-    const out: Secrets = { ...this.memory.get(id) }
-    for (const f of SECRET_FIELDS)
-      if (out[f] === undefined) {
-        const v = await this.host.secrets.get(`${id}.${f}`).catch(() => null)
-        if (v !== null) out[f] = v
-      }
+  /** All at once: the machine may be changed while they are read or kept. */
+  private namesOf(s: DataSource) {
+    return SECRET_FIELDS.map((f) => [f, this.secretName(s, f)] as const)
+  }
+  private async stored(s: DataSource): Promise<Secrets> {
+    const out: Secrets = {}
+    for (const [f, name] of this.namesOf(s)) {
+      const v = await this.secret(name)
+      if (v !== undefined) out[f] = v
+    }
     return out
   }
-  /** Keeps a password in Orca's encrypted store, or only in memory when this computer has none. */
-  private async keepSecrets(id: string, s: Secrets): Promise<boolean> {
+  /** Tells whether all are kept for good. An empty one is removed, except where it says that a server on another machine asks for none. */
+  private async keepSecrets(names: ReturnType<Service['namesOf']>, given: Secrets): Promise<boolean> {
     let kept = true
-    const mem: Secrets = { ...this.memory.get(id) }
-    for (const f of SECRET_FIELDS) {
-      const v = s[f]
+    for (const [f, name] of names) {
+      const v = given[f]
       if (v === undefined) continue
-      try {
-        if (v === '') await this.host.secrets.delete(`${id}.${f}`)
-        else await this.host.secrets.set(`${id}.${f}`, v)
-        delete mem[f]
-      } catch {
-        if (v !== '') {
-          mem[f] = v
-          kept = false
-        } else delete mem[f]
-      }
+      kept = (await this.keepSecret(name, v || (name.includes('@') ? '' : undefined))) && kept
     }
-    this.memory.set(id, mem)
     return kept
   }
   /** What reads or changes the list, one after the other. */
@@ -264,7 +338,7 @@ export class Service {
         if (this.late.has(s.id))
           throw new DbError('This connection was changed on another computer; end its transaction here first', { code: 'IN_TX_LATE' })
         changed.set(s.id, password?.id === s.id ? { password: password.has } : {})
-        return this.folder ? this.projects.stored(s, was?.projects) : s
+        return this.projects.stored(s, was?.projects)
       })
       const gone = this.raw.filter((s) => !raw.some((x) => x.id === s.id)).map((s) => s.id)
       if (this.folder) await answered(this.folder.write(raw, changed, gone))
@@ -298,7 +372,7 @@ export class Service {
           const next = now.get(s.id)
           if (lost.has(s.id) && !next) return true
           // What is under way goes on with what it began with.
-          const busy = (!next || !isDeepStrictEqual(wire(next), wire(s))) && this.sessions.inTx({ ds: s.id })
+          const busy = (!next || !isDeepStrictEqual(wire(next), wire(s))) && this.sessions.inTx((d) => baseId(d) === s.id)
           if (busy) this.late.add(s.id)
           return busy
         },
@@ -318,106 +392,139 @@ export class Service {
       await this.host.storage.set('dataSources', raw)
       for (const s of before) {
         const next = raw.find((x) => x.id === s.id)
-        if (!next || !isDeepStrictEqual(wire(next), wire(s))) this.sessions.closeWhere((d) => d === s.id)
+        if (!next || !isDeepStrictEqual(wire(next), wire(s))) this.sessions.closeWhere((d) => baseId(d) === s.id)
       }
     } else if (was === JSON.stringify([this.trouble, this.odd])) return
     this.host.post('sources', {})
   }
 
   readonly methods = {
-    /** `workspaceId`: the workspace a window says it shows now; without it, the one Orca has in focus. */
-    hello: async ({ workspaceId }: { workspaceId?: string | null } = {}) => {
-      const spaces = await this.spaces().catch(() => []),
-        shown = workspaceId === null ? undefined : spaces.find((x) => (workspaceId ? x.id === workspaceId : x.focused))
+    /** `workspaceId`: the workspace a window says it shows now; without it, the one Orca has in focus. A window in the main area stays where it is while another workspace is in focus: `file` names its workbench, `place` is what it was told at first. */
+    hello: async ({ workspaceId, file, place }: { workspaceId?: string | null; file?: string; place?: string } = {}) => {
+      const spaces = await this.spaces().catch(() => undefined),
+        shown = workspaceId === null ? undefined : spaces?.find((x) => (workspaceId ? x.id === workspaceId : x.focused)),
+        home = file && (await this.homes())[file],
+        focus = workspaceId === null || (spaces && !shown && !workspaceId) ? '' : shown?.place,
+        at = (home ? placeOfHome(home, spaces ?? []) : (place ?? focus)) ?? NOWHERE,
+        sources = this.sources
       void this.pull()
       return {
         epoch: this.epoch,
-        sources: this.sources,
+        sources: sources.map((s) => ({ ...s, id: idAt(s.id, at) })),
+        /** The machine what is opened here goes out from: `by` is the SSH host that leads there, '' when connections go out from this computer all the same, null when nobody has chosen yet. */
+        at: { place: at, by: at ? (this.routes.places[at] ?? null) : '' },
+        /** Whether it goes together with the one of its name on another machine, or could. */
+        joins: shown?.project ? (this.projects.joins(shown.project) ?? null) : null,
+        /** Other names of the project in view, which tabs may have. */
+        also: shown?.project ? this.projects.also(shown.project, this.raw) : [],
         /** The folder they are kept in, and what is the matter there. */
         folder: this.folder ? { dir: this.folder.dir, trouble: this.trouble, odd: this.odd.length } : null,
         /** Projects of other computers that may be this one. */
         twins: this.folder && shown?.project ? this.projects.twins(shown.project, this.raw) : [],
         /** The one the window is looking at, or null when it shows none. */
-        project: shown?.project ?? null,
+        project: shown?.project ? this.projects.here(shown.project) : null,
         /** It shows one, but Orca does not tell whose. */
         unknown: shown ? !shown.project : !!workspaceId,
-        projects: [...new Map(spaces.flatMap((x) => (x.project ? [[x.project.key, x.project]] : []))).values()],
+        projects: [...new Map(spaces?.flatMap((x) => (x.project ? [this.projects.here(x.project)] : [])).map((p) => [p.key, p])).values()],
         secrets: await this.host.secrets.available(),
         ...this.sessions.stats()
       }
     },
     /** `base`: what it was when the changes began; what others changed since then stays, unless it was changed here too. */
     'ds.save': async (p: { source: DataSource; secrets?: Secrets; force?: boolean; base?: DataSource }) => {
-      const { source: given, secrets } = hideOptions(clean(p.source), p.secrets, await this.stored(p.source.id)),
+      // By the machine there is now, though that may be changed meanwhile.
+      const wanted = clean(p.source),
+        names = this.namesOf(wanted),
+        { source, secrets } = hideOptions(wanted, p.secrets, await this.stored(wanted)),
+        given = this.grouped({ ...source, id: baseId(source.id) }),
         was = this.sources.find((x) => x.id === given.id)
+      // Says that nobody has chosen the machine yet, before anything is changed.
+      if (names.some(([f, name]) => secrets[f] !== undefined && name.includes(`@${NOWHERE}.`))) this.hostOf(source)
       // A name, a group and the like say nothing about the connection, which then stays.
       const same = !!was && !Object.keys(secrets).length && isDeepStrictEqual(wire(was), wire(given))
-      if (!same && !p.force && this.sessions.inTx({ ds: given.id })) throw new DbError('A transaction is still open', { code: 'IN_TX' })
+      if (!same && !p.force && this.sessions.inTx((d) => baseId(d) === given.id))
+        throw new DbError('A transaction is still open', { code: 'IN_TX' })
       let s = given
       await this.update(
         (l) => {
           const now = l.find((x) => x.id === s.id)
-          if (p.base) s = rebased(given, clean(p.base), now ?? this.source(given.id))
+          if (p.base) s = rebased(given, { ...clean(p.base), id: given.id }, now ?? this.source(given.id))
           return now ? l.map((x) => (x === now ? s : x)) : [...l, s]
         },
-        secrets.password === undefined ? undefined : { id: s.id, has: !!secrets.password }
+        secrets.password === undefined || names[0]![1].includes('@') ? undefined : { id: s.id, has: !!secrets.password }
       )
-      const kept = await this.keepSecrets(s.id, secrets)
-      if (!same) this.sessions.closeWhere((d) => d === s.id)
+      const kept = await this.keepSecrets(names, secrets)
+      if (!same) this.sessions.closeWhere((d) => baseId(d) === s.id)
       this.host.post('sources', {})
-      return { source: s, kept }
+      return { source: { ...s, id: source.id }, kept }
     },
     /** The projects a source belongs to, or the databases it lists; none of them means all. */
-    'ds.assign': async (p: { id: string; projects?: Project[]; databases?: string[] }) => {
+    'ds.assign': async ({ id, ...p }: { id: string; projects?: Project[]; databases?: string[] }) => {
       await this.update((l) => {
-        const next = { ...this.source(p.id), ...p }
+        const next = { ...this.source(baseId(id)), ...p }
         if (!next.projects?.length) delete next.projects
         if (!next.databases?.length) delete next.databases
-        return l.map((s) => (s.id === p.id ? next : s))
+        return l.map((s) => (s.id === next.id ? next : s))
       })
       this.host.post('sources', {})
     },
     /** The URL with its password, for someone who asks to copy just that. */
     'ds.url': async (p: { source: DataSource; password?: string }) => {
-      const password = p.password ?? (await this.stored(p.source.id)).password ?? ''
+      const password = p.password ?? (await this.stored(p.source)).password ?? ''
       return { url: toUrl(p.source, password), password: !!password }
     },
     'ds.duplicate': async (p: { id: string }) => {
-      const from = this.source(p.id),
-        s = { ...structuredClone(from), id: randomUUID(), name: `${from.name} copy` },
-        secrets = await this.stored(p.id)
-      await this.update((l) => [...l, s], { id: s.id, has: !!secrets.password || !!this.folder?.hasPassword(p.id) })
-      await this.keepSecrets(s.id, secrets)
+      const from = this.source(baseId(p.id)),
+        s = { ...structuredClone(from), id: randomUUID(), name: `${from.name} copy` }
+      await this.update((l) => [...l, s], {
+        id: s.id,
+        has: !!(await this.secret(`${from.id}.password`)) || !!this.folder?.hasPassword(from.id)
+      })
+      const names = this.secretNames(s.id)
+      for (const [i, name] of this.secretNames(from.id).entries()) {
+        const v = await this.secret(name)
+        if (v !== undefined) await this.keepSecret(names[i]!, v)
+      }
       this.host.post('sources', {})
-      return s
+      return { ...s, id: idAt(s.id, placeIn(p.id)) }
     },
     /** Puts data sources in a group (none for ''), from one project into another or into all of them (null), and beside another one in the list. */
     'ds.move': async (p: {
       ids: string[]
       folder?: string
+      /** Of the group; '' for none. Without it, a connection takes the one its new group has. */
+      color?: string
       project?: { from?: string; to: Project | null }
       near?: { id: string; after: boolean }
     }) => {
       await this.update((l) => {
+        const all = new Map(l.map((s) => [s.id, s]))
         const moved = p.ids.map((id) => {
-          const { folder, projects, ...s } = this.source(id),
+          const { folder, folderColor, projects, ...s } = all.get(baseId(id)) ?? this.source(id),
             group = p.folder ?? folder,
             { from, to } = p.project ?? {},
             l = !p.project ? projects : to ? [...(projects ?? []).filter((x) => x.key !== from && x.key !== to.key), to] : undefined
-          return { ...s, ...(group ? { folder: group } : {}), ...(l?.length ? { projects: l } : {}) }
+          const color = p.color ?? (group === folder ? folderColor : undefined),
+            next = {
+              ...s,
+              ...(group ? { folder: group } : {}),
+              ...(group && color ? { folderColor: color } : {}),
+              ...(l?.length ? { projects: l } : {})
+            }
+          return p.color === undefined ? this.grouped(next) : next
         })
         const by = new Map(moved.map((s) => [s.id, s])),
           rest = l.filter((s) => !by.has(s.id)),
-          i = rest.findIndex((s) => s.id === p.near?.id)
+          i = rest.findIndex((s) => p.near && s.id === baseId(p.near.id))
         return i < 0 ? l.map((s) => by.get(s.id) ?? s) : rest.toSpliced(i + (p.near!.after ? 1 : 0), 0, ...moved)
       })
       this.host.post('sources', {})
     },
     'ds.delete': async (p: { id: string }) => {
-      await this.update((l) => l.filter((x) => x.id !== p.id))
-      this.sessions.closeWhere((d) => d === p.id)
-      this.memory.delete(p.id)
-      for (const f of SECRET_FIELDS) await this.host.secrets.delete(`${p.id}.${f}`).catch(() => {})
+      const id = baseId(p.id)
+      await this.update((l) => l.filter((x) => x.id !== id))
+      this.sessions.closeWhere((d) => baseId(d) === id)
+      for (const name of this.secretNames(id)) await this.keepSecret(name, undefined)
       this.host.post('sources', {})
     },
     /** What choosing this folder would do; the folders to go on with from what was typed. */
@@ -450,7 +557,7 @@ export class Service {
             if (same === false) other.push(this.projects.stored(s))
             if (same !== undefined) continue
             rest.push(this.projects.stored(this.projects.shown(s), s.projects))
-            added.set(s.id, { password: !!(await this.stored(s.id)).password || !!this.folder?.hasPassword(s.id) })
+            added.set(s.id, { password: !!(await this.secret(`${s.id}.password`)) || !!this.folder?.hasPassword(s.id) })
           }
           await answered(folder.write([...sources, ...rest], added, []))
           for (const s of other) await answered(folder.putBeside(s))
@@ -465,6 +572,7 @@ export class Service {
         this.folder?.unfollow()
         clearTimeout(this.retry)
         this.folder = folder
+        this.projects.strict = !!folder
         if (folder) folder.trying = false
         this.trouble = ''
         this.odd = []
@@ -493,7 +601,7 @@ export class Service {
     /** Every database this account can see. */
     'ds.databases': (p: { source: DataSource; secrets?: Secrets }) => this.probe(p, (c, d) => (d.catalogs ?? d.schemas)(c)),
     'ds.disconnect': async (p: { id: string; force?: boolean }) => {
-      if (!p.force && this.sessions.inTx({ ds: p.id })) throw new DbError('A transaction is still open', { code: 'IN_TX' })
+      if (!p.force && this.sessions.inTx((d) => d === p.id)) throw new DbError('A transaction is still open', { code: 'IN_TX' })
       this.sessions.closeWhere((d) => d === p.id)
     },
     'ds.forgetHost': async (p: { host: string }) => {
@@ -501,10 +609,35 @@ export class Service {
       delete all[p.host]
       await this.host.storage.set('sshHosts', all)
     },
+    /** Chooses how to get to a place: over a host of ~/.ssh/config, or '' for connections that go out from this computer. Only this computer knows it: in the shared folder, others could lead connections elsewhere. */
+    'route.set': async (p: { place: string; alias: string; secrets?: Secrets; force?: boolean }) => {
+      const here = (ds: string) => placeIn(ds) === p.place,
+        { places, hosts } = this.routes
+      if (!p.place || p.place === NOWHERE) throw new DbError('Open a workspace first')
+      if (places[p.place] !== p.alias && !p.force && this.sessions.inTx(here))
+        throw new DbError('A transaction is still open', { code: 'IN_TX' })
+      if (p.alias)
+        for (const f of HOST_FIELDS)
+          if (p.secrets?.[f] !== undefined) await this.keepSecret(`host:${p.alias}.${f}`, p.secrets[f] || undefined)
+      const routes = { places: { ...places, [p.place]: p.alias }, hosts: [...new Set([...hosts, ...(p.alias ? [p.alias] : [])])] }
+      await this.host.storage.set('routes', routes)
+      this.routes = routes
+      if (places[p.place] !== p.alias) this.sessions.closeWhere(here)
+      this.host.post('sources', {})
+    },
+    /** Signs in to a host of ~/.ssh/config. */
+    'route.test': async (p: { alias: string; secrets?: Secrets }) => {
+      const t = await openTunnel([await this.legTo(p.alias, p.secrets)], { host: '127.0.0.1', port: 0 }, this.hostKeys, 15000)
+      t.close()
+    },
     /** Reads .env files of local workspaces for connection URLs. Runs only when asked. */
-    'ds.detect': async (p: { project?: string } = {}) => {
+    'ds.detect': async (p: { project?: string; place?: string } = {}) => {
       const out: { source: Partial<DataSource>; password?: string; from: string }[] = []
-      for (const w of (await this.host.workspaces()).filter((x) => x.local && (!p.project || x.project?.key === p.project))) {
+      // The localhost in those files is not the one of another machine.
+      if (p.place) return out
+      for (const w of (await this.host.workspaces()).filter(
+        (x) => x.local && (!p.project || (x.project && this.projects.here(x.project).key === p.project))
+      )) {
         const names = (await readdir(w.path).catch(() => [])).filter(
           (n) => /^\.env(\.|$)|^database\.url$/.test(n) && !/example|sample/.test(n)
         )
@@ -638,7 +771,7 @@ export class Service {
                   out.ms = Math.round(performance.now() - t0)
                   this.remember({
                     at: Date.now(),
-                    ds: p.ds,
+                    ds: baseId(p.ds),
                     dsName: source.name,
                     sql: x.text.slice(0, 20000),
                     ms: out.ms,
@@ -838,7 +971,7 @@ export class Service {
             } else {
               // A connection of its own: a long export must not hold up the grids.
               const catalog = f.type === 'table' ? f.ref.catalog : f.catalog
-              const o = await openConnection(source, await this.secretsOf(p.ds), catalog, this.sessions.tunnels)
+              const o = await this.connect(source, catalog)
               live = o.conn
               try {
                 if (f.type === 'dump')
@@ -959,7 +1092,7 @@ export class Service {
           try {
             const { path } = this.files.at(p.file),
               { size } = await stat(path),
-              o = await openConnection(source, await this.secretsOf(p.ds), p.catalog, this.sessions.tunnels)
+              o = await this.connect(source, p.catalog)
             live = o.conn
             try {
               if (p.schema && o.conn.use) await o.conn.use(p.schema)
@@ -1000,7 +1133,7 @@ export class Service {
     'import.open': async (p: { ds: string; ref: ObjRef; columns: string[]; create?: TableInfo; truncate?: boolean }) => {
       const source = this.source(p.ds)
       if (source.readOnly) throw new DbError('This data source is read-only', { code: 'READ_ONLY' })
-      const o = await openConnection(source, await this.secretsOf(p.ds), p.ref.catalog, this.sessions.tunnels)
+      const o = await this.connect(source, p.ref.catalog)
       let made: string | undefined
       try {
         if (p.create)
@@ -1230,7 +1363,7 @@ export class Service {
       let live: Connection | undefined
       return this.job(
         async (j) => {
-          const o = await openConnection(s, await this.secretsOf(p.ds), p.catalog, this.sessions.tunnels)
+          const o = await this.connect(s, p.catalog)
           live = o.conn
           const hits: { ref: ObjRef; how: 'fk' | 'code'; line?: number; text: string }[] = [],
             base = { ...(p.catalog ? { catalog: p.catalog } : {}), schema: p.schema }
@@ -1313,7 +1446,7 @@ export class Service {
       return this.job(
         async (j) => {
           const open = async (s: DataSource, ref: ObjRef) => {
-            const o = await openConnection(s, await this.secretsOf(s.id), ref.catalog, this.sessions.tunnels)
+            const o = await this.connect(s, ref.catalog)
             live.push(o.conn)
             return o
           }
@@ -1504,16 +1637,30 @@ export class Service {
       const held: Record<string, 'edits' | 'tx'> = {}
       for (const id of p.ids)
         if (this.kept.edited(id)) held[id] = 'edits'
-        else if (this.sessions.inTx({ purpose: `c:${id}` })) held[id] = 'tx'
+        else if (this.sessions.inTx((_, x) => x === `c:${id}`)) held[id] = 'tx'
       return held
     }
   }
 
   // ---- helpers -----------------------------------------------------------
+  /** A connection that came into a group has its color. */
+  private grouped(s: DataSource): DataSource {
+    const { folderColor, ...bare } = s
+    if (!s.folder) return bare
+    const now = this.raw.find((x) => x.id === s.id)
+    if (folderColor && now?.folder === s.folder) return s
+    const in_ = (x: DataSource) => x.projects?.map((p) => this.projects.here(p).key) ?? [''],
+      at = in_(s),
+      mate = this.raw.find((x) => x.id !== s.id && x.folder === s.folder && x.folderColor && in_(x).some((k) => at.includes(k)))
+    return mate ? { ...bare, folderColor: mate.folderColor! } : bare
+  }
   /** The workspaces; with a folder also what names their projects on every computer, if that is known within `patience` ms. */
   private async spaces(patience = this.folder ? 1000 : 0) {
-    const l = await this.host.workspaces()
-    if (!patience) return l
+    const l = (await this.host.workspaces()).map((w) =>
+      // Orca may fail to say it now, but did before.
+      w.place === undefined && w.project ? { ...w, place: this.projects.placeOf(w.project.key) } : w
+    )
+    if (!patience) return this.met(l)
     const at = new Map<string, string>()
     // The one in view first, in case another hangs.
     for (const w of l.toSorted((a, b) => Number(b.focused) - Number(a.focused)))
@@ -1527,8 +1674,14 @@ export class Service {
       const git = w.project && this.remotes.get(at.get(w.project.key) ?? '')
       return git ? { ...w, project: { ...w.project!, git } } : w
     })
-    this.projects.see(all.flatMap((w) => w.project ?? []))
-    return all
+    return this.met(all)
+  }
+  private met<T extends { project?: Project | undefined; place?: string | undefined }>(l: T[]): T[] {
+    const was = JSON.stringify(this.projects.seen)
+    this.projects.see(l)
+    const { seen } = this.projects
+    if (JSON.stringify(seen) !== was) void this.host.storage.set('pairedProjects', seen).catch(() => {})
+    return l
   }
   /** Reads the remotes of these folders anew, one after the other: a project on a drive that hangs must not hold up the list. */
   private nameProjects(paths: string[]): { since: number; done: Promise<void> } {
@@ -1611,10 +1764,11 @@ export class Service {
   }
   /** Connects with settings that may not be saved yet, for one question. */
   private async probe<T>(p: { source: DataSource; secrets?: Secrets }, ask: (c: Connection, d: Driver) => Promise<T>): Promise<T> {
-    const old = await this.stored(p.source.id),
-      { source: s, secrets } = hideOptions(clean(p.source), p.secrets, old),
-      given = Object.fromEntries(Object.entries(secrets).filter(([, v]) => v !== undefined))
-    const { conn, driver, release } = await openConnection(s, { ...old, ...given }, undefined, this.sessions.tunnels)
+    const { conn, driver, release } = await this.connect(clean(p.source), undefined, async () => {
+      const old = await this.stored(p.source),
+        { secrets } = hideOptions(clean(p.source), p.secrets, old)
+      return { ...old, ...Object.fromEntries(Object.entries(secrets).filter(([, v]) => v !== undefined)) }
+    })
     try {
       return await ask(conn, driver)
     } finally {
@@ -1644,7 +1798,7 @@ export class Service {
     if (b.readOnly) throw new DbError('The target data source is read-only', { code: 'READ_ONLY' })
     const live: Connection[] = []
     const side = async (source: DataSource, catalog: string | undefined) => {
-      const o = await openConnection(source, await this.secretsOf(source.id), catalog, this.sessions.tunnels)
+      const o = await this.connect(source, catalog)
       live.push(o.conn)
       return { ...o, source }
     }
@@ -1919,7 +2073,7 @@ export class Service {
   private async checkTarget(j: Job, d: DataDiff, only: DiffStatus[]): Promise<void> {
     if (this.source(d.ds).readOnly || !d.rows.some((r) => r.b && only.includes(r.status))) return
     const s = this.source(d.ds),
-      o = await openConnection(s, await this.secretsOf(s.id), d.ref.catalog, this.sessions.tunnels),
+      o = await this.connect(s, d.ref.catalog),
       now = stillSame(d, only)
     try {
       const t = (await o.driver.describe(o.conn, d.ref.schema ?? '', d.ref.name))[0]
@@ -1951,7 +2105,7 @@ export class Service {
     return table
   }
   private forgetShapes(ds: string): void {
-    for (const k of this.shapes.keys()) if ((JSON.parse(k) as string[])[0] === ds) this.shapes.delete(k)
+    for (const k of this.shapes.keys()) if (baseId((JSON.parse(k) as string[])[0]!) === baseId(ds)) this.shapes.delete(k)
   }
 
   private async page(s: DataSource, c: Connection, d: Driver, p: PageRequest): Promise<PageResult> {
@@ -2187,7 +2341,7 @@ export class Service {
     let live: Connection | undefined
     return this.job(
       async (j) => {
-        const o = await openConnection(s, await this.secretsOf(p.ds), p.catalog, this.sessions.tunnels)
+        const o = await this.connect(s, p.catalog)
         live = o.conn
         const hits: { ref: ObjRef; columns: Column[]; rows: Cell[][]; where: string; more: boolean }[] = [],
           skipped: string[] = []
@@ -2383,7 +2537,18 @@ async function ignoreUntitled(root: string): Promise<void> {
   await writeFile(file, `${text}${text && !text.endsWith('\n') ? '\n' : ''}${line}\n`)
 }
 /** What a connection is made with. */
-const wire = ({ name: _, color: __, folder: ___, projects: ____, databases: _____, ...s }: DataSource) => s
+const wire = ({ name: _, color: __, folder: ___, folderColor: ____, projects: _____, databases: ______, ...s }: DataSource) => s
+/** The place of a workbench by the workspace its file is in. */
+const placeOfHome = (id: string, l: Awaited<ReturnType<Host['workspaces']>>): string | undefined => {
+  const listed = l.find((x) => x.id === id)
+  if (listed) return listed.place
+  const project = /^([^:]+)::/.exec(id)?.[1]
+  return /^identity:\w+:local:/.test(id)
+    ? ''
+    : id.startsWith('folder:')
+      ? id
+      : project && (l.find((x) => x.project?.key === project)?.place ?? project)
+}
 /** Keeps only known fields, so nothing secret typed elsewhere ends up in plain storage. */
 function clean(s: DataSource): DataSource {
   if (!DIALECTS[s.kind]) throw new DbError(`Unknown database kind ${s.kind}`)
@@ -2404,6 +2569,8 @@ function clean(s: DataSource): DataSource {
     session,
     color,
     folder,
+    folderColor,
+    direct,
     projects,
     databases,
     readOnly
@@ -2433,6 +2600,8 @@ function clean(s: DataSource): DataSource {
       session: session && Object.values(session).some((x) => x !== undefined && x !== '' && x !== false) ? session : undefined,
       color,
       folder: folder?.trim() || undefined,
+      folderColor: (folder?.trim() && folderColor) || undefined,
+      direct: direct || undefined,
       projects: projects?.length ? projects.map(({ key, name, git }) => ({ key, name, git })) : undefined,
       databases: databases?.length ? databases : undefined,
       readOnly

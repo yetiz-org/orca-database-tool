@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
+import dns from 'node:dns'
 import { readFile } from 'node:fs/promises'
 import net from 'node:net'
 import type { Duplex } from 'node:stream'
@@ -19,6 +21,11 @@ export interface HostKeys {
 export const expand = expandHome
 type Ssh = NonNullable<DataSource['ssh']>
 type Client = any
+/** An SSH host to go through, or several when its config says so, and what signs in there. */
+export interface Leg {
+  ssh: Ssh
+  secrets: Secrets
+}
 /** One SSH server on the way, and the ways to sign in there. */
 interface Hop {
   host: string
@@ -27,7 +34,59 @@ interface Hop {
   user: string
   auth: any[]
   notes: string[]
+  anyKey?: boolean
+  /** The host that localhost is seen from. */ seenFrom?: string
 }
+
+interface Carrier {
+  /** The way in that is there already. */ port: number
+  /** Opens one to another address, on a port of its own. */ to: (host: string, port: number) => Promise<number>
+}
+const carrier = new AsyncLocalStorage<Carrier>()
+/** Runs `f` so that whatever it connects to is reached through SSH. A server may send a driver on to another one, and no driver lets its caller take that over. */
+export const carried = <T>(c: Carrier, f: () => T): T => carrier.run(c, f)
+/** Names it was asked for, which only the other end may know: each goes by an address that is nobody's until it is connected to. */
+const names = new WeakMap<Carrier, string[]>()
+function standIn(host: string): string | undefined {
+  const c = carrier.getStore()
+  if (!c || net.isIP(host)) return undefined
+  const l = names.get(c) ?? [],
+    i = l.includes(host) ? l.indexOf(host) : l.push(host) - 1
+  names.set(c, l)
+  return `240.0.${i >> 8}.${i & 255}`
+}
+const nameOf = (c: Carrier, host: string): string => {
+  const m = /^240\.0\.(\d+)\.(\d+)$/.exec(host)
+  return (m && names.get(c)?.[Number(m[1]) * 256 + Number(m[2])]) || host
+}
+const [ask, askLater] = [dns.lookup, dns.promises.lookup] as ((...a: any[]) => any)[]
+dns.lookup = ((host: string, ...a: any[]) => {
+  const address = standIn(host)
+  if (!address) return ask!(host, ...a)
+  process.nextTick(a.at(-1), null, ...(a[0]?.all ? [[{ address, family: 4 }]] : [address, 4]))
+}) as typeof dns.lookup
+dns.promises.lookup = (async (host: string, o?: { all?: boolean }) => {
+  const address = standIn(host)
+  if (!address) return askLater!(host, o)
+  return o?.all ? [{ address, family: 4 }] : { address, family: 4 }
+}) as typeof dns.promises.lookup
+const dial = net.Socket.prototype.connect as (...a: any[]) => net.Socket
+net.Socket.prototype.connect = function (this: net.Socket, ...a: any[]) {
+  const c = carrier.getStore(),
+    // As net.connect() passes them on, as an object, or one by one.
+    [first, second] = Array.isArray(a[0]) ? a[0] : a,
+    to = typeof first === 'object' ? first : { port: first, host: typeof second === 'string' ? second : undefined }
+  if (!c || to.path !== undefined || (to.host === '127.0.0.1' && Number(to.port) === c.port)) return dial.apply(this, a)
+  Object.assign(this, { connecting: true })
+  const done = (Array.isArray(a[0]) ? a[0] : a).findLast((x: unknown) => typeof x === 'function')
+  carrier
+    .exit(() => c.to(nameOf(c, to.host || 'localhost'), Number(to.port)))
+    .then(
+      (port) => this.destroyed || dial.call(this, { ...to, host: '127.0.0.1', port }, done),
+      (e) => this.destroy(e)
+    )
+  return this
+} as typeof net.Socket.prototype.connect
 
 /** Offers only the keys the config names, as IdentitiesOnly asks. */
 class SomeKeys extends ssh2.BaseAgent {
@@ -136,10 +195,19 @@ async function ownHop(ssh: Ssh, secrets: Secrets): Promise<Hop> {
 }
 
 /** Signs in to one server. The key it shows must be the one known from before: from ~/.ssh/known_hosts, or from the first visit. With `anyKey` only a revoked one is turned away, and none is remembered. */
-async function signIn(hop: Hop, sock: Duplex | undefined, keys: HostKeys, timeoutMs: number, anyKey: boolean): Promise<Client> {
-  const where = `${hop.host}:${hop.port}`,
+async function signIn(hop: Hop, from: { client: Client; name: string } | undefined, keys: HostKeys, timeoutMs: number): Promise<Client> {
+  const { anyKey } = hop,
+    where = `${hop.seenFrom ? `${hop.seenFrom}>` : ''}${hop.host}:${hop.port}`,
+    sock =
+      from &&
+      (await new Promise<Duplex>((ok, fail) => {
+        from.client.forwardOut('127.0.0.1', 0, hop.host, hop.port, (e: Error | undefined, s: Duplex) =>
+          e ? fail(new DbError(`SSH ${from.name} cannot reach ${where}: ${e.message}`)) : ok(s)
+        )
+      })),
     mine = await keys.get(where),
-    known = await knownKeys(hop.keyAlias ?? hop.host, hop.keyAlias ? 0 : hop.port),
+    // What the file says of localhost is about this computer.
+    known = hop.seenFrom && !hop.keyAlias ? [] : await knownKeys(hop.keyAlias ?? hop.host, hop.keyAlias ? 0 : hop.port),
     client = new ssh2.Client()
   let refused: DbError | undefined, first: string | undefined
   await new Promise<void>((ok, fail) => {
@@ -197,28 +265,20 @@ async function signIn(hop: Hop, sock: Duplex | undefined, keys: HostKeys, timeou
   return client
 }
 
-/** Listens on a loopback port and carries each connection to `host:port` over SSH, through every jump host on the way. */
-export async function openTunnel(
-  ssh: Ssh,
-  secrets: Secrets,
-  target: { host: string; port: number },
-  keys: HostKeys,
-  timeoutMs: number
-): Promise<Tunnel> {
-  const hops = ssh.alias ? await hopsOf(ssh.alias, secrets) : [await ownHop(ssh, secrets)],
+/** Listens on a loopback port and carries each connection to `host:port` over SSH, through every leg and each jump host on the way. */
+export async function openTunnel(legs: Leg[], target: { host: string; port: number }, keys: HostKeys, timeoutMs: number): Promise<Tunnel> {
+  const hops: Hop[] = [],
     chain: Client[] = []
+  for (const [i, { ssh, secrets }] of legs.entries())
+    for (const hop of ssh.alias ? await hopsOf(ssh.alias, secrets) : [await ownHop(ssh, secrets)])
+      hops.push({
+        ...hop,
+        anyKey: !!ssh.ignoreHostKey,
+        ...(i && /^(localhost|127\.|\[?::1)/i.test(hop.host) ? { seenFrom: legs[0]!.ssh.alias! } : {})
+      })
   try {
-    for (const [i, hop] of hops.entries()) {
-      const from = chain.at(-1)
-      const sock =
-        from &&
-        (await new Promise<Duplex>((ok, fail) => {
-          from.forwardOut('127.0.0.1', 0, hop.host, hop.port, (e: Error | undefined, s: Duplex) =>
-            e ? fail(new DbError(`SSH ${hops[i - 1]!.host} cannot reach ${hop.host}:${hop.port}: ${e.message}`)) : ok(s)
-          )
-        }))
-      chain.push(await signIn(hop, sock, keys, timeoutMs, !!ssh.ignoreHostKey))
-    }
+    for (const [i, hop] of hops.entries())
+      chain.push(await signIn(hop, i ? { client: chain.at(-1), name: hops[i - 1]!.host } : undefined, keys, timeoutMs))
   } catch (e) {
     for (const c of chain) c.end()
     throw e

@@ -1,4 +1,4 @@
-import { type ChildProcess, spawn } from 'node:child_process'
+import { type ChildProcess, execFile, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
@@ -51,6 +51,29 @@ export async function downloadJars(preset: string, onProgress: (s: string) => vo
   }
 }
 
+const versions = new Map<string, Promise<number>>()
+/** The feature release of a Java, such as 21. */
+function versionOf(java: string): Promise<number> {
+  let v = versions.get(java)
+  if (!v) {
+    v = new Promise((ok, fail) =>
+      execFile(java, ['-version'], { windowsHide: true, timeout: 20000 }, (e, _out, err) => {
+        const n = /version "(?:1\.)?(\d+)/.exec(err)?.[1]
+        if (n) return ok(Number(n))
+        versions.delete(java)
+        fail(
+          new DbError(
+            e && (e as NodeJS.ErrnoException).code !== 'ENOENT'
+              ? `Java: ${e.message}`
+              : 'Java was not found. Install JDK 11 or newer, or set its path in the data source'
+          )
+        )
+      })
+    )
+    versions.set(java, v)
+  }
+  return v
+}
 const b64 = (s: string | null | undefined) => (s === null || s === undefined ? '-' : Buffer.from(s, 'utf8').toString('base64'))
 /** java.sql.Types to value kinds. */
 const kindOf = (t: number): Column['kind'] =>
@@ -223,9 +246,21 @@ export const jdbc: Driver = {
     await mkdir(join(cacheDir(), 'jdbc'), { recursive: true })
     if ((await readFile(source, 'utf8').catch(() => '')) !== BRIDGE) await writeFile(source, BRIDGE)
     const java = j.java || (process.env['JAVA_HOME'] ? join(process.env['JAVA_HOME'], 'bin', 'java') : 'java')
+    const version = cfg.away ? await versionOf(java) : 0
+    if (version > 23)
+      throw new DbError(
+        `Java ${version} cannot keep a JDBC driver on the way over another machine. Choose Java 11 to 23 in the data source settings, or connect from this computer always`
+      )
     const child = spawn(
       java,
-      ['-Dfile.encoding=UTF-8', '-Dderby.stream.error.field=java.lang.System.err', '--class-path', jars.join(delimiter), source],
+      [
+        ...(version ? [`-Dodbt.port=${cfg.port}`, ...(version > 11 ? ['-Djava.security.manager=allow'] : [])] : []),
+        '-Dfile.encoding=UTF-8',
+        '-Dderby.stream.error.field=java.lang.System.err',
+        '--class-path',
+        jars.join(delimiter),
+        source
+      ],
       { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, cwd: join(cacheDir(), 'jdbc') }
     )
     const c = new JdbcConnection(child)

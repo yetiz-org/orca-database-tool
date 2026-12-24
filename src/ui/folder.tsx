@@ -131,6 +131,8 @@ const FIELDS: Record<string, [string, string]> = {
   databases: ['顯示的資料庫', 'Databases listed'],
   file: ['檔案', 'File'],
   folder: ['群組', 'Group'],
+  folderColor: ['群組顏色', 'Group color'],
+  direct: ['一律從這台電腦連線', 'Always from this computer'],
   color: ['顏色', 'Color'],
   projects: ['專案', 'Projects'],
   readOnly: ['唯讀', 'Read-only']

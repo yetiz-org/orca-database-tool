@@ -9,6 +9,7 @@ import java.util.concurrent.*;
  * JDBC over stdin and stdout for one connection. Requests are lines of base64 fields; answers are JSON lines.
  * Runs as a single source file (java Bridge.java), so nothing has to be compiled ahead.
  */
+@SuppressWarnings("removal")
 public class Bridge {
   static final PrintStream OUT = new PrintStream(new FileOutputStream(FileDescriptor.out), false, StandardCharsets.UTF_8);
   static final BlockingQueue<String[]> WORK = new LinkedBlockingQueue<>();
@@ -18,6 +19,8 @@ public class Bridge {
 
   public static void main(String[] a) throws Exception {
     System.setOut(System.err); // Drivers that print must not break the protocol.
+    Integer only = Integer.getInteger("odbt.port");
+    if (only != null) stayOn(only);
     Thread reader = new Thread(() -> {
       try (BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
         for (String line; (line = in.readLine()) != null;) {
@@ -40,6 +43,18 @@ public class Bridge {
       FLOW.clear();
       try { handle(f); } catch (Throwable e) { error(e); }
     }
+  }
+  /** A server may send its driver on to another one, which would be reached from this computer and not from the machine at the other end of this port. */
+  static void stayOn(int port) {
+    System.setSecurityManager(new SecurityManager() {
+      @Override public void checkPermission(java.security.Permission p) { }
+      @Override public void checkPermission(java.security.Permission p, Object context) { }
+      @Override public void checkConnect(String host, int to) {
+        // -1 asks for the address of a name.
+        if (to != -1 && !(to == port && host.matches("127\\.0\\.0\\.1|localhost"))) throw new SecurityException("From another machine only one server can be reached with JDBC, and not " + host + ":" + to);
+      }
+      @Override public void checkConnect(String host, int to, Object context) { checkConnect(host, to); }
+    });
   }
   static void handle(String[] f) throws Exception {
     switch (f[0]) {

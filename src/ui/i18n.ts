@@ -22,7 +22,10 @@ const SAID: [RegExp, string][] = [
     '查詢沒有停止，已關閉它的連線；未提交的交易沒有儲存'
   ],
   [/^To use an SSH tunnel, write the host and the port in the JDBC URL/, '要使用 SSH tunnel，請在 JDBC URL 寫明主機與連接埠'],
-  [/^An SSH tunnel cannot be used with the option connectString.*/, 'SSH tunnel 不能搭配 connectString 選項，請改填主機、連接埠與 service'],
+  [
+    /^An SSH tunnel cannot be used with the option connectString; fill in host, port and service/,
+    'SSH tunnel 不能搭配 connectString 選項，請改填主機、連接埠與 service'
+  ],
   [/^Enter the SSH host and the SSH user/, '請填寫 SSH 主機與 SSH 使用者'],
   [/^SSH (\S+): All configured authentication methods failed/, 'SSH 主機 $1 拒絕登入，請檢查使用者、密碼或私鑰'],
   [/(\S+) was not found(?=[;)]|$)/g, '找不到 $1'],
@@ -147,6 +150,20 @@ const SAID: [RegExp, string][] = [
   [/There is no connection in it$/, '裡面沒有連線'],
   [/^This file is no longer there/, '這個檔案已經不在了'],
   [/^This computer does not have the password of this connection yet;.*/, '這台電腦還沒有這個連線的密碼，請到資料來源設定輸入一次'],
+  [/^This workspace is on another machine; choose in the explorer.*/, '這個工作區在另一台主機，請先在總管選擇要經由哪台主機連線'],
+  [/^The SSH host (.+) is no longer in ~\/\.ssh\/config/, 'SSH 主機 $1 已經不在 ~/.ssh/config 裡'],
+  [
+    /From another machine only one server can be reached with JDBC, and not (\S+)/,
+    '從另一台主機連線時，JDBC 只能連到一台伺服器，不能再連到 $1'
+  ],
+  [
+    /^Java (\d+) cannot keep a JDBC driver on the way over another machine\..*/,
+    'Java $1 無法限制 JDBC 驅動程式只經過另一台主機。請在資料來源設定改用 Java 11 到 23，或勾選「一律從這台電腦連線」'
+  ],
+  [/^The way to this machine was changed meanwhile.*/, '連線途中改了主機設定，請再試一次'],
+  [/^Orca does not say yet which machine.*/, 'Orca 還沒回報這個工作區在哪台主機，請稍後再試'],
+  [/^On (.+), localhost is another server.*/, '在 $1 上，localhost 是另一台資料庫伺服器，請到資料來源設定輸入它的密碼'],
+  [/\. To connect from this computer instead, set that in the data source settings/, '。也可以在資料來源設定勾選「一律從這台電腦連線」'],
   [/^This connection was changed on another computer;.*/, '這個連線在另一台電腦上改過了，請先結束這裡的交易'],
   [/^The file is not UTF-8 text/, '檔案不是 UTF-8 文字檔']
 ]

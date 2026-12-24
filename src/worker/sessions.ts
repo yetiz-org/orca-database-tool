@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
-import { DIALECTS, ping } from '../shared/dialects.ts'
+import { DIALECTS, byNetwork, ping } from '../shared/dialects.ts'
 import { classify, splitStatements } from '../shared/split.ts'
 import { MASK, type DataSource, type Secrets, type TxMode } from '../shared/types.ts'
 import { DbError, type ConnectConfig, type Connection, type Driver, within } from './drivers/base.ts'
 import { loadDriver } from './drivers/index.ts'
 import { quiet } from './transfer.ts'
-import { type HostKeys, type Tunnel, expand, openTunnel } from './tunnel.ts'
+import { type HostKeys, type Leg, type Tunnel, carried, expand, openTunnel } from './tunnel.ts'
 
 const CONNECT_TIMEOUT = 15000
 /** Minutes. */
@@ -23,44 +23,64 @@ function fullOptions(source: DataSource, secrets: Secrets): Record<string, strin
   )
 }
 
-/** Data sources an SSH tunnel makes no sense for: a file, and a web service of AWS. */
-const NO_TUNNEL = ['sqlite', 'dynamodb']
 /** The server named in a JDBC URL: every driver has its own way to write it, but nearly all have host:port. */
 const JDBC_HOST = /(\/\/|@|:)([A-Za-z0-9_.-]+|\[[0-9A-Fa-f:]+\]):(\d{2,5})(?=[/;?:,&]|$)/
 
-interface Opened {
+export interface Opened {
   conn: Connection
   driver: Driver
   release: () => void
 }
 
-/** Makes one connection from a data source, through its tunnel when it has one. */
-export async function openConnection(source: DataSource, secrets: Secrets, catalog: string | undefined, tunnels: Tunnels): Promise<Opened> {
+/** Makes one connection from a data source. `exit`: the machine it goes out from, or null for this computer; its own SSH hosts come after that. */
+export async function openConnection(
+  source: DataSource,
+  secrets: Secrets,
+  catalog: string | undefined,
+  exit: Leg | null,
+  tunnels: Tunnels
+): Promise<Opened> {
   const d = DIALECTS[source.kind],
     driver = await loadDriver(source.kind)
   let host = source.host || 'localhost',
     port = source.port || d.port || 0,
     release = () => {},
+    connect = (c: ConnectConfig) => driver.connect(c),
     refused = (): string | undefined => undefined
-  const via = source.ssh?.enabled && !NO_TUNNEL.includes(source.kind)
+  const legs = byNetwork(source.kind) ? [...(exit ? [exit] : []), ...(source.ssh?.enabled ? [{ ssh: source.ssh, secrets }] : [])] : [],
+    via = legs.length > 0,
+    hint = exit ? '. To connect from this computer instead, set that in the data source settings' : ''
   const inUrl = via && source.kind === 'jdbc' ? JDBC_HOST.exec(source.jdbc?.url ?? '') : undefined
-  if (inUrl === null) throw new DbError('To use an SSH tunnel, write the host and the port in the JDBC URL')
+  if (inUrl === null) throw new DbError(`To use an SSH tunnel, write the host and the port in the JDBC URL${hint}`)
   if (inUrl) {
     host = inUrl[2]!.replace(/^\[|\]$/g, '')
     port = Number(inUrl[3])
   }
   if (via && source.options?.['connectString'])
-    throw new DbError('An SSH tunnel cannot be used with the option connectString; fill in host, port and service')
+    throw new DbError(`An SSH tunnel cannot be used with the option connectString; fill in host, port and service${hint}`)
   const where = `${host.split(',')[0]!.trim()}:${port}`
   if (via) {
-    const t = await tunnels.get(source, secrets, { host: host.split(',')[0]!.trim(), port })
+    const t = await tunnels.get(legs, { host: host.split(',')[0]!.trim(), port })
     refused = () => {
       const why = t.refused()
       return why && `The SSH host cannot reach the database at ${where}: ${why}`
     }
     host = '127.0.0.1'
     port = t.port
-    release = t.release
+    const held = [t.release]
+    release = () => held.forEach((f) => f())
+    connect = (c) =>
+      carried(
+        {
+          port: t.port,
+          to: async (h, p) => {
+            const next = await tunnels.get(legs, { host: h, port: p })
+            held.push(next.release)
+            return next.port
+          }
+        },
+        () => driver.connect(c)
+      )
   }
   const mode = source.ssl?.mode ?? 'disable'
   const pem = async (p?: string) => (p ? await readFile(expand(p), 'utf8') : undefined)
@@ -77,7 +97,8 @@ export async function openConnection(source: DataSource, secrets: Secrets, catal
       host,
       port,
       options: fullOptions(source, secrets),
-      tunneled: !!via,
+      tunneled: via,
+      ...(exit ? { away: true } : {}),
       timeoutMs: CONNECT_TIMEOUT,
       ...(source.user ? { user: source.user } : {}),
       ...(secrets.password ? { password: secrets.password } : {}),
@@ -94,7 +115,7 @@ export async function openConnection(source: DataSource, secrets: Secrets, catal
           }
         : {})
     }
-    const made = async (c: ConnectConfig): Promise<Opened> => ({ conn: await prepared(source, await driver.connect(c)), driver, release })
+    const made = async (c: ConnectConfig): Promise<Opened> => ({ conn: await prepared(source, await connect(c)), driver, release })
     try {
       return await made(config)
     } catch (e: any) {
@@ -137,17 +158,16 @@ async function prepared(source: DataSource, conn: Connection): Promise<Connectio
   }
 }
 /** One tunnel per data source and target, closed when its last connection is. */
-class Tunnels {
+export class Tunnels {
   private readonly map = new Map<string, { tunnel: Promise<Tunnel>; users: number }>()
   constructor(private readonly keys: HostKeys) {}
   async get(
-    s: DataSource,
-    secrets: Secrets,
+    legs: Leg[],
     target: { host: string; port: number }
   ): Promise<{ port: number; release: () => void; refused: () => string | undefined }> {
     // Other credentials get a tunnel of their own, or testing a wrong password would succeed on an open one.
     const id = createHash('sha256')
-      .update(JSON.stringify([s.ssh, target, secrets.sshPassword, secrets.sshPassphrase]))
+      .update(JSON.stringify([target, ...legs.map(({ ssh, secrets }) => [ssh, secrets.sshPassword, secrets.sshPassphrase])]))
       .digest('hex')
     let e = this.map.get(id)
     if (
@@ -160,7 +180,7 @@ class Tunnels {
       if (this.map.get(id) === e) this.map.delete(id)
       e = this.map.get(id)
     }
-    if (!e) this.map.set(id, (e = { tunnel: openTunnel(s.ssh!, secrets, target, this.keys, CONNECT_TIMEOUT), users: 0 }))
+    if (!e) this.map.set(id, (e = { tunnel: openTunnel(legs, target, this.keys, CONNECT_TIMEOUT), users: 0 }))
     const entry = e
     entry.users++
     let released = false
@@ -378,7 +398,7 @@ export class Sessions {
   readonly tunnels: Tunnels
   constructor(
     private readonly sourceOf: (id: string) => DataSource,
-    private readonly secretsOf: (id: string) => Promise<Secrets>,
+    private readonly open: (s: DataSource, catalog: string | undefined) => Promise<Opened>,
     keys: HostKeys,
     private readonly changed: () => void
   ) {
@@ -395,15 +415,7 @@ export class Sessions {
     let s = this.map.get(key)
     if (!s) {
       const source = this.sourceOf(ds)
-      this.map.set(
-        key,
-        (s = new Session(
-          source,
-          catalog,
-          async () => openConnection(source, await this.secretsOf(ds), catalog, this.tunnels),
-          this.changed
-        ))
-      )
+      this.map.set(key, (s = new Session(source, catalog, () => this.open(source, catalog), this.changed)))
     }
     return s
   }
@@ -438,10 +450,10 @@ export class Sessions {
     }
     return { connected: [...connected], transactions }
   }
-  inTx(test: { ds?: string; purpose?: string }): boolean {
+  inTx(test: (ds: string, purpose: string) => boolean): boolean {
     return [...this.map].some(([k, s]) => {
       const [ds, , purpose] = JSON.parse(k) as [string, string, string]
-      return s.inTx && (test.ds ?? ds) === ds && (test.purpose ?? purpose) === purpose
+      return s.inTx && test(ds, purpose)
     })
   }
   async closeAll(): Promise<void> {

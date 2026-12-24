@@ -1053,6 +1053,28 @@ pre.code {
   color: var(--dim);
   font-size: 11px;
 }
+.exit {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  max-width: 100%;
+  border: 0;
+  background: none;
+  text-align: left;
+  padding: 4px 8px;
+  color: var(--dim);
+  font-size: 11px;
+}
+.exit span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.proj + .exit {
+  border-bottom: 1px solid var(--line);
+}
+.exit:hover,
 .proj:hover {
   background: color-mix(in srgb, var(--accent) 60%, transparent);
 }

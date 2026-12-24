@@ -2,6 +2,7 @@ import { useEffect, useState } from 'preact/hooks'
 import { type DataSource, type ObjRef, type Project, bareKey } from '../shared/types.ts'
 import { ApiError, call, host, uuid } from './api.ts'
 import { said, t } from './i18n.ts'
+import { NOWHERE, baseId, idAt, placeIn } from '../shared/places.ts'
 
 /** A value components can watch. */
 export class Cell_<T> {
@@ -31,7 +32,10 @@ export function useCell<T>(c: Cell_<T>): T {
   return c.value
 }
 
-export type Tab = { /** Side panel only: the project it was opened in. */ project?: string } & (
+export type Tab = {
+  /** Side panel only: the project it was opened in. */ project?: string
+  /** Side panel only: the place it was opened in, and goes out from. */ at?: string
+} & (
   | { id: string; kind: 'console'; title: string; ds?: string; dsName?: string; catalog?: string; schema?: string; sql: string }
   | { id: string; kind: 'data'; title: string; ds: string; dsName?: string; ref: ObjRef; where?: string; orderBy?: string }
   | { id: string; kind: 'ddl'; title: string; ds: string; dsName?: string; ref: ObjRef }
@@ -68,10 +72,19 @@ export const projects = new Cell_<Project[]>([])
 export const folder = new Cell_<{ dir: string; trouble: string; odd: number } | null>(null)
 /** Projects of other computers that may be the one in view. */
 export const twins = new Cell_<Project[]>([])
+/** The machine what is opened now goes out from, and the SSH host that leads there: '' for none, null when nobody has chosen yet. */
+export const exit = new Cell_<{ place: string; by: string | null }>({ place: '', by: '' })
+/** The project of the workspace, when another machine has one of its name, and whether both are shown as one. */
+export const joins = new Cell_<{ key: string; at: string; name: string; now: boolean } | null>(null)
+/** Every key the project in view goes by. */
+let also: string[] = []
 export const within = (s: DataSource, p: Project): boolean => !!s.projects?.some((x) => x.key === p.key)
 export const here = (s: DataSource): boolean => !s.projects || (project.value ? within(s, project.value) : !unknown.value)
 /** The side panel stays while the project changes. A tab of another project is only out of sight, with its edits. */
-export const inView = (x: Tab): boolean => mode !== 'panel' || !project.value || !x.project || x.project === project.value.key
+export const inView = (x: Tab): boolean =>
+  mode !== 'panel' ||
+  !project.value ||
+  ((!x.project || x.project === project.value.key || also.includes(x.project)) && (x.at ?? exit.value.place) === exit.value.place)
 export const connected = new Cell_<string[]>([])
 export const secretsKept = new Cell_(true)
 export const doc = new Cell_<Doc>({ version: 1, tabs: [] })
@@ -84,11 +97,28 @@ const epoch = new Cell_('')
 window.addEventListener('resize', () => narrow.set(window.innerWidth < 700))
 
 export const uid = () => uuid().slice(0, 8)
-export const sourceOf = (id?: string): DataSource | undefined => allSources.value.find((s) => s.id === id)
+/** Each as it is used from other places: always the same object for one id. */
+const elsewhere = new WeakMap<DataSource, Map<string, DataSource>>()
+function from(s: DataSource, place: string): DataSource {
+  const id = idAt(s.id, place)
+  if (id === s.id) return s
+  let m = elsewhere.get(s)
+  if (!m) elsewhere.set(s, (m = new Map()))
+  let x = m.get(id)
+  if (!x) m.set(id, (x = { ...s, id }))
+  return x
+}
+/** The source an id names, as used from the place in it. */
+export function sourceOf(id?: string): DataSource | undefined {
+  const s = id && allSources.value.find((x) => baseId(x.id) === baseId(id))
+  return s ? from(s, placeIn(id)) : undefined
+}
 
-/** Tabs name their data source too, so a shared file finds the one a colleague gave the same name. */
-export function resolveDs(tab: { ds?: string; dsName?: string }): DataSource | undefined {
-  return sourceOf(tab.ds) ?? (tab.dsName ? sources.value.find((s) => s.name === tab.dsName) : undefined)
+/** Tabs name their data source too, so a shared file finds the one a colleague gave the same name. A tab goes out from the place it was opened in, whatever is in view. */
+export function resolveDs(tab: { ds?: string; dsName?: string; at?: string }): DataSource | undefined {
+  const place = tab.at ?? exit.value.place,
+    named = tab.dsName ? sources.value.find((s) => s.name === tab.dsName) : undefined
+  return (tab.ds && sourceOf(idAt(tab.ds, place))) || (named && from(named, place))
 }
 
 /** The connection a tab is for; empty for one that is for none. */
@@ -116,30 +146,38 @@ export const centre = new Cell_(true)
 export const stuck = new Cell_<Tab | null>(null)
 export function openTab(tab: Tab): void {
   if (mode !== 'panel' || !centre.value) return openHere(tab)
+  // Until there is an answer another workspace may be in view.
+  const mine = ofHere(tab)
   call('workbench.open', { tab }).then(
-    (r) => (r.opened ? stuck.set(null) : r.reason === 'remote' ? stuck.set(tab) : openHere(tab)),
+    (r) => (r.opened ? stuck.set(null) : r.reason === 'remote' ? stuck.set(mine) : openHere(mine)),
     (e) => {
       failed(e)
-      openHere(tab)
+      openHere(mine)
     }
   )
 }
+/** Says where it was opened, and so what it goes out from. */
+const ofHere = (tab: Tab): Tab => ({
+  ...tab,
+  ...(exit.value.place === NOWHERE ? {} : { at: exit.value.place }),
+  ...(project.value ? { project: project.value.key } : {})
+})
 /** A console is always a new one; anything else is shown once. */
 const what = (x: Tab): string =>
   JSON.stringify(
     x.kind === 'data'
-      ? [x.kind, x.ds, ref(x.ref), x.where ?? '']
+      ? [x.kind, connOf(x), ref(x.ref), x.where ?? '']
       : x.kind === 'ddl'
-        ? [x.kind, x.ds, ref(x.ref)]
+        ? [x.kind, connOf(x), ref(x.ref)]
         : x.kind === 'console'
           ? x.id
-          : [x.kind, ...('ds' in x ? [x.ds, x.catalog] : []), ...('schema' in x ? [x.schema] : []), ...('table' in x ? [x.table] : [])]
+          : [x.kind, ...('ds' in x ? [connOf(x), x.catalog] : []), ...('schema' in x ? [x.schema] : []), ...('table' in x ? [x.table] : [])]
   )
 const ref = (r: ObjRef) => [r.catalog, r.schema, r.name, r.kind]
 export function openHere(tab: Tab): void {
   if (sqlFile.value && tab.kind === 'console') return
   opened.add(tab.id)
-  if (mode === 'panel' && project.value) tab = { ...tab, project: project.value.key }
+  if (mode === 'panel' && tab.at === undefined) tab = ofHere(tab)
   if (tab.kind === 'console' && !tab.title) {
     const n = doc.value.tabs.filter((x) => x.kind === 'console' && inView(x)).length + 1
     tab = { ...tab, title: `${tab.dsName ?? t('主控台', 'console')} ${n}` }
@@ -249,8 +287,23 @@ export const outside = new Cell_(0)
 let workspace: string | null | undefined,
   asked = 0,
   tries = 0
-/** Which tab each project had in front. */
+/** Which tab each project had in front, on each machine. */
 const front = new Map<string, string>()
+/** Main area only: the place this window was told first. Orca may have another workspace in focus while it is still there, also when it loads the page again. The name of a window outlives that; the text in it tells whether it still shows the same file. */
+let pinned: string | undefined, pinnedText: string | undefined
+function pin(text = pinnedText): void {
+  pinnedText = text
+  if (mode !== 'panel' && pinned !== undefined) window.name = JSON.stringify([pinned, text])
+}
+function recallPin(text: string): void {
+  pinnedText = text
+  try {
+    const [place, was] = JSON.parse(window.name) as [string, string]
+    if (was === text) pinned = place
+  } catch {
+    // Not one of ours.
+  }
+}
 let latest: Promise<void> = Promise.resolve()
 /** Done when what is shown is the newest there is, whoever asked for it. */
 export function refreshSources(): Promise<void> {
@@ -258,31 +311,51 @@ export function refreshSources(): Promise<void> {
 }
 async function readSources(): Promise<void> {
   const n = ++asked,
-    h = await call('hello', workspace === undefined ? {} : { workspaceId: workspace })
+    h = await call('hello', {
+      ...(workspace === undefined ? {} : { workspaceId: workspace }),
+      ...(mode !== 'panel' && doc.value.id ? { file: doc.value.id } : {}),
+      ...(pinned === undefined ? {} : { place: pinned })
+    })
   // A slower answer must not bring an earlier project back.
   if (n !== asked) return latest
-  const was = project.value?.key,
+  const scene = () => project.value && JSON.stringify([project.value.key, exit.value.place]),
+    before = scene(),
+    was = project.value?.key,
     now = h.project
+  if (mode !== 'panel' && h.at.place !== NOWHERE) {
+    pinned = h.at.place
+    pin()
+  }
+  also = h.also
+  joins.set(h.joins)
   allSources.set(h.sources)
   projects.set(h.projects)
   unknown.set(h.unknown)
   folder.set(h.folder && { ...h.folder, trouble: said(h.folder.trouble) })
   twins.set(h.twins)
-  if (was !== now?.key) {
-    const d = doc.value
-    if (was && d.active) front.set(was, d.active)
-    project.set(now)
+  const d = doc.value
+  if (was !== now?.key) project.set(now)
+  if (exit.value.place !== h.at.place || exit.value.by !== h.at.by) exit.set(h.at)
+  // Tabs of earlier versions go out from where they are seen first.
+  if (mode === 'panel' && now && h.at.place !== NOWHERE && d.tabs.some((x) => x.at === undefined && inView(x))) {
+    doc.update((o) => ({ ...o, tabs: o.tabs.map((x) => (x.at === undefined && inView(x) ? { ...x, at: h.at.place } : x)) }))
+    persist(doc.value)
+  }
+  if (before !== scene()) {
+    if (before && d.active) front.set(before, d.active)
     if (mode === 'panel') {
-      const seen = d.tabs.filter(inView),
-        next = seen.find((x) => x.id === (now && front.get(now.key))) ?? seen.find((x) => x.id === d.active) ?? seen[0]
-      doc.set({ version: 1, tabs: d.tabs, ...(next ? { active: next.id } : {}) })
+      const seen = doc.value.tabs.filter(inView),
+        next = seen.find((x) => x.id === front.get(scene() ?? '')) ?? seen.find((x) => x.id === d.active) ?? seen[0]
+      doc.set({ version: 1, tabs: doc.value.tabs, ...(next ? { active: next.id } : {}) })
       if (!next) view.set('tree')
     }
   }
   sources.set(h.sources.filter(here))
   // Orca may know a workspace before it lists it, as while another computer connects.
-  if (now || workspace === null) tries = 0
-  else if (tries < 6) setTimeout(() => n === asked && void refreshSources().catch(() => {}), 500 * 2 ** tries++)
+  const lost = h.at.place === NOWHERE
+  if ((now && !lost) || workspace === null) tries = 0
+  // Nothing can connect while the place is not known.
+  else if (tries < 6 || lost) setTimeout(() => n === asked && void refreshSources().catch(() => {}), 500 * 2 ** Math.min(tries++, 5))
   secretsKept.set(h.secrets)
   connected.set(h.connected)
   // Sessions live in the worker, so a new worker means none of the old ones exist.
@@ -386,6 +459,7 @@ export async function boot(): Promise<void> {
     // Orca names the file type of binary documents only, so each editor has a page of its own.
     const first = await host.document.get(),
       isSql = mode === 'sql'
+    recallPin(first.content.text)
     sqlFile.set(isSql)
     readOnlyDoc.set(first.readOnly)
     view.set('tabs')
@@ -417,13 +491,16 @@ export async function boot(): Promise<void> {
       show(s.value)
       s.onReplace((x) => {
         show(x)
+        pin(x)
         outside.update((n) => n + 1)
       })
       persist = (d) => {
         const c = d.tabs[0]
         if (c?.kind === 'console' && !s.readOnly && c.sql !== last) {
           last = c.sql
-          s.change(crlf ? c.sql.replace(/\n/g, '\r\n') : c.sql)
+          const text = crlf ? c.sql.replace(/\n/g, '\r\n') : c.sql
+          s.change(text)
+          pin(text)
         }
       }
     } else {

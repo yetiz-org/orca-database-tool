@@ -6,7 +6,7 @@ An Orca plugin to browse, query and edit databases.
 
 ## Install
 
-Needs the Orca desktop app 1.4.291 or later. The plugin and its connections run on the computer that runs the desktop app, so that computer must reach the database, directly or through the built-in SSH tunnel.
+Needs the Orca desktop app 1.4.291 or later. The plugin runs on the computer that runs the desktop app. In a workspace on another machine, connections go out from that machine, over SSH (see below).
 
 1. In Settings → Plugins, click **Turn on plugins**.
 2. On that computer, run:
@@ -31,7 +31,7 @@ Installed from git, the plugin is `yetiz-org.database-tools`; loaded from a fold
 | **Run SQL** view of a `.sql` file | Runs the file; a first line of `-- datasource: name` remembers the data source |
 | **DB** in the status bar | Shows the number of connections and uncommitted transactions; click it to open the workbench |
 
-- **Data sources**: connections per project and the databases each one lists (see below), paste a connection URL, copy the URL of a saved connection, import from `.env`, SSL, SSH tunnel, read-only mode, colors, groups, one page to manage all of them, and an order of your own (drag a connection, or press `Alt+↑` / `Alt+↓`)
+- **Data sources**: connections per project and the databases each one lists (see below), paste a connection URL, copy the URL of a saved connection, import from `.env`, SSL, SSH tunnel, read-only mode, colors for connections and groups, groups, one page to manage all of them, and an order of your own (drag a connection, or press `Alt+↑` / `Alt+↓`)
 - **Find objects**: `Ctrl+Shift+O` searches the selected database by name (system schemas excluded), without expanding it first
 - **Explorer**: schemas, tables, views, functions, procedures, sequences, triggers and types; the context menu generates SQL, copies the DDL of an object or of a whole schema or opens it in a console, creates schemas and databases, renames, truncates, drops, finds usages, disables or enables triggers and constraints, recompiles, runs functions and procedures, and refreshes materialized views
 - **Console**: syntax highlighting, completion from the actual schema, checks before running (missing tables or columns, updates or deletes without a condition, and more), `F12` or `Ctrl+click` to go to a definition, multiple result tabs, parameters, manual transactions and isolation levels, cancel, execution plans (tree and flame graph), formatting, saving the text as a `.sql` file, history, SQL snippets (type `sel`, `upd`, `cte` and so on, then pick one), and the structure of a table or column on hover
@@ -44,12 +44,25 @@ Installed from git, the plugin is `yetiz-org.database-tools`; loaded from a fold
 
 ### Connections per project
 
-A new connection belongs to the current project, and can be given to more. This includes workspaces on a paired Orca server. When you switch projects in Orca, the list and the sidebar tabs switch too; worktrees of the same repo share one set, and a bot has one of its own, like a project with its name. Unsubmitted edits and console text are still there when you switch back.
+A new connection belongs to the current project, and can be given to more. When you switch projects in Orca, the list and the sidebar tabs switch too; worktrees of the same repo share one set, also on other machines, and a bot has one of its own, like a project with its name. Unsubmitted edits and console text are still there when you switch back.
 
 - Under **Belongs to** on the **Advanced** tab of the settings, tick the projects a connection belongs to, or **All projects**.
 - The context menu can **Move to project** (the current one, and leave the others), **Remove from project** or **Share with all projects**.
 - The explorer lists only the connections of the current project and those shared with all projects. To use one of another project, choose **⋯ → Add from another project…** at the top right.
 - Connections are stored in Orca on this computer, or also in a folder you pick (see below); never in the project folder, and they are not shared with the repo. A project that is removed from Orca and added again may count as a new one; bring its old connections back with **Add from another project…**.
+
+### Workspaces on other machines
+
+In a workspace on an SSH host or a paired Orca server, connections go out from that machine: `localhost` is that machine, and it has to reach the database.
+
+- Choose the machine once: the explorer asks **Pick a machine…** and lists the hosts in `~/.ssh/config` of the computer Orca runs on. Sign-in works as described under [Connect through SSH](#connect-through-ssh), and the machine must allow TCP forwarding. Nothing is installed there. The line below the project says **Via …**; click it to change the choice.
+- Orca does not tell plugins which paired server a workspace is on. So there the choice is asked for once per project and bot; for an SSH host, once.
+- Until a machine is chosen, or when it cannot be reached, nothing connects. The plugin never goes out from this computer instead, unless you choose **Not that machine: connect from this computer**, or tick **Always connect from this computer** for one connection on its **SSL / SSH** tab. SQLite files and DynamoDB are always reached from this computer.
+- **One list**: a project on several machines has the same connections and groups on all of them. Plugins are not told which projects belong together, so this goes by the name of the project, or of its folder on a paired server. If two that only share a name are taken for one, choose **Separate from “…” on other machines** in the context menu of the project name above the list, while the one on the other machine is in view. Two projects of one name on this computer or on one SSH host are not joined. On a paired server they cannot be told apart, so separate them there.
+- Sessions, transactions and sidebar tabs belong to the machine they were opened on.
+- **Passwords stay on this computer.** For `localhost` and other loopback addresses, each machine has a password of its own, as each is another server; for any other address, one password is used from everywhere. An SSH host set in the connection itself comes after the machine, and its keys stay on this computer too.
+- Which machine a workspace uses is kept only on this computer, not in a synced folder.
+- The traffic passes through that machine. For production, set SSL of the connection to **Encrypt and verify the certificate**, so that a compromised machine can neither read it nor pose as the database.
 
 ### The same connections on several computers
 
@@ -57,6 +70,7 @@ A new connection belongs to the current project, and can be given to more. This 
 
 - **What goes there**: settings, groups, order and projects, one file for each connection, as plain text. Hosts, user names, startup SQL and the Git remotes of projects (without their user name and password) are in it. **Passwords, the query history and remembered SSH host keys stay on each computer**, so enter each password once on every one.
 - Pick a folder only you can write to. Whoever can change these files can send a connection, with the password kept here, to another server, and choose the SQL, jar or Java that it starts with.
+- Use the same version of the plugin on every computer: an earlier one drops settings it does not know, such as the color of a group.
 - Changes of other computers show up by themselves. If a transaction is open here on a connection that was changed or removed there, that waits until it ends.
 - If two computers change the same connection before the folder is synced, the sync program leaves a second file. The explorer then says so and shows both versions; you choose. Nothing is removed without asking. A file that cannot be read is named too, and its connection stays as it was.
 - While the folder is not there (a drive that is not mounted, for example) or cannot be read within 10 seconds, the connections stay as they were last, but cannot be changed.
@@ -66,7 +80,7 @@ A new connection belongs to the current project, and can be given to more. This 
 
 ### Groups and the page of all connections
 
-A group is a level above connections, for example all those that end in `_PRD`. Choose **Group → New group…** in the context menu of a connection: the name is taken from its ending, and the others with the same ending are ticked already. Dragging a connection onto a group puts it in. A group shows only while it has connections.
+A group is a level above connections, for example all those that end in `_PRD`. Choose **Group → New group…** in the context menu of a connection: the name is taken from its ending, and the others with the same ending are ticked already. Dragging a connection onto a group puts it in. **Edit group…** changes its name, color and connections. A group shows only while it has connections.
 
 - With a group or the project selected, the plug button connects or disconnects everything in it; **Connect all** and **Disconnect all** are in the context menu too. A connection that fails is named and does not stop the others. If a transaction is still open, you are asked before it is lost.
 - The gear opens the settings with a list of the connections of all projects beside them, by project and group. Pick another connection to see its settings; what you typed for the previous one is kept and marked with `*`. **Apply** and **Save** save all that is marked.
@@ -158,7 +172,7 @@ Shortcuts (⌘ on a Mac): `Ctrl+Enter` runs the current statement or submits cha
 
 Except for Amazon Keyspaces and DynamoDB, these were tested with real databases and the real plugin files; the interface ran in Chromium on a test host that imitates Orca's contract.
 
-The plugin was also used in the **Orca desktop app 1.4.319 for Linux**: sidebar, workbench, `.sql` view, status bar and commands, live theme switching, an SSH tunnel with a `~/.ssh/config` host and an ed25519 key, editing and submitting data, file dialogs for import and export, the clipboard, passwords kept in the system key store after a restart, the connection list following the project, and copying a connection URL. Every database above with a built-in driver (except Redshift, Greenplum and Keyspaces) and JDBC (H2) connected from there too. **macOS, Windows and older Orca versions have not been tested.**
+The plugin was also used in the **Orca desktop app 1.4.319 for Linux**: sidebar, workbench, `.sql` view, status bar and commands, live theme switching, an SSH tunnel with a `~/.ssh/config` host and an ed25519 key, editing and submitting data, file dialogs for import and export, the clipboard, passwords kept in the system key store after a restart, the connection list following the project, copying a connection URL, and a project that is also on a paired Orca server, going out from there over SSH. Every database above with a built-in driver (except Redshift, Greenplum and Keyspaces) and JDBC (H2) connected from there too. **macOS, Windows and older Orca versions have not been tested.**
 
 ### Amazon Keyspaces
 
@@ -235,7 +249,7 @@ Choose **Amazon DynamoDB** as the database type and enter the AWS region. Sign i
 
 - SSH host keys are first checked against `~/.ssh/known_hosts`, and a mismatch is refused. If the file only has keys of another type, the plugin asks the host for that type and refuses if the host cannot provide it. An unknown host is trusted on the first connection and remembered (in the plugin; `known_hosts` is not changed), and refused if its key changes later, so make the first connection on a network you trust.
 - `~/.ssh/config` support covers Include, wildcards, `Match` with host, originalhost, user and all, IdentityFile, IdentitiesOnly, IdentityAgent, HostKeyAlias and ProxyJump. `Match` is evaluated from top to bottom, so it does not see a `HostName` or `User` that comes after it. Jump hosts and the final host share one key passphrase; if theirs differ, use the SSH agent. ProxyCommand, `Match exec` and certificate sign-in are not supported: hosts with ProxyCommand are marked as unsupported, and other `Match` conditions never match.
-- Over SSH, only the given database host can be reached; other nodes of a cluster are not forwarded.
+- Over SSH, only the given database host is used; other nodes of a cluster are not. A MongoDB replica set is reached as the one server that is given, so give the primary to write. When a server such as an Oracle listener or Azure SQL sends the plugin on to another address, that is reached over the same SSH host. From a workspace on another machine, a JDBC driver can reach the one server its URL names first and nothing else, not even when that server sends it on. This needs Java 11 to 23: later versions cannot confine a driver, so there the plugin refuses, and the connection has to go out from this computer or use another Java.
 - Read-only mode blocks statements that write, but a SELECT can still call a function in the database that writes. For important databases, use an account that can only read.
 - Without a system key store, passwords stay in memory only and must be entered again after a restart. The history skips statements that seem to contain a password (`CREATE USER`, `AUTH` or `crypt(…)`, for example) and keeps only their first word. This goes by how the statement is written and may miss some; clear the history after running anything sensitive.
 - SQLite runs in its own process, and stopping a query ends that process: the file is released at once, and unfinished writes and manual transactions are rolled back. If Orca's runtime does not allow another process, a thread is used instead. A stopped statement then finishes in the background before the file is released (writes may get `database is locked` meanwhile), and a query that never ends needs a restart of the plugin.

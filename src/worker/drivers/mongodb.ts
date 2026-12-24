@@ -429,6 +429,11 @@ export const mongodb: Driver = {
     const q = new URLSearchParams(options)
     // One host is one server, unless a replica set is named: its other members may be out of reach.
     if (!srv && !hosts.includes(',') && !q.has('replicaSet') && !q.has('directConnection')) q.set('directConnection', 'true')
+    // The other members would be looked for from this computer.
+    if (cfg.tunneled && q.get('loadBalanced') !== 'true') {
+      q.delete('replicaSet')
+      q.set('directConnection', 'true')
+    }
     if (cfg.user && !q.has('authSource') && !srv) q.set('authSource', 'admin')
     const uri = `mongodb${srv ? '+srv' : ''}://${cfg.user ? `${encodeURIComponent(cfg.user)}${cfg.password ? ':' + encodeURIComponent(cfg.password) : ''}@` : ''}${hosts}/?${q}`
     const client = new MongoClient(uri, {

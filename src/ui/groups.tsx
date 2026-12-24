@@ -1,8 +1,9 @@
 import { useState } from 'preact/hooks'
 import type { DataSource, Project } from '../shared/types.ts'
 import { ApiError, call } from './api.ts'
+import { baseId } from '../shared/places.ts'
 import { t } from './i18n.ts'
-import { Btn, Dlg, type MenuItem, confirmBox, openDialog } from './kit.tsx'
+import { Btn, Dlg, type MenuItem, Swatches, confirmBox, openDialog } from './kit.tsx'
 import { closeTab, connected, doc, failed, refreshSources, toast } from './store.ts'
 
 /** A project, a group or a data source in a list of them. */
@@ -21,6 +22,8 @@ export async function move(p: Move): Promise<void> {
   await refreshSources()
 }
 export const groupsOf = (l: DataSource[]): string[] => [...new Set(l.flatMap((s) => (s.folder ? [s.folder] : [])))]
+export const colorOf = (r: Row): string | undefined =>
+  r.ds ? r.ds.color : r.group === undefined ? undefined : r.members.find((s) => s.folderColor)?.folderColor
 export const allLive = (l: DataSource[], live: string[]): boolean => l.length > 0 && l.every((s) => live.includes(s.id))
 
 // ---- connections ---------------------------------------------------------
@@ -69,7 +72,7 @@ export async function removeSources(l: DataSource[]): Promise<void> {
   )
     return
   for (const s of await disconnectAll(l)) {
-    for (const x of doc.value.tabs) if ('ds' in x && x.ds === s.id && x.kind !== 'console') closeTab(x.id)
+    for (const x of doc.value.tabs) if ('ds' in x && x.ds && baseId(x.ds) === baseId(s.id) && x.kind !== 'console') closeTab(x.id)
     await call('ds.delete', { id: s.id })
   }
 }
@@ -83,6 +86,7 @@ export function groupDialog(o: { among: DataSource[]; picked?: DataSource[]; was
 function Group({ among, picked = [], was, close }: { among: DataSource[]; picked?: DataSource[]; was?: string; close: () => void }) {
   const end = was === undefined && picked.length === 1 ? ending(picked[0]!.name) : undefined
   const [name, setName] = useState(was ?? end ?? ''),
+    [color, setColor] = useState(was === undefined ? '' : (among.find((s) => s.folder === was && s.folderColor)?.folderColor ?? '')),
     [on, setOn] = useState(
       () =>
         new Set(
@@ -96,7 +100,7 @@ function Group({ among, picked = [], was, close }: { among: DataSource[]; picked
       out = among.filter((s) => was !== undefined && s.folder === was && !on.has(s.id)).map((s) => s.id)
     try {
       if (out.length) await call('ds.move', { ids: out, folder: '' })
-      await move({ ids: among.filter((s) => on.has(s.id)).map((s) => s.id), folder })
+      await move({ ids: among.filter((s) => on.has(s.id)).map((s) => s.id), folder, color })
       close()
     } catch (e) {
       failed(e)
@@ -115,6 +119,8 @@ function Group({ among, picked = [], was, close }: { among: DataSource[]; picked
       <div class="form">
         <label>{t('名稱', 'Name')}</label>
         <input class="in" aria-label={t('名稱', 'Name')} value={name} onInput={(e) => setName(e.currentTarget.value)} />
+        <label>{t('顏色', 'Colour')}</label>
+        <Swatches value={color} set={setColor} />
         <label>{t('連線', 'Connections')}</label>
         <div class="picks" role="group" aria-label={t('連線', 'Connections')}>
           {among.map((s) => (

@@ -54,6 +54,37 @@ export function Icon({ n, c }: { n: string; c?: string }) {
   )
 }
 
+/** An icon on its color, or a plain one without. */
+export const Tinted = ({ n, color }: { n: string; color: string | undefined }) =>
+  color ? (
+    <span class="tint" style={{ '--tint': color }}>
+      <Icon n={n} />
+    </span>
+  ) : (
+    <Icon n={n} />
+  )
+const COLORS = ['', '#d64545', '#d98324', '#c2a21a', '#3f9b5f', '#3c7dd1', '#8a5cc7', '#8b8b95']
+export const Swatches = ({ value = '', set }: { value: string | undefined; set: (c: string) => void }) => (
+  <div class="row">
+    {COLORS.map((c) => (
+      <button
+        type="button"
+        key={c}
+        aria-label={c || t('無', 'none')}
+        aria-pressed={value === c}
+        onClick={() => set(c)}
+        style={{
+          width: 20,
+          height: 20,
+          borderRadius: 10,
+          border: value === c ? '2px solid var(--ring)' : '1px solid var(--line)',
+          background: c || 'transparent'
+        }}
+      />
+    ))}
+  </div>
+)
+
 export function Btn({
   icon,
   label,

@@ -52,6 +52,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         local: !w.hostId || w.hostId === 'local',
         // Without an identity of its own, the workspace in focus is named by project and path.
         focused: !!id && [w.id, `${w.projectId}::${w.path}`].includes(id),
+        place: placeOf(w.hostId),
         project: projectOf(w) as Project | undefined
       }))
       if (!id || list.some((w) => w.focused)) return list
@@ -59,12 +60,31 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const [, projectId, path = ''] = /^([^:]+)::(.+?)(?:::workspace:[0-9a-f-]{36})?$/.exec(id) ?? [],
         at = { id, path, name: now.displayName, local: false, focused: true }
       // The home of a bot is a folder, which is a project by itself; Orca lists those of this computer only.
-      if (!projectId)
-        return [...list, { ...at, project: listed && id.startsWith('folder:') ? { key: id, name: now.displayName } : undefined }]
-      const known =
-        all.find((w) => w.projectId === projectId)?.project ||
-        (await orca.host.call('project.list').catch(() => undefined))?.projects.find((x) => x.id === projectId)?.name
-      return [...list, { ...at, project: { key: projectId, name: known || path.split(/[\\/]/).filter(Boolean).at(-1) || now.displayName } }]
+      if (!projectId) {
+        const bot = listed && id.startsWith('folder:')
+        return [
+          ...list,
+          {
+            ...at,
+            project: bot ? { key: id, name: now.displayName } : undefined,
+            place: bot ? id : /^identity:\w+:local:/.test(id) ? '' : undefined
+          }
+        ]
+      }
+      const beside = all.find((w) => w.projectId === projectId),
+        known = beside
+          ? undefined
+          : (await orca.host.call('project.list').catch(() => undefined))?.projects.find((x) => x.id === projectId),
+        there = beside ?? known
+      return [
+        ...list,
+        {
+          ...at,
+          project: { key: projectId, name: beside?.project || known?.name || repoFolder(path) || now.displayName },
+          // Of a paired server it does not say which one it is, so this goes by the project there.
+          place: there ? placeOf(there.hostId) : listed && projectId
+        }
+      ]
     },
     openFile: async (workspaceId, path) => {
       await orca.host.call('editor.open', { workspaceId, path })
@@ -86,6 +106,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       : 'Open a workspace first'
   })
 }
+/** Empty for this computer. */
+const placeOf = (hostId: string | null): string => (!hostId || hostId === 'local' ? '' : hostId)
+/** The name a repository goes by on another machine, from the path of its folder or of a worktree where Orca and others put those. */
+export const repoFolder = (path: string): string | undefined =>
+  (/[\\/]workspaces[\\/]([^\\/]+)[\\/][^\\/]+$/.exec(path) ?? /([^\\/]+)[\\/]\.worktrees[\\/][^\\/]+$/.exec(path))?.[1] ??
+  path.split(/[\\/]/).findLast(Boolean)
 /** Worktrees of one repository belong together; a folder that is in no project is one by itself. */
 export function projectOf(w: {
   name: string

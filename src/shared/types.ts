@@ -82,6 +82,10 @@ export interface DataSource {
   }
   color?: string
   folder?: string
+  /** Of its group. All in the group have it, since a group is nothing by itself. */
+  folderColor?: string
+  /** Always goes out from the computer Orca runs on, also in a workspace on another machine. */
+  direct?: boolean
   /** The projects it belongs to; without any it is there in every project. */
   projects?: Project[]
   /** The only databases to list, besides the one it connects to; schemas or keyspaces where those are the top level. */

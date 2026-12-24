@@ -7,8 +7,9 @@ import { DataCompare } from './datadiff.tsx'
 import { Grid } from './grid.tsx'
 import { nRows, t } from './i18n.ts'
 import { Btn, Dlg, Icon, Spin, confirmBox, openDialog, openMenu } from './kit.tsx'
-import { type Tab, failed, here, openConsole, openData, openDdl, resolveDs, sourceOf, sources, toast, useCell } from './store.ts'
+import { type Tab, failed, here, openConsole, openData, openDdl, resolveDs, sourceOf, sources, toast, useCell, exit } from './store.ts'
 import { runSql } from './structure.tsx'
+import { idAt, placeIn } from '../shared/places.ts'
 
 export interface Side {
   ds: string
@@ -28,7 +29,10 @@ export function Pick({
   accept?: (s: DataSource) => boolean
   noSchema?: boolean
 }) {
-  const list = useCell(sources).filter(accept),
+  // Another workspace may come in view while this is open; what is picked stays where it was.
+  const list = useCell(sources)
+      .filter(accept)
+      .map((s) => (v.ds ? sourceOf(idAt(s.id, placeIn(v.ds)))! : s)),
     [cats, setCats] = useState<string[]>([]),
     [schemas, setSchemas] = useState<string[]>([])
   useEffect(() => {
@@ -368,13 +372,14 @@ export function History() {
   useCell(sources)
   const [list, set] = useState<HistoryItem[]>(),
     [q, setQ] = useState(''),
-    load = () => call('history.list').then(set, failed)
+    load = () => call('history.list').then(set, failed),
+    used = (id: string) => sourceOf(idAt(id, exit.value.place))
   useEffect(() => {
     void load()
   }, [])
   const shown = (list ?? [])
     .filter((h) => {
-      const s = sourceOf(h.ds)
+      const s = used(h.ds)
       return !s || here(s)
     })
     .filter((h) => !q || `${h.sql} ${h.dsName}`.toLowerCase().includes(q.toLowerCase()))
@@ -407,10 +412,10 @@ export function History() {
           <div
             class="e"
             key={i}
-            onDblClick={() => openConsole(sourceOf(h.ds), { sql: h.sql })}
+            onDblClick={() => openConsole(used(h.ds), { sql: h.sql })}
             onContextMenu={(e) =>
               openMenu(e, [
-                { label: t('在主控台開啟', 'Open in console'), icon: 'term', run: () => openConsole(sourceOf(h.ds), { sql: h.sql }) }
+                { label: t('在主控台開啟', 'Open in console'), icon: 'term', run: () => openConsole(used(h.ds), { sql: h.sql }) }
               ])
             }
           >

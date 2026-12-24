@@ -42,24 +42,80 @@ export async function repoOf(root: string): Promise<string | undefined> {
 /** Orca names a project differently on every computer. This tells which of its own is meant. */
 export class Projects {
   private readonly known = new Map<string, Project>()
-  /** `said`: which project here one of another computer is, as the person said, or a list of those it is not. */
-  constructor(public said: Record<string, string | string[]> = {}) {}
+  /** The machines they are on. */
+  private readonly places = new Map<string, string>()
+  /** What `here` found; it is asked for every connection. */
+  private readonly found = new Map<string, Project>()
+  /** `said`: which project here one of another computer is, as the person said, or a list of those it is not. `seen`: those of paired servers, which Orca only tells of while they are in view. */
+  constructor(
+    public said: Record<string, string | string[]> = {},
+    seen: Project[] = []
+  ) {
+    this.see(seen.map((project) => ({ project, place: project.key })))
+  }
+  /** Connections come from other computers, too: then a name nobody here has seen is no proof. */
+  strict = false
+  get seen(): Project[] {
+    return [...this.known.values()].filter((p) => this.places.get(p.key) === p.key).map(({ key, name }) => ({ key, name }))
+  }
+  placeOf(key: string): string | undefined {
+    return this.places.get(key)
+  }
   /** One that was seen stays known: Orca may leave it out for a while. */
-  see(l: Project[]): void {
-    for (const p of l) this.known.set(p.key, p)
+  see(l: { project?: Project | undefined; place?: string | undefined }[]): void {
+    this.found.clear()
+    for (const { project: p, place } of l) {
+      if (!p) continue
+      this.known.set(p.key, p)
+      if (place !== undefined) this.places.set(p.key, place)
+    }
+  }
+  /** Orca shows the copies of a repository on several machines as one project, but tells no plugin so. Their name does, unless one machine has two of that name. */
+  private namesake(p: Project): Project | undefined {
+    const named = (x: Project) => !x.key.includes(':') && x.name.toLowerCase() === p.name.toLowerCase(),
+      l = named(p) ? [...this.known.values()].filter(named) : [],
+      at = l.map((x) => this.places.get(x.key) ?? x.key)
+    if (new Set(at).size < l.length) return undefined
+    const one = l[at.indexOf('')] ?? l[0]
+    return one && !(p.git && one.git && p.git !== one.git) ? one : undefined
+  }
+  private lead(p: Project): Project | undefined {
+    const one = this.namesake(p)
+    return one && !this.denied(p.key, one.key) && !this.denied(one.key, p.key) ? one : undefined
+  }
+  /** For a project of another machine that has a namesake: whether they are one. */
+  joins(p: Project): { key: string; at: string; name: string; now: boolean } | undefined {
+    const one = this.places.get(p.key) ? this.namesake(p) : undefined
+    return one && one.key !== p.key ? { key: p.key, at: one.key, name: one.name, now: this.here(p).key === one.key } : undefined
   }
   private denied(key: string, at: string): boolean {
     const said = this.said[key]
     return Array.isArray(said) && said.includes(at)
   }
   here(p: Project): Project {
+    const id = JSON.stringify([p.key, p.name, p.git, this.strict]),
+      x = this.found.get(id) ?? this.find(p)
+    this.found.set(id, x)
+    return x
+  }
+  private find(p: Project): Project {
     const said = this.said[p.key],
       own = this.known.get(p.key)
-    if (own) return own.git && !p.git ? { ...p, git: own.git } : p
+    if (own) {
+      const lead = this.places.get(p.key) ? this.lead(own) : undefined
+      return lead && lead.key !== p.key ? lead : own.git && !p.git ? { ...p, git: own.git } : p
+    }
     if (typeof said === 'string' && this.known.has(said)) return this.known.get(said)!
     const twins = p.git ? [...this.known.values()].filter((x) => x.git === p.git && !this.denied(p.key, x.key)) : []
     // Of several with this remote only the person can tell.
-    return twins.length === 1 ? twins[0]! : (twins.find((x) => x.name === p.name) ?? p)
+    return twins.length === 1 ? twins[0]! : (twins.find((x) => x.name === p.name) ?? (this.strict ? undefined : this.lead(p)) ?? p)
+  }
+  /** The other keys `at` goes by, of those seen or in use. */
+  also(at: Project, l: DataSource[]): string[] {
+    const { key } = this.here(at)
+    return [
+      ...new Set([...this.known.values(), ...l.flatMap((s) => s.projects ?? [])].filter((p) => this.here(p).key === key).map((p) => p.key))
+    ]
   }
   shown(s: DataSource): DataSource {
     return s.projects ? { ...s, projects: [...new Map(s.projects.map((p) => this.here(p)).map((p) => [p.key, p])).values()] } : s
@@ -75,7 +131,8 @@ export class Projects {
         const was = before.filter((x) => this.here(x).key === p.key),
           own = { ...p, key: theirs.find(([, v]) => v === p.key)?.[0] ?? p.key }
         return (was.length ? was : [own]).map(({ key, name, git: theirGit }) => {
-          const git = this.known.get(p.key)?.git ?? theirGit
+          // A name is no proof that it has this remote.
+          const git = (key === p.key || this.said[key] === p.key ? this.known.get(p.key)?.git : undefined) ?? theirGit
           return { key, name, ...(git ? { git } : {}) }
         })
       })
@@ -96,6 +153,7 @@ export class Projects {
   }
   answer(key: string, at: string, yes: boolean): void {
     const said = this.said[key]
+    this.found.clear()
     this.said = { ...this.said, [key]: yes ? at : [...(Array.isArray(said) ? said : []), at] }
   }
 }
