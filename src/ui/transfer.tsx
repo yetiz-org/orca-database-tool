@@ -6,7 +6,7 @@ import { call, host, runJob } from './api.ts'
 import { nRows, t } from './i18n.ts'
 import { FORMATS, Fields, type Output, output, setOutput } from './formats.tsx'
 import { Btn, Dlg, Hint, Spin, confirmBox, openDialog } from './kit.tsx'
-import { failed, sources, toast, useCell } from './store.ts'
+import { failed, toast } from './store.ts'
 
 type From = Parameters<typeof startExport>[0]['from']
 export const startExport = (p: Parameters<import('../worker/service.ts').Methods['export.start']>[0]) => call('export.start', p)
@@ -481,118 +481,6 @@ function Import({
         </div>
       )}
       {dup && <div class="note bad-t">{t('有兩個欄位寫入同一處', 'Two columns go to the same place')}</div>}
-      {error && <div class="note bad-t">{error}</div>}
-    </Dlg>
-  )
-}
-
-export function copyTableDialog(ds: DataSource, ref: ObjRef): Promise<unknown> {
-  return openDialog((close) => <CopyTable ds={ds} from={ref} close={() => close()} />)
-}
-function CopyTable({ ds, from, close }: { ds: DataSource; from: ObjRef; close: () => void }) {
-  const targets = useCell(sources).filter((s) => !s.readOnly && s.kind !== 'redis'),
-    [to, setTo] = useState(targets.find((s) => s.id !== ds.id)?.id ?? targets[0]?.id ?? ''),
-    [schemas, setSchemas] = useState<string[]>([]),
-    [schema, setSchema] = useState(''),
-    [name, setName] = useState(from.name),
-    [create, setCreate] = useState(true),
-    [busy, setBusy] = useState(''),
-    [error, setError] = useState(''),
-    [job, setJob] = useState('')
-  const target = targets.find((s) => s.id === to)
-  useEffect(() => {
-    setSchemas([])
-    setError('')
-    if (to)
-      call('tree.schemas', { ds: to }).then(
-        (l) => {
-          const d = DIALECTS[target!.kind],
-            v = l.filter((s) => !d.systemSchemas?.test(s.name))
-          setSchemas(v.map((s) => s.name))
-          setSchema((v.find((s) => s.current) ?? v.find((s) => s.name === d.defaultSchema) ?? v[0])?.name ?? '')
-        },
-        (e) => setError(e.message)
-      )
-  }, [to])
-  const go = async () => {
-    setBusy('0')
-    setError('')
-    try {
-      const id = await call('copy.start', {
-        from: { ds: ds.id, ref: from },
-        to: {
-          ds: to,
-          ref: {
-            ...(schema ? { schema } : {}),
-            name,
-            kind: target!.kind === 'mongodb' || target!.kind === 'couchbase' ? 'collection' : 'table'
-          }
-        },
-        create
-      })
-      setJob(id)
-      const r = await runJob<{ rows: number }>(id, (s) => setBusy(s.progress ?? '0'))
-      toast(t(`已複製 ${r.rows} 列到 ${target!.name}`, `Copied ${nRows(r.rows)} to ${target!.name}`))
-      close()
-    } catch (e) {
-      setError((e as Error).message)
-      setBusy('')
-    }
-  }
-  return (
-    <Dlg
-      title={`${t('複製資料表', 'Copy table')} ${from.name}`}
-      footer={
-        <>
-          {busy && (
-            <span class="sp chk">
-              <Spin />
-              {busy}
-            </span>
-          )}
-          <Btn
-            kind="line"
-            label={t('取消', 'Cancel')}
-            onClick={() => {
-              if (busy && job) void call('job.cancel', { id: job })
-              else close()
-            }}
-          />
-          <Btn kind="go" label={t('複製', 'Copy')} disabled={!!busy || !name || !target} onClick={go} />
-        </>
-      }
-    >
-      <div class="form">
-        <label>{t('目標資料來源', 'Target')}</label>
-        <select class="sel" style={{ maxWidth: 'none' }} value={to} onChange={(e) => setTo(e.currentTarget.value)}>
-          {targets.map((s) => (
-            <option key={s.id} value={s.id}>
-              {s.name}
-            </option>
-          ))}
-        </select>
-        {schemas.length > 0 && schemas[0] !== '' && (
-          <>
-            <label>Schema</label>
-            <select class="sel" style={{ maxWidth: 'none' }} value={schema} onChange={(e) => setSchema(e.currentTarget.value)}>
-              {schemas.map((s) => (
-                <option key={s}>{s}</option>
-              ))}
-            </select>
-          </>
-        )}
-        <label>{t('資料表名稱', 'Table name')}</label>
-        <input class="in" value={name} onInput={(e) => setName(e.currentTarget.value)} />
-        {target && DIALECTS[target.kind].editStructure && (
-          <>
-            <label />
-            <label class="chk">
-              <input type="checkbox" checked={create} onChange={(e) => setCreate(e.currentTarget.checked)} />
-              {t('建立新資料表（型別自動對應，不含索引與外鍵）', 'Create the table (nearest types, no indexes or foreign keys)')}
-            </label>
-          </>
-        )}
-      </div>
       {error && <div class="note bad-t">{error}</div>}
     </Dlg>
   )

@@ -26,7 +26,7 @@ Installed from git, the plugin is `yetiz-org.database-tools`; loaded from a fold
 | Where | What it does |
 |---|---|
 | **Database** in the right sidebar | The explorer. Tables and consoles open in the main area, in the workbench of the workspace; untick **⋯ → Open tabs in the main area** to have them in the sidebar. The buttons at its top connect or disconnect what is selected (a connection, a group, or the project by its name above the list) and open the settings |
-| The wide-view button of the explorer, or the command **Database: Open Workbench** | A wide workbench that keeps its open tabs and SQL, but no passwords. Its file is `.orca/database-tool/workbench.orcadb` in the workspace; that folder has a `.gitignore` of its own and never shows up in Git (a file of an earlier version moves there). For workspaces on this computer |
+| The wide-view button of the explorer, or the command **Database: Open Workbench** | A wide workbench that keeps its open tabs and SQL, but no passwords. Each connection has a tab at the top, with its own tables and consoles in the row below. Its file is `.orca/database-tool/workbench.orcadb` in the workspace; that folder has a `.gitignore` of its own and never shows up in Git (a file of an earlier version moves there). For workspaces on this computer |
 | **+ → Database Workbench** in the tab bar | The same in a new `.orcadb` file. Orca always creates it at the root of the workspace. On this computer the plugin adds `/untitled*.orcadb` to `.git/info/exclude`, which is yours alone; on another computer, add it to an ignore file yourself. In a workspace on another computer, do this once: plugins cannot create files there, and the sidebar then opens its tabs in this file |
 | **Run SQL** view of a `.sql` file | Runs the file; a first line of `-- datasource: name` remembers the data source |
 | **DB** in the status bar | Shows the number of connections and uncommitted transactions; click it to open the workbench |
@@ -44,7 +44,7 @@ Installed from git, the plugin is `yetiz-org.database-tools`; loaded from a fold
 
 ### Connections per project
 
-A new connection belongs to the current project, and can be given to more. This includes workspaces on a paired Orca server. When you switch projects in Orca, the list and the sidebar tabs switch too; worktrees of the same repo share one set. Unsubmitted edits and console text are still there when you switch back.
+A new connection belongs to the current project, and can be given to more. This includes workspaces on a paired Orca server. When you switch projects in Orca, the list and the sidebar tabs switch too; worktrees of the same repo share one set, and a bot has one of its own, like a project with its name. Unsubmitted edits and console text are still there when you switch back.
 
 - Under **Belongs to** on the **Advanced** tab of the settings, tick the projects a connection belongs to, or **All projects**.
 - The context menu can **Move to project** (the current one, and leave the others), **Remove from project** or **Share with all projects**.
@@ -84,22 +84,29 @@ Changing the name, color, group or projects of a connection leaves it connected.
 
 This only shortens the lists. It is not a permission: SQL in the console can still name any database the account can reach.
 
-### Copy a schema, run an SQL file
+### Copy tables and schemas
 
-Both are under **Move data** in the context menu of a schema (in MySQL, a database). **Run SQL file…** is also in the menu of a connection.
+**Copy to another database…** in the context menu of a table (under **Move data**) copies one table, into a new or an existing one. **Copy to another connection…** in the menu of a schema (in MySQL, a database) copies all tables or the ones you tick, with or without their rows, into a new or an existing schema. Neither replaces anything: if a table is there already, a schema is not copied at all.
 
-**Copy to another connection…** copies all tables or the ones you tick, with or without their rows, into a new or an existing schema. It never replaces a table: if one is there already, nothing is copied.
+Under **Also copy**, tick what goes along:
 
-| From and to | What is copied |
+| From and to | What can go along |
 |---|---|
-| The same kind of database, and a schema of the same name; for PostgreSQL, Greenplum, MySQL and MariaDB also one of another name | Everything an SQL dump holds: indexes, foreign keys, views, routines and triggers too. What it does not hold, such as owners, is listed at the top of a dump. Ticking tables leaves views and routines out |
-| Anything else | Columns with the nearest types, primary keys and rows. Views and routines that stay behind are listed at the end |
+| The same kind of database | Indexes, foreign keys, checks, triggers and views; for a whole schema also functions and procedures. For a table, the views are those that show it |
+| PostgreSQL and its relatives among each other, or MySQL and MariaDB | Indexes, foreign keys and checks |
+| Other relational databases | Indexes and foreign keys, written anew. The code of triggers, views and routines stays behind and is listed at the end |
+| Anything else | Columns, primary keys and rows |
 
-- PostgreSQL, Greenplum, SQL Server and SQLite copy everything or nothing in the first case. Elsewhere, what was copied before an error stays.
+- **Columns**: each column gets the nearest type, and columns that number themselves go on doing so where the target can (MySQL and SQLite only number a key). In the list of columns you can change the name and the type of each, or leave it out. For an existing table, choose the column each one goes to. For a schema, do this table by table. A primary key goes along only if all its columns do. A number without a precision gets 10 decimals in SQL Server and 30 in MySQL and MariaDB. Defaults of columns are only copied within the same kind of database.
+- What cannot be made, such as a foreign key to a table that is not there, or an index over a text without a length in MySQL, is listed with the reason. The tables and rows stay.
+- What names a column that got another name or stayed behind is not copied and is listed. The same goes for a computed column, which becomes a plain one, and for checks and code that another kind of database could not read. Comments of more than 1,000 characters are cut there. A copy under another name, or beside the old table, gets its indexes and keys under names of their own, and no triggers or views.
+- With everything ticked and the same kind of database, a copy uses the statements of the database itself, as an SQL dump does. This needs a schema of the same name, except in PostgreSQL, Greenplum, MySQL and MariaDB. PostgreSQL, Greenplum, SQL Server and SQLite then copy everything or nothing; elsewhere, what was copied before an error stays. What this does not include, such as owners, is listed at the top of a dump. In any other copy, settings such as the engine or the collation are those of the target.
 - Permissions for accounts the target does not have are skipped and listed. MySQL views and routines belong to the account that copies them, not to their old `DEFINER`.
-- Under another name, names in the code of views and routines are changed too, except where the code builds them from text.
+- Under another schema name, names in the code of views and routines are changed too, except where the code builds them from text.
 
-**Run SQL file…** runs a file of up to 1 GB, one statement after another, on a connection of its own. It stops at the first error and shows the line, or goes on and lists the errors. A transaction that the file opens and never commits is undone; that counts as an error, except on MySQL and MariaDB, where it goes unnoticed. It takes files of this plugin, `mysqldump` and `pg_dump` (plain format, including `COPY … FROM stdin`), and scripts with `GO` or `DELIMITER`. Files are UTF-8, or UTF-16 with a byte order mark.
+### Run an SQL file
+
+**Run SQL file…**, under **Move data** in the context menu of a schema or a connection, runs a file of up to 1 GB, one statement after another, on a connection of its own. It stops at the first error and shows the line, or goes on and lists the errors. A transaction that the file opens and never commits is undone; that counts as an error, except on MySQL and MariaDB, where it goes unnoticed. It takes files of this plugin, `mysqldump` and `pg_dump` (plain format, including `COPY … FROM stdin`), and scripts with `GO` or `DELIMITER`. Files are UTF-8, or UTF-16 with a byte order mark.
 
 ### Copy a connection URL
 

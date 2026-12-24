@@ -263,6 +263,14 @@ textarea.in {
   scrollbar-width: none;
   background: var(--card);
 }
+.conns .tab {
+  height: 28px;
+  color: var(--fg);
+  opacity: 0.65;
+}
+.conns .tab.on {
+  opacity: 1;
+}
 .tab {
   display: flex;
   align-items: center;
@@ -733,6 +741,10 @@ textarea.in {
 }
 .form .in {
   width: 100%;
+}
+.map .in,
+.map .sel {
+  min-width: 90px;
 }
 .narrow .form {
   grid-template-columns: 1fr;

@@ -1122,6 +1122,14 @@ function Others({ close }: { close: () => void }) {
         <p>{t('其他專案沒有別的連線了。', 'The other projects have no more connections.')}</p>
       ) : (
         <div class="list">
+          {!at && (
+            <p class="dim">
+              {t(
+                'Orca 沒有說明這個工作區屬於哪個專案，所以只能把連線改為所有專案共用。',
+                'Orca does not tell which project this workspace belongs to, so a connection can only be shared with all projects.'
+              )}
+            </p>
+          )}
           <table class="t">
             <tbody>
               {list.map((s) => (
@@ -1132,13 +1140,11 @@ function Others({ close }: { close: () => void }) {
                     <div class="dim">{s.projects!.map((p) => p.name).join(', ')}</div>
                   </td>
                   <td>
-                    {at && (
-                      <Btn
-                        kind="line"
-                        label={t('加入', 'Add')}
-                        onClick={() => call('ds.assign', { id: s.id, projects: [...s.projects!, at] }).catch(failed)}
-                      />
-                    )}
+                    <Btn
+                      kind="line"
+                      label={at ? t('加入', 'Add') : t('改為共用', 'Share')}
+                      onClick={() => call('ds.assign', { id: s.id, projects: at ? [...s.projects!, at] : [] }).catch(failed)}
+                    />
                   </td>
                 </tr>
               ))}

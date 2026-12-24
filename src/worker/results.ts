@@ -90,8 +90,11 @@ export class Kept {
     this.tabs.set(id, parts)
     for (const k of this.tabs.keys()) {
       if (this.size <= KEPT_MAX) break
-      if (k !== id && (this.tabs.get(k)!.get('edits')?.text ?? 'null') === 'null') this.delete(k)
+      if (k !== id && !this.edited(k)) this.delete(k)
     }
+  }
+  edited(id: string): boolean {
+    return (this.tabs.get(id)?.get('edits')?.text ?? 'null') !== 'null'
   }
   get(id: string): Record<string, any> {
     return Object.fromEntries([...(this.tabs.get(id) ?? [])].map(([k, x]) => [k, JSON.parse(x.text)]))

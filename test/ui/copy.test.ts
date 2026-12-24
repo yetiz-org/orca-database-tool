@@ -10,6 +10,7 @@ if (SHOTS) mkdirSync(SHOTS, { recursive: true })
 const shot = (p: Page, name: string) => (SHOTS ? p.screenshot({ path: `${SHOTS}/${name}.png` }) : undefined)
 const MY = { kind: 'mysql', ...at('mysql', 3306), user: 'root', ssl: { mode: 'prefer' } } as const,
   PG = { kind: 'postgres', ...at('postgres', 5432), user: 'postgres' } as const,
+  MO = { kind: 'mongodb', ...at('mongo', 27017), user: 'root', database: 'uc_m', options: { authSource: 'admin' } } as const,
   CLEAN = ['uc_a', 'uc_b', 'uc_c', 'uc_d'].map((n) => `drop database if exists ${n}`).join('; ')
 
 describe('order, DDL, SQL files and copies', { concurrency: false }, () => {
@@ -23,6 +24,8 @@ describe('order, DDL, SQL files and copies', { concurrency: false }, () => {
   const box = () => p.locator('.dlg'),
     press = (name: string) => box().getByRole('button', { name, exact: true }).click(),
     copied = () => p.evaluate(() => (window as any).clip as string)
+  const parts = async () =>
+    (await box().getByRole('group', { name: '一起複製' }).locator('label').allInnerTexts()).map((x) => x.replace(/\s+/g, ''))
   const file = async (text: string) => {
     await box()
       .locator('input[type=file]')
@@ -41,9 +44,10 @@ describe('order, DDL, SQL files and copies', { concurrency: false }, () => {
       { id: 'a', name: '甲', ...MY },
       { id: 'b', name: '乙', ...PG },
       { id: 'c', name: '丙', ...MY, readOnly: true },
-      { id: 'd', name: '丁', ...MY, folder: '別處' }
+      { id: 'd', name: '丁', ...MY, folder: '別處' },
+      { id: 'e', name: '戊', ...MO, folder: '別處' }
     ])
-    for (const id of ['a', 'b', 'c', 'd']) await h.host.secrets.set(`${id}.password`, PW)
+    for (const id of ['a', 'b', 'c', 'd', 'e']) await h.host.secrets.set(`${id}.password`, PW)
     await h.reload()
     p = await h.page('workbench', { doc: { text: '' }, width: 1200 })
     await p.evaluate(() => {
@@ -78,7 +82,7 @@ describe('order, DDL, SQL files and copies', { concurrency: false }, () => {
     assert.deepEqual(await names(), ['別處', '丙', '乙', '甲'])
     assert.deepEqual(
       ((await h.host.storage.get('dataSources')) as { id: string }[]).map((s) => s.id),
-      ['c', 'b', 'a', 'd']
+      ['c', 'b', 'a', 'd', 'e']
     )
   })
   test('two clicks close what is open, and open what is closed', async () => {
@@ -138,6 +142,7 @@ describe('order, DDL, SQL files and copies', { concurrency: false }, () => {
     await q.locator('.node', { hasText: '甲' }).click()
     await q.locator('.node .nm', { hasText: 'uc_a' }).click({ button: 'right' })
     await q.locator('.menu button', { hasText: '匯出與匯入' }).click()
+    await q.getByRole('menuitem', { name: '執行 SQL 檔…' }).waitFor()
     const b = (await q.locator('.menu').last().boundingBox())!
     assert.ok(b.x >= 0 && b.x + b.width <= 300, JSON.stringify(b))
     const on = (await q.locator('.menu button.on').boundingBox())!
@@ -163,12 +168,15 @@ describe('order, DDL, SQL files and copies', { concurrency: false }, () => {
     await my.run('drop table uc_a.made')
   })
   test('a schema goes to another connection', async () => {
+    const pg = await connect(PG),
+      gone = 'drop schema if exists uc_a cascade; drop schema if exists uc_z cascade'
+    ok(await pg.run(gone))
     await menu('uc_a', '匯出與匯入', '複製到其他連線…')
     const to = box().locator('select').first()
     await to.locator('option', { hasText: '丁' }).waitFor({ state: 'attached' })
-    assert.deepEqual(await to.locator('option').allInnerTexts(), ['…', '乙', '甲', '丁'], 'not to one that is read-only')
+    assert.deepEqual(await to.locator('option').allInnerTexts(), ['…', '乙', '甲', '丁', '戊'], 'not to one that is read-only')
     await to.selectOption({ label: '丁' })
-    await box().getByText('完整結構').waitFor()
+    assert.deepEqual(await parts(), ['索引', '外鍵', '檢查條件', '觸發程序', '檢視表', '函式與程序'])
     await box().getByLabel('新名稱').fill('uc_b')
     await shot(p, 'copy')
     await press('複製')
@@ -188,29 +196,153 @@ describe('order, DDL, SQL files and copies', { concurrency: false }, () => {
     await box().locator('.bad-t', { hasText: 'uc_b 裡已經有這些資料表：kid, p。沒有複製任何東西。' }).waitFor()
     // Another kind of database gets the tables.
     await to.selectOption({ label: '乙' })
-    await box().getByText('只有欄位與主鍵').waitFor()
+    assert.deepEqual(await parts(), ['索引', '外鍵'])
     await box().getByLabel('建立新的 schema').check()
     await box().getByLabel('新名稱').fill('uc_a')
     await box().getByLabel('全部 2 張').waitFor()
-    await box().getByRole('group').getByLabel('p', { exact: true }).check()
+    await box().getByRole('group').first().getByLabel('p', { exact: true }).check()
     await box().getByLabel('包含資料').uncheck()
     await press('複製')
-    await p.locator('.toast', { hasText: '已複製 1 張資料表到 乙' }).waitFor()
+    await box().getByText('已複製 1 張資料表到 乙。').waitFor()
+    await box().getByText('沒有複製：v').waitFor()
+    await press('關閉')
     await menu('uc_a', '匯出與匯入', '複製到其他連線…')
     await to.selectOption({ label: '乙' })
     await box().getByLabel('新名稱').fill('uc_z')
     await press('複製')
-    await box().getByText('沒有複製的檢視表、函式等：v').waitFor()
+    await box().getByText('沒有複製：v').waitFor()
     await press('關閉')
-    const pg = await connect(PG)
     try {
       assert.deepEqual(
         await pg.rows('select (select count(*) from uc_a.p), (select count(*) from uc_z.p), (select count(*) from uc_z.kid)'),
         [[0, 2, 0]]
       )
     } finally {
-      await pg.run('drop schema if exists uc_a cascade; drop schema if exists uc_z cascade')
+      await pg.run(gone)
       await pg.service.stop()
+    }
+  })
+  test('a table goes to another kind of database, with the columns and types chosen for it', async () => {
+    const pg = await connect(PG),
+      to = () => box().locator('select').first(),
+      cell = (c: string, what: string) => box().getByLabel(`${c} → ${what}`)
+    try {
+      ok(await pg.run('drop schema if exists uc_t cascade; create schema uc_t'))
+      ok(
+        await my.run(
+          "create table uc_a.wide(id int auto_increment primary key, p int, name varchar(30), flag tinyint(1), memo text, key named(name), key fits(flag, memo(5)), constraint k9 foreign key (p) references uc_a.p(id)); insert into uc_a.wide(p, name, flag, memo) values (1, '甲', 1, 'x'), (2, 'b', 0, null)"
+        )
+      )
+      await node('uc_a').click()
+      await p.keyboard.press('F5')
+      await node('wide').waitFor()
+      await menu('wide', '匯出與匯入', '複製到其他資料庫…')
+      await to().selectOption({ label: '乙' })
+      await box().getByLabel('Schema').selectOption('uc_t')
+      await cell('flag', '型別').waitFor()
+      assert.deepEqual(await parts(), ['索引2', '外鍵1'])
+      // The nearest types are filled in, and each can be changed.
+      assert.deepEqual(await Promise.all(['id', 'name', 'flag', 'memo'].map((c) => cell(c, '型別').inputValue())), [
+        'integer',
+        'varchar(30)',
+        'smallint',
+        'text'
+      ])
+      await cell('flag', '型別').fill('boolean')
+      await cell('name', '目標欄位').fill('id')
+      await box().getByText('有兩個欄位寫入同一處').waitFor()
+      assert.ok(await box().getByRole('button', { name: '複製', exact: true }).isDisabled())
+      await cell('name', '目標欄位').fill('title')
+      await box().locator('tr', { hasText: 'memo' }).getByRole('checkbox').uncheck()
+      await box().getByText('4 / 5 個欄位').waitFor()
+      await shot(p, 'copy-map')
+      await press('複製')
+      // The key refers to a table that is not there.
+      await box().getByText('已複製 2 列到 乙。').waitFor()
+      await box().getByText('沒有複製：wide.fits').waitFor()
+      assert.match(await box().locator('pre').innerText(), /FOREIGN KEY[\s\S]*uc_t\.p/)
+      await shot(p, 'copy-outcome')
+      await press('關閉')
+      assert.deepEqual(await pg.rows('select * from uc_t.wide order by 1'), [
+        [1, 1, '甲', true],
+        [2, 2, 'b', false]
+      ])
+      const q = await h.page('panel', { width: 320, height: 700 })
+      for (const n of ['甲', 'uc_a', '資料表'])
+        await q.locator('.node', { has: q.locator('.nm', { hasText: new RegExp(`^${n}$`) }) }).click()
+      await q.locator('.node .nm', { hasText: /^wide$/ }).click({ button: 'right' })
+      for (const n of ['匯出與匯入', '複製到其他資料庫…']) await q.locator('.menu').last().getByRole('menuitem', { name: n }).click()
+      await q.locator('.dlg select').first().selectOption({ label: '乙' })
+      await q.getByLabel('Schema').selectOption('uc_t')
+      await q.getByLabel('memo → 型別').scrollIntoViewIfNeeded()
+      await shot(q, 'copy-narrow')
+      assert.equal(await q.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
+      await q.close()
+      // Next to itself: triggers and views are there already.
+      await menu('p', '匯出與匯入', '複製到其他資料庫…')
+      await to().selectOption({ label: '甲' })
+      await box().getByLabel('Schema').selectOption('uc_b')
+      await box().getByRole('checkbox', { name: '檢視表' }).waitFor()
+      await box().getByLabel('Schema').selectOption('uc_a')
+      await box().getByRole('checkbox', { name: '檢視表' }).waitFor({ state: 'detached' })
+      await box().getByLabel('資料表名稱').fill('p2')
+      await press('複製')
+      await p.locator('.toast', { hasText: '已複製 2 列到 甲' }).waitFor()
+      ok(await my.run('drop table uc_a.p2'))
+      // Into the one that is there now: the columns are matched, and the rest is chosen.
+      await menu('wide', '匯出與匯入', '複製到其他資料庫…')
+      await to().selectOption({ label: '乙' })
+      await box().getByLabel('Schema').selectOption('uc_t')
+      await box().getByLabel('建立新資料表').uncheck()
+      await cell('name', '目標欄位').waitFor()
+      assert.deepEqual(await Promise.all(['id', 'name', 'memo'].map((c) => cell(c, '目標欄位').inputValue())), ['id', '', ''])
+      ok(await pg.run('delete from uc_t.wide'))
+      await cell('name', '目標欄位').selectOption('title')
+      await press('複製')
+      await p.locator('.toast', { hasText: '已複製 2 列到 乙' }).waitFor()
+      assert.deepEqual(await pg.rows('select count(*), min(title) from uc_t.wide'), [[2, 'b']])
+      // One table of a schema that goes as a whole.
+      ok(await pg.run('drop schema uc_t cascade'))
+      await menu('uc_a', '匯出與匯入', '複製到其他連線…')
+      await to().selectOption({ label: '乙' })
+      await box().getByLabel('新名稱').fill('uc_t')
+      await box().getByLabel('調整資料表的欄位').selectOption('wide')
+      await box().last().getByLabel('flag → 型別').fill('boolean')
+      await box().last().getByRole('button', { name: '確定' }).click()
+      await box().getByText('已調整：wide').waitFor()
+      await box().getByRole('checkbox', { name: '索引' }).uncheck()
+      await shot(p, 'copy-schema')
+      await press('複製')
+      await box().getByText('已複製 3 張資料表到 乙。').waitFor()
+      await press('關閉')
+      assert.deepEqual(await pg.rows('select flag from uc_t.wide order by id'), [[true], [false]])
+      assert.deepEqual(
+        await pg.rows("select conname from pg_constraint where contype = 'f' and connamespace = 'uc_t'::regnamespace order by 1"),
+        [['k1'], ['k9']]
+      )
+      assert.deepEqual(await pg.rows("select count(*) from pg_indexes where schemaname = 'uc_t' and indexname not like '%pkey'"), [[0]])
+    } finally {
+      await pg.run('drop schema if exists uc_t cascade')
+      await pg.service.stop()
+      await my.run('drop table if exists uc_a.wide')
+    }
+  })
+  test('a table goes into a collection, new or not, with all its columns', async () => {
+    const mo = await connect(MO as Parameters<typeof connect>[0])
+    try {
+      ok(await mo.run('db.other.insertOne({ a: 1 })', { schema: 'uc_m' }))
+      for (const n of [2, 4]) {
+        await menu('p', '匯出與匯入', '複製到其他資料庫…')
+        await box().locator('select').first().selectOption({ label: '戊' })
+        await box().getByLabel('Schema').selectOption('uc_m')
+        await box().getByRole('button', { name: '複製', exact: true }).click()
+        await p.locator('.toast', { hasText: '已複製 2 列到 戊' }).waitFor()
+        await p.locator('.toast', { hasText: '已複製 2 列到 戊' }).waitFor({ state: 'detached' })
+        assert.equal((await mo.rows('db.p.find({})', 'uc_m')).length, n)
+      }
+    } finally {
+      await mo.run('db.dropDatabase()', { schema: 'uc_m' }).catch(() => {})
+      await mo.service.stop()
     }
   })
   test('a new database; an open transaction is not lost without a word', async () => {

@@ -48,6 +48,8 @@ interface Doc {
   active?: string
   /** Tells workbenches apart: a page cannot learn which file or workspace it is in. */
   id?: string
+  /** The tab in front of each connection. */
+  last?: string[]
   /** The tree beside them is put away. */
   bare?: boolean
 }
@@ -85,6 +87,9 @@ export function resolveDs(tab: { ds?: string; dsName?: string }): DataSource | u
   return sourceOf(tab.ds) ?? (tab.dsName ? sources.value.find((s) => s.name === tab.dsName) : undefined)
 }
 
+/** The connection a tab is for; empty for one that is for none. */
+export const connOf = (x: Tab): string => ('ds' in x && x.ds ? (resolveDs(x)?.id ?? x.ds) : '')
+
 /** The data source a .sql file names in its first lines. */
 export const headerSource = (sql: string): string | undefined =>
   /^[ \t]*--[ \t]*datasource:[ \t]*(\S.*?)[ \t]*$/im.exec(sql.slice(0, 500))?.[1]
@@ -93,7 +98,12 @@ export const headerSource = (sql: string): string | undefined =>
 export const opened = new Set<string>()
 let persist: (d: Doc) => void = () => {}
 export function setDoc(f: (d: Doc) => Doc): void {
-  doc.update(f)
+  doc.update((old) => {
+    const d = f(old),
+      now = d.tabs.find((x) => x.id === d.active),
+      others = d.tabs.filter((x) => now && d.last?.includes(x.id) && connOf(x) !== connOf(now))
+    return now ? { ...d, last: [now, ...others].map((x) => x.id) } : d
+  })
   persist(doc.value)
 }
 /** Whether the sidebar opens tabs in the main area. */
@@ -141,11 +151,15 @@ export function patchTab(id: string, patch: Partial<Tab>): void {
 }
 export function closeTab(id: string): void {
   setDoc((d) => {
-    const seen = d.tabs.filter(inView),
-      i = seen.findIndex((x) => x.id === id),
-      tabs = d.tabs.filter((x) => x.id !== id),
-      rest = seen.filter((x) => x.id !== id)
-    const next = d.active === id ? rest[Math.min(i, rest.length - 1)]?.id : d.active
+    const tabs = d.tabs.filter((x) => x.id !== id),
+      gone = d.tabs.find((x) => x.id === id),
+      all = d.tabs.filter(inView),
+      beside = all.filter((x) => gone && connOf(x) === connOf(gone)),
+      rest = beside.filter((x) => x !== gone),
+      others = all.filter((x) => x !== gone),
+      front = d.last?.find((l) => others.some((x) => x.id === l))
+    // Another one of the same connection, while there is one; then the one last seen.
+    const next = d.active === id ? (rest[Math.min(beside.indexOf(gone!), rest.length - 1)]?.id ?? front ?? others[0]?.id) : d.active
     const { active: _, ...more } = d
     return { ...more, tabs, ...(next ? { active: next } : {}) }
   })
@@ -161,11 +175,12 @@ export function keep(id: string, part: string, value: unknown): void {
 export function useKept(id: string): Record<string, any> | undefined {
   const [v, set] = useState<Record<string, any> | undefined>(mode === 'workbench' ? undefined : {})
   useEffect(() => {
-    if (v) return
+    if (v) return void drawn.add(id)
     call('kept.get', { id }).then(
       (x) => {
         if (Object.keys(x).length) opened.add(id)
         set(x)
+        drawn.add(id)
       },
       () => set({})
     )
@@ -179,6 +194,16 @@ export function setDirty(id: string, why?: string): void {
   else if (!dirty.delete(id)) return
   // Orca asks before it closes a file that is not saved, and knows of nothing else.
   if (mode === 'workbench') persist(doc.value)
+}
+/** Those that tell themselves what they hold. */
+const drawn = new Set<string>()
+/** Asks the worker for the others: after the page was loaded again, a tab is not drawn until it is in front. */
+export async function recall(tabs: Tab[]): Promise<void> {
+  const held = await call('tabs.held', { ids: tabs.map((x) => x.id) })
+  for (const { id } of tabs)
+    if (!held[id]) drawn.has(id) || setDirty(id)
+    else if (!dirty.has(id))
+      setDirty(id, held[id] === 'tx' ? t('有未提交的交易', 'has an open transaction') : t('有未送出的變更', 'has unsaved changes'))
 }
 
 export function openData(ds: DataSource, ref: ObjRef, o: { where?: string } = {}): void {
@@ -208,6 +233,7 @@ function parseDoc(text: string): Doc {
     tabs: d.tabs.filter((x) => x && typeof x.id === 'string' && typeof x.kind === 'string'),
     ...(d.active ? { active: d.active } : {}),
     ...(typeof d.id === 'string' ? { id: d.id } : {}),
+    ...(Array.isArray(d.last) ? { last: d.last } : {}),
     ...(d.bare === true ? { bare: true } : {})
   }
 }
@@ -347,6 +373,7 @@ async function bootWorkbench(file: NonNullable<typeof host.document>, first: str
   host.plugin.on('show', () => void take().catch(failed))
   document.addEventListener('visibilitychange', () => void take().catch(failed))
   await take().catch(failed)
+  await recall(doc.value.tabs).catch(failed)
 }
 export async function boot(): Promise<void> {
   if (host.document) {
@@ -402,6 +429,7 @@ export async function boot(): Promise<void> {
       const d = parseDoc(JSON.stringify(saved))
       doc.set({ ...d, tabs: d.tabs.map((x) => (x.project ? { ...x, project: bareKey(x.project) } : x)) })
       for (const x of doc.value.tabs) opened.add(x.id)
+      await recall(doc.value.tabs).catch(failed)
     }
     centre.set((await host.storage.get('centre').catch(() => null)) !== false)
     host.plugin.on('shown', () => stuck.set(null))

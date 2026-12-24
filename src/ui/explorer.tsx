@@ -43,8 +43,8 @@ import {
   rowMenu,
   useRowDrag
 } from './groups.tsx'
-import { copyDdl, copySchemaDialog, ddlInConsole, runFileDialog, schemaDdlDialog } from './copy.tsx'
-import { copyTableDialog, exportDialog, importDialog } from './transfer.tsx'
+import { copyDdl, copySchemaDialog, copyTableDialog, ddlInConsole, runFileDialog, schemaDdlDialog } from './copy.tsx'
+import { exportDialog, importDialog } from './transfer.tsx'
 
 type NodeType = 'folder' | 'source' | 'catalog' | 'schema' | 'group' | 'object' | 'columns' | 'column' | 'index' | 'fk' | 'message'
 interface Node {

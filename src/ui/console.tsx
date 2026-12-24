@@ -13,6 +13,7 @@ import { Btn, Dlg, Icon, Spin, confirmBox, drag, mod, openDialog, openMenu, prom
 import {
   type Tab,
   connected,
+  dirty,
   failed,
   headerSource,
   keep,
@@ -105,7 +106,11 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
     [active, setActive] = useState<string>(kept['active'] ?? 'log'),
     [log, setLog] = useState<LogEntry[]>(() => (kept['log'] ?? []).map((x: LogEntry) => ({ ...x, at: new Date(x.at) }))),
     [run, setRun] = useState<{ job?: string; text: string } | null>(null)
-  const [tx, setTx] = useState<{ mode: 'auto' | 'manual'; isolation: string; open: boolean }>({ mode: 'auto', isolation: '', open: false }),
+  const [tx, setTx] = useState<{ mode: 'auto' | 'manual'; isolation: string; open: boolean }>({
+      mode: 'auto',
+      isolation: '',
+      open: dirty.has(tab.id)
+    }),
     [limit, setLimit] = useState<number>(kept['limit'] ?? 500),
     [top, setTop] = useState(narrow.value ? 38 : 45)
   const box = useRef<HTMLDivElement>(null),

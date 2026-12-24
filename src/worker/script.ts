@@ -175,7 +175,7 @@ export function moved(sql: string, kind: DbKind, from: string, to: string): stri
   const family = familyOf(kind),
     name = quoteId(kind, to),
     was = quoteId(kind, from)
-  if (from === to) return sql
+  if (from === to || !from || !to) return sql
   // The rows are long, and are nobody's names.
   const insert = /^INSERT INTO /.exec(sql)
   if (insert && sql.startsWith(`${was}.`, insert[0].length)) return insert[0] + name + sql.slice(insert[0].length + was.length)

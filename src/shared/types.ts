@@ -192,6 +192,14 @@ export interface TableInfo {
   clustering?: string
 }
 
+/** A column of a copy, and where it comes from. One that is not listed is not copied. */
+export interface ColumnMap {
+  from: string
+  to: string
+  /** Of a new table; the nearest one when left out. */
+  type?: string
+}
+
 export interface ResultSet {
   id: string
   columns: Column[]

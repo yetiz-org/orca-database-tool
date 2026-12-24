@@ -1,6 +1,7 @@
 import './app.css'
 import { render } from 'preact'
-import { useEffect, useState } from 'preact/hooks'
+import { useEffect, useRef, useState } from 'preact/hooks'
+import { DIALECTS } from '../shared/dialects.ts'
 import { Accounts } from './admin.tsx'
 import { Console } from './console.tsx'
 import { Data } from './data.tsx'
@@ -15,6 +16,7 @@ import {
   badFile,
   boot,
   closeTab,
+  connOf,
   dirty,
   doc,
   failed,
@@ -22,9 +24,11 @@ import {
   mode,
   narrow,
   openConsole,
+  recall,
   resolveDs,
   openHere,
   setDoc,
+  sourceOf,
   sources,
   sqlFile,
   stuck,
@@ -72,7 +76,19 @@ function View({ tab }: { tab: Tab }) {
       return <Accounts tab={tab} />
   }
 }
+const whereOf = (x: Tab) => ('ref' in x ? [x.ref.catalog, x.ref.schema].filter(Boolean).join('.') : '')
+let asking = false
 async function close(tabs: Tab[]): Promise<void> {
+  if (asking) return
+  asking = true
+  try {
+    await closeAsked(tabs)
+  } finally {
+    asking = false
+  }
+}
+async function closeAsked(tabs: Tab[]): Promise<void> {
+  await recall(tabs).catch(failed)
   const bad = tabs.filter((x) => dirty.has(x.id))
   if (
     bad.length &&
@@ -86,6 +102,65 @@ async function close(tabs: Tab[]): Promise<void> {
     return
   for (const x of tabs) closeTab(x.id)
 }
+/** One of a row of tabs. */
+function Tag(p: {
+  on: boolean
+  icon: string
+  color: string | undefined
+  name: string
+  where?: string
+  title: string
+  pick: () => void
+  shut: () => unknown
+  others: () => unknown
+  all: () => unknown
+}) {
+  const box = useRef<HTMLDivElement>(null),
+    shown = useCell(view)
+  useEffect(() => {
+    if (p.on) box.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }, [p.on, shown])
+  return (
+    <div
+      ref={box}
+      role="tab"
+      tabIndex={0}
+      aria-selected={p.on}
+      class={`tab ${p.on ? 'on' : ''}`}
+      style={p.color ? { '--tab': p.color } : undefined}
+      title={p.title}
+      onClick={p.pick}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' && e.target === e.currentTarget) p.pick()
+      }}
+      onAuxClick={(e) => {
+        if (e.button === 1) p.shut()
+      }}
+      onContextMenu={(e) =>
+        openMenu(e, [
+          { label: t('關閉', 'Close'), icon: 'x', run: p.shut },
+          { label: t('關閉其他', 'Close others'), run: p.others },
+          { label: t('全部關閉', 'Close all'), run: p.all }
+        ])
+      }
+    >
+      <Icon n={p.icon} {...(p.color ? { c: p.color } : {})} />
+      <span>{p.name}</span>
+      {p.where && <span class="dim">{p.where}</span>}
+      <button
+        type="button"
+        class="x"
+        aria-label={t('關閉', 'Close')}
+        onClick={(e) => {
+          e.stopPropagation()
+          p.shut()
+        }}
+      >
+        <Icon n="x" />
+      </button>
+    </div>
+  )
+}
 function Tabs() {
   const d = useCell(doc),
     small = useCell(narrow)
@@ -95,9 +170,17 @@ function Tabs() {
   useEffect(() => {
     if (d.active && !seen.has(d.active)) setSeen(new Set([...seen, d.active]))
   }, [d.active])
-  const tabs = d.tabs.filter(inView)
+  const all = d.tabs.filter(inView),
+    now = all.find((x) => x.id === d.active),
+    conns = [...new Set(all.map(connOf))],
+    conn = now ? connOf(now) : (conns[0] ?? ''),
+    tabs = all.filter((x) => connOf(x) === conn)
+  const go = (c: string) => {
+    const l = all.filter((x) => connOf(x) === c)
+    setDoc((o) => ({ ...o, active: (l.find((x) => o.last?.includes(x.id)) ?? l[0]!).id }))
+  }
   // Beside the views and not instead of them: those of another project stay as they are.
-  const empty = !tabs.length && (
+  const empty = !all.length && (
     <div class="empty">
       <Icon n="term" />
       <h3>{t('選一張資料表，或開啟主控台', 'Pick a table or open a console')}</h3>
@@ -115,8 +198,8 @@ function Tabs() {
   return (
     <>
       {empty}
-      {!sqlFile.value && tabs.length > 0 && (
-        <div class="tabs" role="tablist">
+      {!sqlFile.value && all.length > 0 && (mode === 'workbench' || conns.length > 1) && (
+        <div class="tabs conns" role="tablist" aria-label={t('連線', 'Connections')}>
           {!small && mode === 'workbench' && (
             <Btn
               icon="wide"
@@ -124,48 +207,45 @@ function Tabs() {
               onClick={() => setDoc(({ bare, ...o }) => (bare ? o : { ...o, bare: true }))}
             />
           )}
-          {tabs.map((x) => {
-            const color = 'ds' in x ? resolveDs(x as { ds?: string })?.color : undefined
+          {conns.map((c) => {
+            const its = all.filter((x) => connOf(x) === c),
+              ds = sourceOf(c),
+              name = ds?.name ?? its.map((x) => ('dsName' in x ? x.dsName : '')).find(Boolean) ?? t('其他', 'Other')
             return (
-              <div
-                key={x.id}
-                role="tab"
-                tabIndex={0}
-                aria-selected={x.id === d.active}
-                class={`tab ${x.id === d.active ? 'on' : ''}`}
-                style={color ? { '--tab': color } : undefined}
-                title={`${x.title}${'dsName' in x && x.dsName ? ` · ${x.dsName}` : ''}`}
-                onClick={() => setDoc((o) => ({ ...o, active: x.id }))}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && e.target === e.currentTarget) setDoc((o) => ({ ...o, active: x.id }))
-                }}
-                onAuxClick={(e) => {
-                  if (e.button === 1) void close([x])
-                }}
-                onContextMenu={(e) =>
-                  openMenu(e, [
-                    { label: t('關閉', 'Close'), icon: 'x', run: () => close([x]) },
-                    { label: t('關閉其他', 'Close others'), run: () => close(tabs.filter((y) => y !== x)) },
-                    { label: t('全部關閉', 'Close all'), run: () => close(tabs) }
-                  ])
-                }
-              >
-                <Icon n={ICON[x.kind]} {...(color ? { c: color } : {})} />
-                <span>{x.title}</span>
-                <button
-                  type="button"
-                  class="x"
-                  aria-label={t('關閉', 'Close')}
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    void close([x])
-                  }}
-                >
-                  <Icon n="x" />
-                </button>
-              </div>
+              <Tag
+                key={c}
+                on={c === conn}
+                icon={ds ? 'db' : 'term'}
+                color={ds?.color}
+                name={name}
+                title={ds ? `${name} · ${DIALECTS[ds.kind].label}` : name}
+                pick={() => go(c)}
+                shut={() => close(its)}
+                others={() => close(all.filter((x) => connOf(x) !== c))}
+                all={() => close(all)}
+              />
             )
           })}
+        </div>
+      )}
+      {!sqlFile.value && all.length > 0 && (
+        <div class="tabs" role="tablist">
+          {tabs.map((x) => (
+            <Tag
+              key={x.id}
+              on={x.id === d.active}
+              icon={ICON[x.kind]}
+              color={'ds' in x ? resolveDs(x)?.color : undefined}
+              name={x.title}
+              // The same name in another schema.
+              where={tabs.some((y) => y.title === x.title && whereOf(y) !== whereOf(x)) ? whereOf(x) : ''}
+              title={`${x.title}${'dsName' in x && x.dsName ? ` · ${x.dsName}` : ''}`}
+              pick={() => setDoc((o) => ({ ...o, active: x.id }))}
+              shut={() => close([x])}
+              others={() => close(tabs.filter((y) => y !== x))}
+              all={() => close(tabs)}
+            />
+          ))}
         </div>
       )}
       {d.tabs

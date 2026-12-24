@@ -11,6 +11,8 @@ interface DumpOptions {
   ddl: boolean
   data: boolean
   empty: boolean
+  /** Kinds of objects that are left out of a whole schema. */
+  skip?: ObjInfo['kind'][]
 }
 /** A file, or a database that runs it as it comes. */
 type Target = { write(text: string): Promise<void> }
@@ -158,6 +160,23 @@ const cannotUndo = (schema: string, names: string[]) =>
 const TALLY = 'temp."odbt_check"',
   NOT_UTF8 = 'This file is UTF-8 and was read as something else',
   SHAPE = /^(hierarchyid|geography|geometry|geom(etry)?collection|(multi)?(point|linestring|polygon))\b/i
+
+/** The code of a view, a routine and so on. Where one is there already, that is an error and nothing to replace. */
+export async function sourceText(conn: Connection, driver: Driver, kind: DbKind, schema: string, x: ObjInfo): Promise<string> {
+  try {
+    let d = (await driver.ddl?.(conn, { ...x, schema }))?.trim() ?? ''
+    if (isMy(kind)) return d
+    // CockroachDB names the database too, which may be another one where this runs.
+    if (kind === 'cockroachdb')
+      d = d.replaceAll(
+        `${prettyId(kind, (await query(conn, 'SELECT current_database() AS d'))[0]!['d'])}.${prettyId(kind, schema)}.`,
+        `${prettyId(kind, schema)}.`
+      )
+    return d.replace(/^CREATE OR REPLACE /, 'CREATE ')
+  } catch (e) {
+    return `-- ${x.name}: ${(e as Error).message.replace(/\s+/g, ' ')}`
+  }
+}
 
 class Dump {
   private readonly kind: DbKind
@@ -704,7 +723,7 @@ END;
   }
 
   /** Statements that make the tables, for a place that does not have them yet. */
-  async build(names: string[] | undefined, withData: boolean): Promise<void> {
+  async build(names: string[] | undefined, withData: boolean, skip: ObjInfo['kind'][] = []): Promise<number> {
     const { kind, own, schema, out, conn, driver } = this,
       crdb = kind === 'cockroachdb',
       native = isMy(kind) || kind === 'sqlite' || kind === 'clickhouse'
@@ -726,19 +745,9 @@ END;
         for (const x of t.columns) if (x.default && /^nextval\(/.test(x.default) && !its(x.default)) x.default = `(${x.default})`
     }
     const objects = (await driver.objects(conn, schema)).filter(
-      (x) => !names || (x.kind === 'trigger' && x.detail !== undefined && has.has(x.detail))
+      (x) => !skip.includes(x.kind) && (!names || (x.kind === 'trigger' && x.detail !== undefined && has.has(x.detail)))
     )
-    // CockroachDB names the database too, which may be another one where this runs.
-    const db = crdb ? `${prettyId(kind, (await this.rows('SELECT current_database() AS d'))[0]!['d'])}.${prettyId(kind, schema)}.` : ''
-    // An object that is there already is an error, not something to replace.
-    const text = async (x: ObjInfo) => {
-      try {
-        const d = (await driver.ddl?.(conn, { ...x, schema }))?.trim() ?? ''
-        return isMy(kind) ? d : (crdb ? d.replaceAll(db, `${prettyId(kind, schema)}.`) : d).replace(/^CREATE OR REPLACE /, 'CREATE ')
-      } catch (e) {
-        return `-- ${x.name}: ${(e as Error).message.replace(/\s+/g, ' ')}`
-      }
-    }
+    const text = (x: ObjInfo) => sourceText(conn, driver, kind, schema, x)
     const code: Code[] = []
     for (const k of ['function', 'aggregate', 'procedure', 'view', 'matview', 'package', 'synonym'] as const)
       for (const x of objects)
@@ -861,6 +870,7 @@ END;
     if (own) await this.put('RESET check_function_bodies')
     if (isMy(kind)) await this.put('SET FOREIGN_KEY_CHECKS = 1')
     if (kind === 'sqlite') await this.put('PRAGMA foreign_keys = ON')
+    return [...counts.values()].reduce((n, x) => n + x, 0)
   }
   /** How a table is made, and what is added once the rows are in. The database's own words, where it has any. */
   private async define(t: TableInfo): Promise<{ make: string[]; keys: string[] }> {
@@ -1024,7 +1034,7 @@ END;
   }
 }
 
-/** Tables, or a whole schema, as one script that runs from top to bottom. */
+/** Tables, or a whole schema, as one script that runs from top to bottom. Tells how many rows went with a new structure. */
 export async function dump(
   conn: Connection,
   driver: Driver,
@@ -1034,7 +1044,7 @@ export async function dump(
   o: DumpOptions,
   out: Target,
   progress: (s: string) => void
-): Promise<void> {
+): Promise<number | undefined> {
   if (o.empty && (o.ddl || !o.data)) throw new DbError('Emptying the tables first goes with their rows only, not with their structure')
   // Names outside the search path are written out in full, so the script means the same in any session.
   if (source.kind === 'postgres' || source.kind === 'greenplum')
@@ -1048,6 +1058,7 @@ export async function dump(
   if (isMy(source.kind)) await out.write('-- For values above 8 MB the client needs --max-allowed-packet=1G.\n')
   const d = new Dump(conn, driver, source, schema, out, progress)
   if (o.empty) await d.refill(tables)
-  else if (o.ddl) await d.build(tables, o.data)
+  else if (o.ddl) return d.build(tables, o.data, o.skip)
   else await d.rowsOnly(tables)
+  return
 }

@@ -24,6 +24,22 @@ describe('the main area, what is kept, submitting and formats', { concurrency: f
     q.evaluate(() => {
       addEventListener('copy', () => ((window as any).clip = (document.activeElement as HTMLTextAreaElement).value), true)
     })
+  /** To close the tabs of 乙 while 甲 is in front. */
+  const waysOf = (q: Page): [string, () => Promise<void>][] => {
+    const conn = (n: string) => q.locator('.conns .tab', { hasText: n })
+    return [
+      // The second press comes before the first has an answer.
+      ['close', () => conn('乙').getByRole('button', { name: '關閉' }).dblclick()],
+      ['middle', () => conn('乙').click({ button: 'middle' })],
+      ...['關閉其他', '全部關閉'].map((n): [string, () => Promise<void>] => [
+        n,
+        async () => {
+          await conn('甲').click({ button: 'right' })
+          await q.locator('.menu').getByRole('menuitem', { name: n }).click()
+        }
+      ])
+    ]
+  }
   /** Orca closes the page of a tab that goes out of sight, and loads it again from the file. */
   const away = async () => {
     await p.waitForTimeout(400)
@@ -39,9 +55,12 @@ describe('the main area, what is kept, submitting and formats', { concurrency: f
         "drop database if exists uc_m; create database uc_m; create table uc_m.t(id int primary key auto_increment, n varchar(20) not null, len int as (length(n))); insert into uc_m.t(n) values ('a'), ('b'), ('c')"
       )
     )
-    h = await open({ w2: dir })
-    await h.host.storage.set('dataSources', [{ id: 'a', name: '甲', ...MY }])
-    await h.host.secrets.set('a.password', PW)
+    h = await open({ w2: dir, 'folder:b1': dir })
+    await h.host.storage.set('dataSources', [
+      { id: 'a', name: '甲', ...MY },
+      { id: 'b', name: '乙', color: '#c0392b', ...MY }
+    ])
+    for (const id of ['a', 'b']) await h.host.secrets.set(`${id}.password`, PW)
     await h.reload()
     side = await h.page('panel', { width: 320, height: 700 })
     await h.show(side, 'w1')
@@ -64,20 +83,107 @@ describe('the main area, what is kept, submitting and formats', { concurrency: f
     await spy(p)
     await cell(0, 1).filter({ hasText: 'a' }).waitFor()
     await side.getByText('「t」會在那裡開啟').waitFor({ state: 'detached' })
-    assert.equal(await side.locator('.tab').count(), 0)
+    assert.equal(await side.locator('.tabs:not(.conns) .tab').count(), 0)
     assert.equal(await p.locator('.side').isVisible(), false)
     await shot(p, 'centre')
     // The next one goes straight there; the same one is only brought to the front.
     await node(side, 'uc_m').click({ button: 'right' })
     await side.locator('.menu').getByRole('menuitem', { name: '新增主控台' }).click()
-    await p.locator('.tab.on', { hasText: '甲' }).waitFor()
+    await p.locator('.tabs:not(.conns) .tab.on', { hasText: '甲' }).waitFor()
     await node(side, 't').dblclick()
-    await p.locator('.tab.on', { hasText: /^t$/ }).waitFor()
-    assert.equal(await p.locator('.tab').count(), 2)
+    await p.locator('.tabs:not(.conns) .tab.on', { hasText: /^t$/ }).waitFor()
+    assert.equal(await p.locator('.tabs:not(.conns) .tab').count(), 2)
     await p.locator('.btn[title=顯示總管]').click()
     await node(p, '甲').waitFor()
     await p.locator('.btn[title=隱藏總管]').click()
     assert.equal(await p.locator('.side').isVisible(), false)
+  })
+  test('each connection has a tab of its own, with its tables under it', async () => {
+    const conns = () => p.locator('.conns .tab span').allInnerTexts(),
+      under = () => p.locator('.tabs:not(.conns) .tab span').allInnerTexts(),
+      conn = (n: string) => p.locator('.conns .tab', { hasText: n })
+    assert.deepEqual([await conns(), await under()], [['甲'], ['t', '甲 1']])
+    await node(side, '乙').click()
+    await side.waitForFunction(() => [...document.querySelectorAll('.node .nm')].filter((x) => x.textContent === 'uc_m').length === 2)
+    const last = (name: string) => side.locator('.node', { has: side.locator('.nm', { hasText: new RegExp(`^${name}$`) }) }).last()
+    await last('uc_m').click()
+    await side.waitForFunction(() => [...document.querySelectorAll('.node .nm')].filter((x) => x.textContent === '資料表').length === 2)
+    await last('資料表').click()
+    await side.waitForFunction(() => [...document.querySelectorAll('.node .nm')].filter((x) => x.textContent === 't').length === 2)
+    await last('t').dblclick()
+    await conn('乙').and(p.locator('.on')).waitFor()
+    // The same table of two connections is no longer two tabs that look alike.
+    assert.deepEqual([await conns(), await under()], [['甲', '乙'], ['t']])
+    await shot(p, 'conns')
+    await conn('甲').click()
+    assert.deepEqual(
+      [await under(), await p.locator('.tabs:not(.conns) .tab.on span').innerText()],
+      [['t', '甲 1'], 't'],
+      'where it was left'
+    )
+    await p.locator('.tabs:not(.conns) .tab', { hasText: '甲 1' }).click()
+    await conn('乙').click()
+    await conn('甲').click()
+    assert.equal(await p.locator('.tabs:not(.conns) .tab.on span').innerText(), '甲 1')
+    await p.locator('.tabs:not(.conns) .tab', { hasText: /^t$/ }).click()
+    await conn('乙').getByRole('button', { name: '關閉' }).click()
+    await conn('乙').waitFor({ state: 'detached' })
+    assert.deepEqual([await conns(), await under()], [['甲'], ['t', '甲 1']])
+  })
+  test('after the page was loaded again, a tab not looked at yet is not closed without a word', async () => {
+    const tab = (n: string) => p.locator('.tabs:not(.conns) .tab', { hasText: new RegExp(`^${n}$`) }),
+      conn = (n: string) => p.locator('.conns .tab', { hasText: n }),
+      dlg = () => p.locator('.dlg'),
+      unsent = async () => JSON.parse(await p.evaluate(() => (window as any).docText as string)).unsent === true
+    // An edit and an open transaction, on another connection than the one in front.
+    await side.locator('.node .nm', { hasText: /^t$/ }).last().dblclick()
+    await conn('乙').and(p.locator('.on')).waitFor()
+    await cell(0, 1).dblclick()
+    await p.locator('.ed').fill('kept')
+    await p.keyboard.press('Enter')
+    await side
+      .locator('.node .nm', { hasText: /^uc_m$/ })
+      .last()
+      .click({ button: 'right' })
+    await side.locator('.menu').getByRole('menuitem', { name: '新增主控台' }).click()
+    await tab('乙 \\d').waitFor()
+    await p.getByRole('button', { name: '自動提交' }).last().click()
+    await p.locator('.menu button', { hasText: '手動提交' }).click()
+    await p.locator('.cm-content:visible').click()
+    await p.keyboard.insertText("update uc_m.t set n = 'open' where id = 3")
+    await p.keyboard.press('Control+Enter')
+    await p.getByRole('button', { name: '提交', exact: true, disabled: false }).waitFor()
+    await conn('甲').click()
+    await away()
+    await conn('甲').and(p.locator('.on')).waitFor()
+    assert.ok(await unsent(), 'Orca has to know, too')
+    for (const [name, close] of waysOf(p)) {
+      await close()
+      const text = await dlg().innerText()
+      assert.match(text, /t：有未送出的變更/, name)
+      assert.match(text, /乙 \d：有未提交的交易/, name)
+      await dlg().getByRole('button', { name: '取消' }).click()
+    }
+    // Back where it was left, with what it had.
+    await conn('乙').click()
+    assert.match(await p.locator('.tabs:not(.conns) .tab.on span').innerText(), /^乙 \d$/)
+    await p.getByRole('button', { name: '提交', exact: true, disabled: false }).waitFor()
+    await tab('t').click()
+    await cell(0, 1).filter({ hasText: 'kept' }).waitFor()
+    await p
+      .getByRole('button', { name: /^重新整理/ })
+      .last()
+      .click()
+    await dlg().getByRole('button', { name: '捨棄' }).click()
+    await cell(0, 1).filter({ hasText: 'a' }).waitFor()
+    await tab('乙 \\d').click()
+    await p.getByRole('button', { name: '回復', exact: true }).click()
+    await p.getByRole('button', { name: '提交', exact: true, disabled: true }).waitFor()
+    await p.waitForTimeout(400)
+    assert.equal(await unsent(), false)
+    await conn('乙').getByRole('button', { name: '關閉' }).click()
+    await conn('乙').waitFor({ state: 'detached' })
+    assert.equal(await dlg().count(), 0)
   })
   test('several edits wait, stay when the page is closed, and go together', async () => {
     for (const [r, v] of ['x', 'y', 'z'].entries()) {
@@ -172,7 +278,7 @@ describe('the main area, what is kept, submitting and formats', { concurrency: f
     ])
   })
   test('the results of a console are there again, also of one that was running', async () => {
-    await p.locator('.tab', { hasText: '甲' }).click()
+    await p.locator('.tabs:not(.conns) .tab', { hasText: '甲' }).click()
     await p.locator('.cm-content:visible').click()
     await p.keyboard.insertText('select 41 + 1 as answer; select sleep(2), 7 as late;')
     await p.keyboard.press('Control+Shift+Enter')
@@ -216,17 +322,82 @@ describe('the main area, what is kept, submitting and formats', { concurrency: f
     await p.keyboard.press('Control+Enter')
     await until(async () => (await buffer()) === clean)
     assert.equal((await names())[0], 'zz')
-    await p.locator('.tab', { hasText: 't' }).locator('.x, .btn').first().click()
+    await p.locator('.tabs:not(.conns) .tab', { hasText: 't' }).locator('.x, .btn').first().click()
     await until(() => tabs().length === 0)
     assert.equal(await buffer(), clean)
     // Changed by someone else, it is shown.
     await p.evaluate((x) => (window as any).outside(x), clean.replace('"title": "t"', '"title": "other"'))
-    await p.locator('.tab', { hasText: 'other' }).waitFor()
+    await p.locator('.tabs:not(.conns) .tab', { hasText: 'other' }).waitFor()
     // Consoles are numbered where they are, not where they come from.
     for (const n of [1, 2]) {
       await side.locator('.btn[title*=主控台]').first().click()
-      await p.locator('.tab', { hasText: `甲 ${n}` }).waitFor()
+      await p.locator('.tabs:not(.conns) .tab', { hasText: `甲 ${n}` }).waitFor()
     }
+  })
+  test('a bot of this computer is not taken for one elsewhere when Orca cannot list its workspaces at first', async () => {
+    await h.show(side, 'folder:b1', { down: 2 })
+    await side.locator('.proj', { hasText: 'Bot' }).waitFor()
+  })
+  test('the sidebar asks for its own tabs, too', async () => {
+    await h.host.storage.set('centre', false)
+    const q = await h.page('panel', { width: 320, height: 700 }),
+      conn = (n: string) => q.locator('.conns .tab', { hasText: n }),
+      dlg = () => q.locator('.dlg'),
+      grid = () => q.locator('.col[role=tabpanel]:visible .grid .r').first().locator('.c').nth(1)
+    await h.show(q, 'w1')
+    for (const n of ['乙', '甲']) {
+      await node(q, n).click()
+      await node(q, 'uc_m').click()
+      await node(q, '資料表').click()
+      await node(q, 't').dblclick()
+      await grid().waitFor()
+      if (n === '乙') {
+        await grid().dblclick()
+        await q.locator('.ed').fill('side')
+        await q.keyboard.press('Enter')
+        for (const how of [{}, { button: 'middle' as const }]) {
+          await q.locator('.tabs:not(.conns) .tab .x').click(how)
+          await dlg().getByRole('button', { name: '取消' }).click()
+        }
+      }
+      await q.getByRole('button', { name: '總管' }).click()
+      await node(q, n).dblclick()
+    }
+    await q.getByRole('button', { name: /^分頁/ }).click()
+    for (const [name, close] of waysOf(q)) {
+      await close()
+      assert.match(await dlg().innerText(), /t：有 1 個未送出的變更/, name)
+      await dlg().getByRole('button', { name: '取消' }).click()
+      assert.equal(await dlg().count(), 0, 'asked once')
+    }
+    await conn('乙').click()
+    await grid().filter({ hasText: 'side' }).waitFor()
+    await conn('乙').getByRole('button', { name: '關閉' }).click()
+    await dlg().getByRole('button', { name: '捨棄並關閉' }).click()
+    await conn('乙').waitFor({ state: 'detached' })
+    await q.close()
+  })
+  test('of many connections, the one in front is in sight', async () => {
+    const ids = ['c', 'd', 'e', 'f', 'g'],
+      long = (id: string) => `a connection with a long name ${id}`
+    await h.host.storage.set('dataSources', [
+      ...((await h.host.storage.get('dataSources')) as object[]),
+      ...ids.map((id) => ({ id, name: long(id), ...MY }))
+    ])
+    await h.host.storage.set('panel', {
+      version: 1,
+      active: 'g',
+      tabs: ids.map((id) => ({ id, kind: 'console', title: id, ds: id, sql: '' }))
+    })
+    await h.reload()
+    const q = await h.page('panel', { width: 320, height: 700 })
+    await q.getByRole('button', { name: /^分頁/ }).click()
+    await q.waitForFunction(() => {
+      const r = document.querySelector('.conns .tab.on')!.getBoundingClientRect()
+      return r.width > 0 && r.right > 40 && r.left < innerWidth - 40
+    })
+    assert.equal(await q.locator('.conns .tab.on span').innerText(), long('g'))
+    await q.close()
   })
   test('nothing was logged as an error', () => {
     assert.deepEqual(

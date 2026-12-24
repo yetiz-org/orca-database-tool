@@ -494,6 +494,15 @@ const WORD: Partial<Record<ObjRef['kind'], string>> = {
 /** Whether a schema can be copied with everything in it, by the statements that made it. */
 export const wholeCopy = (a: DbKind, b: DbKind, from: string, to: string): boolean =>
   a === b && DIALECTS[a].editStructure && (from === to || isMy(a) || a === 'postgres' || a === 'greenplum')
+/** What can go along with columns, primary keys and rows. */
+export const PARTS = ['indexes', 'foreignKeys', 'checks', 'triggers', 'views', 'routines'] as const
+export type Part = (typeof PARTS)[number]
+/** Those that make sense in the other database: code is written for one kind only. */
+export function copyParts(a: DbKind, b: DbKind): Part[] {
+  if (!DIALECTS[a].foreignKeys || !DIALECTS[b].foreignKeys) return []
+  const alike = a === b || (isPg(a) && isPg(b)) || (isMy(a) && isMy(b))
+  return PARTS.filter((p) => (p === 'indexes' || p === 'foreignKeys' ? true : p === 'checks' ? alike : a === b && a !== 'jdbc'))
+}
 /** Undefined where that takes more than a name. */
 export const createSchema = (kind: DbKind, name: string): string | undefined =>
   isMy(kind) || kind === 'clickhouse'

@@ -3,11 +3,11 @@ import { createWriteStream, existsSync, type WriteStream } from 'node:fs'
 import { appendFile, copyFile, mkdtemp, open, rm, stat } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { baseType, isCql, isMy, isPg, kindOfType, literal, qualify, quoteId } from '../shared/dialects.ts'
+import { baseType, DIALECTS, isCql, isMy, isPg, kindOfType, literal, numbered, qualify, quoteId } from '../shared/dialects.ts'
 import { type Template, createFormatter, longForOracle, typeFor } from '../shared/formats.ts'
 import { changeSql } from '../shared/sqlgen.ts'
 import { splitStatements } from '../shared/split.ts'
-import type { Cell, Column, ColumnInfo, DbKind, ExportFormat, ObjRef, RowChange, TableInfo } from '../shared/types.ts'
+import type { Cell, Column, ColumnInfo, ColumnMap, DbKind, ExportFormat, ObjRef, RowChange, TableInfo } from '../shared/types.ts'
 import { aliasType, DbError, type Connection, type Driver, type Sink, query } from './drivers/base.ts'
 import { XlsxWriter } from './xlsx.ts'
 
@@ -460,11 +460,14 @@ export class RowWriter {
 }
 
 const ZONED = /timestamptz|datetimeoffset|with (local )?time zone/i
-/** Times written the way the other database reads them. Without a time zone in the target column, the moment is kept as UTC. */
-export function fitTimes(from: DbKind, to: DbKind, types: string[]): (row: Cell[]) => Cell[] {
-  const at = types.map((t, i) => (kindOfType(t) === 'date' ? i : -1)).filter((i) => i >= 0)
-  if (from === to || !at.length) return (row) => row
+/** Values written the way the other database reads them. Without a time zone in the target column, the moment is kept as UTC. */
+export function fitValues(from: DbKind, to: DbKind, types: string[]): (row: Cell[]) => Cell[] {
+  const at = types.map((t, i) => (kindOfType(t) === 'date' ? i : -1)).filter((i) => i >= 0),
+    // Where 0 and 1 are no answer to a question.
+    bools = types.map((t, i) => (kindOfType(t) === 'bool' ? i : -1)).filter((i) => i >= 0)
+  if (from === to || (!at.length && !bools.length)) return (row) => row
   return (row) => {
+    for (const i of bools) if (/^[01]$/.test(String(row[i]))) row[i] = String(row[i]) === '1'
     for (const i of at) {
       const v = row[i],
         m = typeof v === 'string' ? /^(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)(\.\d+)?(?:\s*(Z|[+-]\d\d)(?::?(\d\d))?)?$/.exec(v) : null
@@ -483,72 +486,172 @@ export function fitTimes(from: DbKind, to: DbKind, types: string[]): (row: Cell[
   }
 }
 
-/** A table for another database: same shape, nearest types. */
-export function translateTable(t: TableInfo, from: DbKind, to: DbKind, target: { schema?: string; name: string }): TableInfo {
-  const near = from === to || (isPg(from) && isPg(to)) || (isMy(from) && isMy(to)) || (isCql(from) && isCql(to))
+/** What SQL Server calls a timestamp is a number it gives each row, and no time. */
+export const rowNumber = (kind: DbKind, c: ColumnInfo): boolean => kind === 'sqlserver' && /^(timestamp|rowversion)$/i.test(baseType(c))
+/** The closest type in another kind of database. It never holds less than the old one, as far as there is such a type. */
+function nearType(c: ColumnInfo, from: DbKind, to: DbKind, key: boolean): string {
+  const old = (rowNumber(from, c) ? 'binary(8)' : baseType(c)).replace(/^(?:Nullable|LowCardinality)\((.*)\)$/i, '$1'),
+    t = old.toLowerCase(),
+    // Not an array of them.
+    number = kindOfType(old) === 'number',
+    family = isPg(to) ? 'pg' : isMy(to) ? 'my' : isCql(to) ? 'cql' : to,
+    pick = (l: Partial<Record<string, string>>) => l[family],
+    // SQLite holds whatever it is given, whatever the column says.
+    [, p, scale] = (from !== 'sqlite' && /\((\d+)(?:\s*,\s*(\d+))?\)/.exec(t)) || [],
+    n = Number(p ?? 0),
+    unsigned = / unsigned|^uint/.test(t) || (from === 'sqlserver' && t === 'tinyint')
+  if (!DIALECTS[to].editStructure || to === 'dynamodb') return typeFor(to, 'text')
+  // Written the way PostgreSQL does, which is no JSON.
+  if (/\[\]$/.test(t) && !isPg(to)) return typeFor(to, 'text')
+  // Whole numbers, by the bytes they take.
+  let bytes = /^u?int(8|16|32|64)$/.test(t) && from === 'clickhouse' ? Number(t.replace(/\D+/, '')) / 8 : 0
+  if (from === 'sqlite' && /^int/.test(t)) bytes = 8
+  else if (/^tinyint/.test(t)) bytes = 1
+  else if (/^(smallint|int2|smallserial|year)/.test(t)) bytes = 2
+  else if (/^(bigint|int8|bigserial|counter)/.test(t) && !bytes) bytes = 8
+  else if (/^(mediumint|int|integer|int4|serial)\b/.test(t)) bytes = 4
+  else if (/^number\(\d+(, ?0)?\)$/.test(t)) bytes = n <= 4 ? 2 : n <= 9 ? 4 : n <= 18 ? 8 : 0
+  if (bytes && number) {
+    if (unsigned) bytes *= 2
+    const at = bytes <= 2 ? 0 : bytes <= 4 ? 1 : bytes <= 8 ? 2 : -1
+    if (at >= 0)
+      return ({
+        oracle: ['NUMBER(5)', 'NUMBER(10)', 'NUMBER(19)'],
+        sqlite: ['INTEGER', 'INTEGER', 'INTEGER'],
+        clickhouse: ['Nullable(Int16)', 'Nullable(Int32)', 'Nullable(Int64)']
+      }[to as 'oracle'] ?? ['smallint', family === 'pg' ? 'integer' : 'int', 'bigint'])[at]!
+    return pick({ pg: 'numeric(20)', my: 'bigint unsigned', sqlserver: 'decimal(20)', oracle: 'NUMBER(20)' }) ?? typeFor(to, 'number')
+  }
+  if (number && /^(float|double|real|binary_(float|double))/.test(t))
+    return (
+      pick({
+        pg: 'double precision',
+        my: 'double',
+        sqlserver: 'float',
+        oracle: 'BINARY_DOUBLE',
+        sqlite: 'REAL',
+        clickhouse: 'Nullable(Float64)',
+        cql: 'double',
+        jdbc: 'DOUBLE'
+      }) ?? typeFor(to, 'number')
+    )
+  if (number && /^(decimal|numeric|dec|number|money|smallmoney)/.test(t)) {
+    const [a, b] = p ? [n, Number(scale ?? 0)] : /money/.test(t) ? [19, 4] : [0, 0],
+      most = Number(pick({ pg: '1000', my: '65', sqlserver: '38', oracle: '38', clickhouse: '76', jdbc: '31' }) ?? 0)
+    if (a && a <= most && b <= Math.min(a, family === 'my' ? 30 : a)) {
+      const l = `(${a}${b ? `, ${b}` : ''})`
+      return family === 'clickhouse'
+        ? `Nullable(Decimal(${a}, ${b}))`
+        : `${pick({ pg: 'numeric', oracle: 'NUMBER', jdbc: 'DECIMAL' }) ?? 'decimal'}${l}`
+    }
+    return pick({ my: 'decimal(65,30)' }) ?? typeFor(to, 'number')
+  }
+  if (/^(uuid|uniqueidentifier)$/.test(t)) {
+    const u = pick({
+      pg: 'uuid',
+      sqlserver: 'uniqueidentifier',
+      cql: 'uuid',
+      my: 'varchar(36)',
+      oracle: 'VARCHAR2(36 CHAR)',
+      jdbc: 'VARCHAR(36)'
+    })
+    if (u) return u
+  }
+  if (/^time(\(\d\))?( without time zone)?$/.test(t) && !isMy(from)) {
+    const u = pick({ pg: 'time', my: 'time(6)', sqlserver: 'time' })
+    if (u) return u
+  }
+  // A SET of MySQL is a word or several, and no collection.
+  const kind = isMy(from) && /^(set|enum)\(/.test(t) ? 'text' : kindOfType(old)
+  let cls: Parameters<typeof typeFor>[1] =
+    kind === 'date'
+      ? /^date$/.test(t) && from !== 'oracle'
+        ? 'date'
+        : /^time(\W|$)/.test(t)
+          ? 'text'
+          : ZONED.test(t)
+            ? 'timestamptz'
+            : 'timestamp'
+      : kind
+  if (kind !== 'number' && kind !== 'bool' && kind !== 'binary' && kind !== 'json' && kind !== 'date') cls = 'text'
+  if (cls !== 'text') return typeFor(to, cls)
+  const sized = /char/.test(t) && n ? n : isMy(from) && /^(set|enum)\(/.test(t) ? 255 : 0
+  // Keys need a bounded text type on most databases.
+  if (!key && !sized) return typeFor(to, 'text')
+  const max = sized ? Math.min(sized, key ? 450 : Infinity) : 255
+  if (max > 4000) return family === 'oracle' ? 'CLOB' : family === 'pg' ? `varchar(${max})` : typeFor(to, 'text')
+  return (
+    pick({
+      pg: sized && !key ? `varchar(${max})` : 'text',
+      my: `varchar(${max})`,
+      jdbc: `varchar(${max})`,
+      sqlserver: `nvarchar(${max})`,
+      oracle: `VARCHAR2(${max} CHAR)`
+    }) ?? typeFor(to, 'text')
+  )
+}
+/** Whether a database can number this column: two do so only for one that is a key. */
+export const numbersAt = (to: DbKind, key: string[], name: string): boolean =>
+  isMy(to) ? key[0] === name : to === 'sqlite' ? key.length === 1 && key[0] === name : isPg(to) || to === 'sqlserver' || to === 'oracle'
+/** A table for another database: same shape, nearest types, or what `map` says. */
+export function translateTable(
+  t: TableInfo,
+  from: DbKind,
+  to: DbKind,
+  target: { schema?: string; name: string },
+  map?: ColumnMap[]
+): TableInfo {
+  const near = from === to || (isPg(from) && isPg(to)) || (isMy(from) && isMy(to)) || (isCql(from) && isCql(to)),
+    key = t.primaryKey?.columns ?? [],
+    numbers = (c: ColumnInfo) => numbered(c) && numbersAt(to, key, c.name)
+  // Each database has a limit of its own.
+  const short = (x: string) => (near || x.length <= 1000 ? x : `${x.slice(0, 999).replace(/[\ud800-\udbff]$/, '')}…`)
+  const columns = t.columns.map((c): ColumnInfo => {
+    const note = c.comment ? { comment: short(c.comment) } : {}
+    if (near)
+      return {
+        name: c.name,
+        type: c.type,
+        ...(c.base ? { base: c.base } : {}),
+        nullable: c.nullable,
+        ...(c.default &&
+        !c.generated &&
+        !(c.auto && /nextval/.test(c.default)) &&
+        (!/nextval/.test(c.default) || (/^nextval\(/.test(c.default) && /^(integer|bigint|smallint)$/.test(c.type)))
+          ? { default: c.default }
+          : {}),
+        ...(c.auto ? { auto: true } : {}),
+        // It makes its own there as well.
+        ...(rowNumber(to, c) ? { generated: true } : {}),
+        ...note
+      }
+    const mine = key.includes(c.name)
+    let type = nearType(c, from, to, mine)
+    if (to === 'clickhouse' && (mine || !c.nullable)) type = type.replace(/^Nullable\((.*)\)$/, '$1')
+    return { name: c.name, type, nullable: c.nullable && !mine, ...(numbers(c) ? { auto: true } : {}), ...note }
+  })
+  const names = new Map((map ?? t.columns.map((c) => ({ from: c.name, to: c.name }))).map((m) => [m.from, m.to])),
+    whole = key.length > 0 && key.every((n) => names.has(n)),
+    kept = whole ? { columns: key.map((n) => names.get(n)!) } : undefined,
+    made = map
+      ? map.map((m): ColumnInfo => {
+          const c = columns.find((x) => x.name === m.from)
+          if (!c) throw new DbError(`${m.from} was not found`)
+          if (!m.type || m.type === c.type) return { ...c, name: m.to }
+          const { base: _, generated: __, ...rest } = c
+          return { ...rest, name: m.to, type: m.type }
+        })
+      : columns
   return {
     ...(target.schema ? { schema: target.schema } : {}),
     name: target.name,
     kind: 'table',
+    ...(t.comment ? { comment: short(t.comment) } : {}),
     indexes: [],
     foreignKeys: [],
-    columns: t.columns.map((c) => {
-      if (near)
-        return {
-          name: c.name,
-          type: c.type,
-          ...(c.base ? { base: c.base } : {}),
-          nullable: c.nullable,
-          ...(c.default &&
-          !c.generated &&
-          !(c.auto && /nextval/.test(c.default)) &&
-          (!/nextval/.test(c.default) || (/^nextval\(/.test(c.default) && /^(integer|bigint|smallint)$/.test(c.type)))
-            ? { default: c.default }
-            : {}),
-          ...(c.auto ? { auto: true } : {})
-        }
-      const old = baseType(c),
-        k = kindOfType(old),
-        sized = /\((\d+)\)$/.exec(old)
-      const int = /^(u?int|integer|bigint|smallint|tinyint|mediumint|serial|number\(\d+\)$)/i.test(old)
-      const cls =
-        k === 'number'
-          ? int
-            ? 'integer'
-            : 'number'
-          : k === 'bool'
-            ? 'bool'
-            : k === 'binary'
-              ? 'binary'
-              : k === 'json'
-                ? 'json'
-                : k === 'date'
-                  ? /^date$/i.test(old) && from !== 'oracle'
-                    ? 'date'
-                    : /^time(\W|$)/i.test(old)
-                      ? 'text'
-                      : ZONED.test(old)
-                        ? 'timestamptz'
-                        : 'timestamp'
-                  : 'text'
-      const key = t.primaryKey?.columns.includes(c.name)
-      let type = typeFor(to, cls)
-      // Keys need a bounded text type on most databases.
-      if (cls === 'text' && (key || sized)) {
-        const n = Math.min(Number(sized?.[1] ?? 255), key ? 255 : 4000)
-        type =
-          isMy(to) || to === 'jdbc'
-            ? `varchar(${n})`
-            : to === 'sqlserver'
-              ? `nvarchar(${n})`
-              : to === 'oracle'
-                ? `VARCHAR2(${n} CHAR)`
-                : type
-      }
-      if (to === 'clickhouse' && (key || !c.nullable)) type = type.replace(/^Nullable\((.*)\)$/, '$1')
-      return { name: c.name, type, nullable: c.nullable && !key }
-    }),
-    ...(t.primaryKey?.columns.length ? { primaryKey: { columns: t.primaryKey.columns } } : {}),
+    // MySQL numbers nothing but the first column of a key.
+    columns: isMy(to) ? made.map(({ auto, ...c }) => (auto && kept?.columns[0] === c.name ? { ...c, auto } : c)) : made,
+    ...(kept ? { primaryKey: kept } : {}),
     // How rows are spread over the nodes, and how they are sorted, is part of the key.
     ...(near && t.partition ? { partition: t.partition } : {}),
     ...(near && t.clustering ? { clustering: t.clustering } : {})

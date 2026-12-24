@@ -36,13 +36,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       orca.host.call('statusBar.update', { id: 'connections', text, tone }).catch(() => {})
     },
     async workspaces() {
-      const [all, now] = await Promise.all([
+      const [listed, now] = await Promise.all([
           orca.host.call('workspace.list').then(
             (r) => r.workspaces,
-            () => []
+            () => undefined
           ),
           orca.host.call('workspace.readContext')
         ]),
+        all = listed ?? [],
         id = now?.workspaceId
       const list = all.map((w) => ({
         id: w.id,
@@ -57,7 +58,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       // Orca never lists a workspace of a paired server, but names it by project and path as well.
       const [, projectId, path = ''] = /^([^:]+)::(.+?)(?:::workspace:[0-9a-f-]{36})?$/.exec(id) ?? [],
         at = { id, path, name: now.displayName, local: false, focused: true }
-      if (!projectId) return [...list, { ...at, project: undefined }]
+      // The home of a bot is a folder, which is a project by itself; Orca lists those of this computer only.
+      if (!projectId)
+        return [...list, { ...at, project: listed && id.startsWith('folder:') ? { key: id, name: now.displayName } : undefined }]
       const known =
         all.find((w) => w.projectId === projectId)?.project ||
         (await orca.host.call('project.list').catch(() => undefined))?.projects.find((x) => x.id === projectId)?.name

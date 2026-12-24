@@ -121,11 +121,11 @@ test('copy between databases', async () => {
       })
     )
     assert.equal(s.error, undefined)
-    assert.deepEqual(s.value, { rows: 700 })
+    assert.deepEqual(s.value, { rows: 700, left: [], failed: [] })
     assert.deepEqual((await my.rows('select id, name, amount, at, ok, bin from app.cp where id = 2'))[0], [
       2,
       "n2\\ 'q",
-      '3.0000000000',
+      '3.0000',
       '2024-01-03 00:00:00.500000',
       1,
       '0x00ff'

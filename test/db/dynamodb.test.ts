@@ -204,13 +204,15 @@ describe('DynamoDB Local', { concurrency: false }, () => {
       )
       const target = { ...(await h.m.hello()).sources[0]!, id: 'dyn' }
       await mongo.m['ds.save']({ source: target, secrets: { password: 'y' } })
-      const c = await mongo.wait(
-        await mongo.m['copy.start']({
-          from: { ds: mongo.ds, ref: { schema: 'odbt_dyn', name: 't', kind: 'collection' } },
+      const what = {
+          from: { ds: mongo.ds, ref: { schema: 'odbt_dyn', name: 't', kind: 'collection' as const } },
           to: { ds: target.id, ref: to },
           create: false
-        })
-      )
+        },
+        // The key is not all it can hold.
+        plan = await mongo.m['copy.plan'](what)
+      assert.deepEqual([plan.there, plan.free], [undefined, true])
+      const c = await mongo.wait(await mongo.m['copy.start'](what))
       assert.equal(c.error, undefined)
       const copied = await Promise.all(['a', 'b', 'c'].map((pk) => item(to.name, pk)))
       assert.deepEqual(

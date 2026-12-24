@@ -6,16 +6,29 @@ import { createInterface } from 'node:readline'
 import { isDeepStrictEqual } from 'node:util'
 import { baseType, DIALECTS, isCql, isMy, isPg, kindOfType, literal, numbered, qualify, quoteId } from '../shared/dialects.ts'
 import { classify, codeOnly, familyOf, hasComment, stripLeading } from '../shared/split.ts'
-import { changeSql, createSchema, createTable, mongoColl, selectPage, truncateTable, wholeCopy } from '../shared/sqlgen.ts'
+import {
+  type Part,
+  changeSql,
+  copyParts,
+  createSchema,
+  createTable,
+  mongoColl,
+  selectPage,
+  truncateTable,
+  wholeCopy
+} from '../shared/sqlgen.ts'
 import {
   bareKey,
   type Cell,
   type Column,
+  ColumnMap,
   type ColumnInfo,
   type DataSource,
+  type DbKind,
   type HistoryItem,
   type JobState,
   MASK,
+  type ObjInfo,
   type ObjRef,
   type PageRequest,
   type PageResult,
@@ -48,10 +61,11 @@ import {
   collations,
   oneZone,
   quiet,
-  fitTimes,
+  fitValues,
   translateTable
 } from './transfer.ts'
 import { dump } from './dump.ts'
+import { type Copied, KINDS, addExtras, addTypes, relations } from './extras.ts'
 import { fromBytes, moved, Script, unowned, utf8 } from './script.ts'
 
 type Side = Awaited<ReturnType<typeof openConnection>> & { source: DataSource }
@@ -220,7 +234,7 @@ export class Service {
         i = this.sources.findIndex((x) => x.id === s.id)
       // A name, a group and the like say nothing about the connection, which then stays.
       const same = i >= 0 && !Object.keys(secrets).length && isDeepStrictEqual(wire(this.sources[i]!), wire(s))
-      if (!same && !p.force && this.sessions.inTx(s.id)) throw new DbError('A transaction is still open', { code: 'IN_TX' })
+      if (!same && !p.force && this.sessions.inTx({ ds: s.id })) throw new DbError('A transaction is still open', { code: 'IN_TX' })
       const next = [...this.sources]
       if (i < 0) next.push(s)
       else next[i] = s
@@ -292,7 +306,7 @@ export class Service {
     /** Every database this account can see. */
     'ds.databases': (p: { source: DataSource; secrets?: Secrets }) => this.probe(p, (c, d) => (d.catalogs ?? d.schemas)(c)),
     'ds.disconnect': async (p: { id: string; force?: boolean }) => {
-      if (!p.force && this.sessions.inTx(p.id)) throw new DbError('A transaction is still open', { code: 'IN_TX' })
+      if (!p.force && this.sessions.inTx({ ds: p.id })) throw new DbError('A transaction is still open', { code: 'IN_TX' })
       this.sessions.closeWhere((d) => d === p.id)
     },
     'ds.forgetHost': async (p: { host: string }) => {
@@ -854,13 +868,86 @@ export class Service {
       return i.writer.written
     },
     'import.close': async (p: { id: string; commit: boolean }) => this.endImport(p.id, p.commit),
-    'copy.start': async (p: { from: { ds: string; ref: ObjRef; where?: string }; to: { ds: string; ref: ObjRef }; create: boolean }) =>
-      this.between(p.from.ds, p.from.ref.catalog, p.to.ds, p.to.ref.catalog, async (j, src, dst) => ({
-        rows: await this.copyTable(src, dst, p.from, p.to.ref, p.create, (n) => {
-          this.progress(j, String(n))
-          if (j.cancelled) throw new DbError('Cancelled')
-        })
-      })),
+    /** What a copy would be like: a type for each column, and how much there is to take along. */
+    'copy.plan': async (p: { from: { ds: string; ref: ObjRef }; to: { ds: string; ref: ObjRef }; create: boolean }) => {
+      const a = this.source(p.from.ds).kind,
+        b = this.source(p.to.ds).kind,
+        { ref } = p.from,
+        [table, triggers] = await this.meta(p.from.ds, ref.catalog, async (c, d) => [
+          (await d.describe(c, ref.schema ?? '', ref.name))[0],
+          (await d.objects(c, ref.schema ?? '')).filter((x) => x.kind === 'trigger' && x.detail === ref.name).length
+        ])
+      if (!table) throw new DbError(`${ref.name} was not found`)
+      const near = translateTable(table, a, b, p.to.ref).columns,
+        // Any column fits where the rows have no fixed shape, and DynamoDB fixes no more than its key.
+        free = !p.create && (!DIALECTS[b].editStructure || b === 'dynamodb'),
+        there =
+          p.create || free
+            ? undefined
+            : (
+                await this.meta(p.to.ds, p.to.ref.catalog, (c, d) => d.describe(c, p.to.ref.schema ?? '', p.to.ref.name))
+              )[0]?.columns.filter((c) => !c.generated)
+      return {
+        columns: table.columns.map((c, i) => ({
+          name: c.name,
+          type: c.type,
+          key: !!table.primaryKey?.columns.includes(c.name),
+          to: there ? (there.find((x) => x.name.toLowerCase() === c.name.toLowerCase())?.name ?? '') : c.name,
+          near: near[i]!.type
+        })),
+        there: there?.map((c) => ({ name: c.name, type: c.type })),
+        free,
+        count: { indexes: table.indexes.length, foreignKeys: table.foreignKeys.length, checks: table.checks?.length ?? 0, triggers }
+      }
+    },
+    'copy.start': async (p: {
+      from: { ds: string; ref: ObjRef; where?: string }
+      to: { ds: string; ref: ObjRef }
+      create: boolean
+      columns?: ColumnMap[]
+      parts?: Part[]
+    }) =>
+      this.between(p.from.ds, p.from.ref.catalog, p.to.ds, p.to.ref.catalog, async (j, src, dst) => {
+        const step = this.stepOf(j),
+          { ref } = p.from,
+          { ref: to } = p.to,
+          parts = p.create ? (p.parts ?? []) : [],
+          at = { schema: ref.schema ?? '', to: to.schema ?? '', beside: beside(p.from.ds, ref, p.to.ds, to), whole: false }
+        // The statements that made the table say the most. They need what it refers to.
+        if (
+          p.create &&
+          p.parts &&
+          !p.columns &&
+          !p.from.where &&
+          to.name === ref.name &&
+          ref.kind === 'table' &&
+          complete(parts, src.source.kind, dst.source.kind) &&
+          wholeCopy(src.source.kind, dst.source.kind, at.schema, at.to)
+        ) {
+          const t = (await src.driver.describe(src.conn, at.schema, ref.name))[0],
+            there = new Set((await dst.driver.objects(dst.conn, at.to)).map((x) => x.name))
+          if (
+            t &&
+            !t.childOf &&
+            !calls(src.source.kind, await src.driver.objects(src.conn, at.schema), [t.name]) &&
+            t.foreignKeys.every((f) => f.refTable === t.name || ((f.refSchema ?? at.schema) === at.schema && there.has(f.refTable)))
+          ) {
+            const { rows, failed } = await this.rebuild(src, dst, at.schema, at.to, [ref.name], true, step),
+              more = await addExtras(src, dst, [{ table: t, to }], parts, { ...at, made: true }, step)
+            return { rows: rows ?? 0, left: more.left, failed: [...failed, ...more.failed] }
+          }
+        }
+        if (p.create) await addTypes(src, dst, [{ table: (await src.driver.describe(src.conn, at.schema, ref.name))[0]!, to }], at)
+        const one = await this.copyTable(src, dst, { ...p.from, map: p.columns, parts, beside: at.beside }, to, p.create, (n) =>
+          step(String(n))
+        )
+        return {
+          rows: one.rows,
+          ...(p.create && p.parts
+            ? await addExtras(src, dst, [{ table: one.table, to, map: p.columns }], parts, at, step)
+            : { left: [], failed: [] })
+        }
+      }),
     /** Tables that are there already are left alone: then nothing is copied at all. */
     'copy.schema': async (p: {
       from: { ds: string; catalog?: string; schema: string }
@@ -869,15 +956,17 @@ export class Service {
       tables?: string[]
       make: boolean
       data: boolean
+      /** All that can go along, when left out. */
+      parts?: Part[]
+      /** Tables whose columns go elsewhere than to the same name and the nearest type. */
+      columns?: Record<string, ColumnMap[]>
     }) =>
       this.between(p.from.ds, p.from.catalog, p.to.ds, p.to.catalog, async (j, src, dst) => {
         const a = src.source.kind,
           b = dst.source.kind,
           { schema } = p.to,
-          step = (s: string) => {
-            this.progress(j, s)
-            if (j.cancelled) throw new DbError('Cancelled')
-          }
+          step = this.stepOf(j),
+          parts = p.parts ?? copyParts(a, b)
         const every = await src.driver.objects(src.conn, p.from.schema),
           rows = every.filter((x) => x.kind === 'table' || x.kind === 'collection'),
           names = p.tables ?? rows.map((x) => x.name)
@@ -902,42 +991,51 @@ export class Service {
               { code: 'EXISTS' }
             )
         }
-        if (wholeCopy(a, b, p.from.schema, schema)) {
-          const script = new Script(dst.conn, b, {
-            edit: (s) => moved(unowned(s, b), b, p.from.schema, schema),
-            // An account or a role of the one server need not be known to the other.
-            optional: /^(GRANT|DENY|CREATE POLICY)\b/
-          })
-          try {
-            await dump(src.conn, src.driver, src.source, p.from.schema, p.tables, { ddl: true, data: p.data, empty: false }, script, step)
-            await script.end()
-          } catch (e: any) {
-            if (/^(postgres|greenplum|sqlserver|sqlite)$/.test(b)) throw e
-            throw new DbError(`${e.message}\nWhat was copied before this stays.`, { code: e.code })
-          }
-          return { tables: names.length, left: [], failed: script.failed }
+        const at = { schema: p.from.schema, to: schema, beside: false, whole: !p.tables },
+          kind = b === 'mongodb' || b === 'couchbase' ? 'collection' : 'table',
+          to = (name: string): ObjRef => ({ ...(schema ? { schema } : {}), name, kind })
+        const list: Copied[] = (await src.driver.describe(src.conn, p.from.schema))
+          .filter((t) => names.includes(t.name))
+          .map((table) => ({ table, to: to(table.name), map: p.columns?.[table.name] }))
+        // The statements of the database itself say the most, but those of tables alone lack the functions that triggers call.
+        const skip = p.tables
+          ? undefined
+          : (['views', 'routines'] as const).flatMap((x) => (copyParts(a, b).includes(x) && !parts.includes(x) ? KINDS[x] : []))
+        if (
+          complete(parts, a, b) &&
+          !p.columns &&
+          wholeCopy(a, b, p.from.schema, schema) &&
+          !((!skip || skip.includes('function')) && calls(a, every, names))
+        ) {
+          const { failed } = await this.rebuild(src, dst, p.from.schema, schema, p.tables, p.data, step, skip)
+          if (skip) return { tables: names.length, left: every.filter((x) => skip.includes(x.kind)).map((x) => x.name), failed }
+          const more = await addExtras(src, dst, list, parts, { ...at, made: true }, step)
+          return { tables: names.length, left: more.left, failed: [...failed, ...more.failed] }
         }
-        const kind = b === 'mongodb' || b === 'couchbase' ? 'collection' : 'table'
+        await addTypes(src, dst, list, at)
         for (const [i, name] of names.entries()) {
-          const at = `${i + 1}/${names.length} ${name}`
+          const where = `${i + 1}/${names.length} ${name}`,
+            map = p.columns?.[name]
           try {
             await this.copyTable(
               src,
               dst,
-              { ref: { schema: p.from.schema, name, kind: rows.find((x) => x.name === name)?.kind ?? 'table' }, rows: p.data },
-              { ...(schema ? { schema } : {}), name, kind },
+              {
+                ref: { schema: p.from.schema, name, kind: rows.find((x) => x.name === name)?.kind ?? 'table' },
+                rows: p.data,
+                map,
+                parts,
+                among: list
+              },
+              to(name),
               true,
-              (n) => step(`${at}: ${n}`)
+              (n) => step(`${where}: ${n}`)
             )
           } catch (e: any) {
             throw new DbError(`${name}: ${e.message}${i ? `\nThe ${i} tables before it were copied and stay.` : ''}`, { code: e.code })
           }
         }
-        return {
-          tables: names.length,
-          left: p.tables ? [] : every.filter((x) => !rows.includes(x) && x.kind !== 'sequence').map((x) => x.name),
-          failed: []
-        }
+        return { tables: names.length, ...(await addExtras(src, dst, list, parts, at, step)) }
       }),
     /** Where a name is used: foreign keys, and the source text of views, routines and triggers. */
     'usages.start': async (p: { ds: string; catalog?: string; schema: string; name: string }) => {
@@ -1057,7 +1155,7 @@ export class Service {
               for (const k of key) if (!columns.some((c) => c.name === k)) throw new DbError(`Column ${k} is not in both tables`)
               const d = new DataDiffer(columns, key, a.kind === 'oracle' || b.kind === 'oracle'),
                 read = (...x: Parameters<Service['readSide']> extends [Job, ...infer R] ? R : never) => this.readSide(j, ...x)
-              const fit = fitTimes(
+              const fit = fitValues(
                 a.kind,
                 b.kind,
                 columns.map((c) => c.type)
@@ -1213,7 +1311,15 @@ export class Service {
     'kept.set': async (p: { id: string; part: string; value: unknown; n: number }) => {
       this.kept.set(p.id, p.part, p.value, p.n)
     },
-    'kept.get': async (p: { id: string }) => this.kept.get(p.id)
+    'kept.get': async (p: { id: string }) => this.kept.get(p.id),
+    /** What closing these tabs would lose. */
+    'tabs.held': async (p: { ids: string[] }) => {
+      const held: Record<string, 'edits' | 'tx'> = {}
+      for (const id of p.ids)
+        if (this.kept.edited(id)) held[id] = 'edits'
+        else if (this.sessions.inTx({ purpose: `c:${id}` })) held[id] = 'tx'
+      return held
+    }
   }
 
   // ---- helpers -----------------------------------------------------------
@@ -1337,15 +1443,55 @@ export class Service {
       }
     ).id
   }
-  /** How many rows went over. */
+  private stepOf(j: Job): (s: string) => void {
+    return (s) => {
+      this.progress(j, s)
+      if (j.cancelled) throw new DbError('Cancelled')
+    }
+  }
+  /** Makes tables, or a whole schema, by the statements the database itself has for them. */
+  private async rebuild(
+    src: Side,
+    dst: Side,
+    from: string,
+    to: string,
+    tables: string[] | undefined,
+    data: boolean,
+    step: (s: string) => void,
+    skip: ObjInfo['kind'][] = []
+  ): Promise<{ rows: number | undefined; failed: string[] }> {
+    const { kind } = dst.source,
+      script = new Script(dst.conn, kind, {
+        edit: (s) => moved(unowned(s, kind), kind, from, to),
+        // An account or a role of the one server need not be known to the other.
+        optional: /^(GRANT|DENY|CREATE POLICY)\b/
+      })
+    try {
+      const rows = await dump(src.conn, src.driver, src.source, from, tables, { ddl: true, data, empty: false, skip }, script, step)
+      await script.end()
+      return { rows, failed: script.failed }
+    } catch (e: any) {
+      if (/^(postgres|greenplum|sqlserver|sqlite)$/.test(kind)) throw e
+      throw new DbError(`${e.message}\nWhat was copied before this stays.`, { code: e.code })
+    }
+  }
+  /** Columns, primary key and rows. */
   private async copyTable(
     src: Side,
     dst: Side,
-    from: { ref: ObjRef; where?: string; rows?: boolean },
+    from: {
+      ref: ObjRef
+      where?: string
+      rows?: boolean
+      map?: ColumnMap[] | undefined
+      parts?: Part[]
+      beside?: boolean
+      among?: Copied[]
+    },
     to: ObjRef,
     create: boolean,
     step: (rows: number) => void
-  ): Promise<number> {
+  ): Promise<{ rows: number; table: TableInfo }> {
     const a = src.source.kind,
       b = dst.source.kind
     const table = (await src.driver.describe(src.conn, from.ref.schema ?? '', from.ref.name))[0]
@@ -1354,19 +1500,28 @@ export class Service {
       made = false
     try {
       if (isMy(a) && isMy(b)) await oneZone(src.conn, dst.conn, !!from.where)
-      const target = translateTable(table, a, b, to)
+      const target = translateTable(table, a, b, to, create ? from.map : undefined)
+      // Nothing can be added to a table of SQLite later on. Its keys are not checked while rows come in.
+      if (b === 'sqlite' && create) {
+        const me = { table, to, map: from.map },
+          { foreignKeys, checks } = relations(me, from.among ?? [me], a, b, from.parts ?? [], !!from.beside)
+        Object.assign(target, { foreignKeys, checks })
+        await dst.conn.run('PRAGMA foreign_keys = OFF', quiet)
+      }
       // Without it the text would get the code page the other database happens to use.
       if (create && a === 'sqlserver' && b === 'sqlserver') {
         const l = await collations(src.conn, from.ref)
-        for (const [i, c] of target.columns.entries()) target.columns[i] = await settle(dst.conn, c, l.get(c.name))
+        for (const [i, c] of target.columns.entries()) target.columns[i] = await settle(dst.conn, c, l.get(from.map?.[i]?.from ?? c.name))
       }
       if (create && DIALECTS[b].editStructure)
         for (const s of createTable(b, target)) {
-          await dst.conn.run(s, quiet)
+          await dst.conn.run(a === b ? moved(s, b, from.ref.schema ?? '', to.schema ?? '') : s, quiet)
           made = true
         }
-      if (from.rows === false) return 0
-      if (src.driver.copy && a === b) return await src.driver.copy(src.conn, from.ref, dst.conn, to, from.where, step)
+      if (from.rows === false) return { rows: 0, table }
+      if (src.driver.copy && a === b && !from.map)
+        return { rows: await src.driver.copy(src.conn, from.ref, dst.conn, to, from.where, step), table }
+      const goes = (name: string) => (from.map ? from.map.find((m) => m.from === name)?.to : name)
       const info = create ? target : (await dst.driver.describe(dst.conn, to.schema ?? '', to.name))[0]
       tx = hasTx(dst.source) && !!dst.conn.begin
       if (tx) await dst.conn.begin!()
@@ -1376,7 +1531,7 @@ export class Service {
       // The driver of SQL Server gives decimals as text, so the table itself is asked.
       const given = new Map(src.driver.browse ? [] : table.columns.map((c) => [c.name, baseType(c)]))
       const typeOf = (c: Column) => {
-        const type = types.get(c.name) ?? given.get(c.name) ?? c.type,
+        const type = types.get(goes(c.name) ?? '') ?? given.get(c.name) ?? c.type,
           parts = type.split(' | ')
         // Only DynamoDB marks the text in a column of several types that could be taken for something else.
         if (b !== 'dynamodb' || a === 'dynamodb') return type
@@ -1385,12 +1540,17 @@ export class Service {
       let writer: RowWriter | undefined,
         earlier = 0,
         keep: number[] = [],
-        fit: ReturnType<typeof fitTimes>
+        fit: ReturnType<typeof fitValues>
       const put = async (columns: Column[], rows: Cell[][]) => {
         if (!writer) {
           // Without a fixed structure, the target's columns are only those of a few of its rows.
           const any = !types.size || !DIALECTS[b].editStructure
-          keep = columns.map((_, i) => i).filter((i) => any || types.has(columns[i]!.name))
+          keep = columns
+            .map((_, i) => i)
+            .filter((i) => {
+              const name = goes(columns[i]!.name)
+              return name !== undefined && (any || types.has(name))
+            })
           writer = new RowWriter(
             dst.conn,
             dst.driver,
@@ -1399,11 +1559,11 @@ export class Service {
             keep.map((i) => {
               const c = columns[i]!,
                 type = typeOf(c)
-              return { name: c.name, type, kind: kindOfType(type) }
+              return { name: goes(c.name)!, type, kind: kindOfType(type) }
             }),
             info
           )
-          fit = fitTimes(
+          fit = fitValues(
             a,
             b,
             keep.map((i) => typeOf(columns[i]!))
@@ -1449,7 +1609,7 @@ export class Service {
           `ALTER TABLE ${qualify(b, to)} MODIFY (${quoteId(b, id.name)} GENERATED BY DEFAULT AS IDENTITY (START WITH LIMIT VALUE))`,
           quiet
         )
-      return earlier + (writer?.written ?? 0)
+      return { rows: earlier + (writer?.written ?? 0), table }
     } catch (e) {
       if (tx) await dst.conn.rollback!().catch(() => {})
       // The table was made for this copy; left behind, it would stop the next try.
@@ -1971,6 +2131,14 @@ function exportSelect(s: DataSource, table: TableInfo | undefined, f: { ref: Obj
     .replace(/ ORDER BY \(SELECT NULL\)(\$1)?$/, '')
     .replace(/\$1$/, '')
 }
+/** Whether nothing of the tables themselves stays behind. */
+const complete = (parts: Part[], a: DbKind, b: DbKind) =>
+  copyParts(a, b).every((p) => p === 'views' || p === 'routines' || parts.includes(p))
+/** Whether tables have triggers that need a function, which is no part of them. */
+const calls = (kind: DbKind, objects: ObjInfo[], tables: string[]) =>
+  isPg(kind) && objects.some((x) => x.kind === 'trigger' && tables.includes(x.detail ?? ''))
+const beside = (a: string, from: ObjRef, b: string, to: ObjRef) =>
+  a === b && (from.catalog ?? '') === (to.catalog ?? '') && (from.schema ?? '') === (to.schema ?? '')
 /** In the workspace; out of Git. */
 const WORKBENCH = '.orca/database-tool'
 const untitled = async (root: string) => (await readdir(root).catch(() => [])).some((x) => /^untitled.*\.orcadb$/.test(x))

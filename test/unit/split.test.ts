@@ -92,6 +92,8 @@ test('read-only: writes never pass as reads', () => {
     'use tempdb select * into b from a',
     'select 1 shutdown',
     'select 1 deny select on t to u',
+    'select 1; declare @n int; receive top(1) * from q',
+    'select 1 end conversation @h',
     'select 1; declare @n int; disable  trigger g on t',
     'use a enable trigger all on t',
     'select 1 add sensitivity classification to t.a with (label = 1)',

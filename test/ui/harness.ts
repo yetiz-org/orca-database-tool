@@ -98,6 +98,10 @@ export async function open(paths: Record<string, string> = {}) {
     branch,
     hostId: 'local'
   }))
+  // Any other folder is one by itself, as the home of a bot is.
+  for (const [id, path] of Object.entries(paths))
+    if (!spaces.some((x) => x.id === id))
+      spaces.push({ id, kind: 'folder', name: 'Bot', project: undefined, projectId: undefined, path, branch: undefined, hostId: 'local' })
   const api = {
     storage: host.storage,
     secrets: host.secrets,
