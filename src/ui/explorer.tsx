@@ -2,16 +2,15 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { DIALECTS, isCql, prettyId, prettyRef, quoteId } from '../shared/dialects.ts'
 import { hasAccounts, recompile, toggleTrigger, toggles } from '../shared/admin.ts'
 import { createSchema, dropObject, mongoColl, renameObject, truncateTable } from '../shared/sqlgen.ts'
-import type { DataSource, ObjInfo, ObjKind, ObjRef, TableInfo } from '../shared/types.ts'
-import { type ApiError, call, copyText } from './api.ts'
+import type { DataSource, ObjInfo, ObjKind, ObjRef, Project, TableInfo } from '../shared/types.ts'
+import { call, copyText } from './api.ts'
 import { t } from './i18n.ts'
-import { Btn, Icon, type MenuItem, Spin, confirmBox, mod, openMenu, promptBox } from './kit.tsx'
-import { databasesDialog, detectDialog, listable, othersDialog, sourceDialog } from './sources.tsx'
+import { Btn, Icon, type MenuItem, Spin, mod, openMenu, promptBox } from './kit.tsx'
+import { detectDialog, sourceDialog } from './manager.tsx'
+import { databasesDialog, fresh, listable, othersDialog } from './sources.tsx'
 import {
   allSources,
-  closeTab,
   connected,
-  doc,
   failed,
   project,
   mode,
@@ -31,6 +30,18 @@ import { runSql, tableDialog } from './structure.tsx'
 import { findDialog } from './find.tsx'
 import { usagesDialog } from './tools.tsx'
 import { toUrl } from '../shared/url.ts'
+import {
+  type Row,
+  allLive,
+  connectAll,
+  disconnectAll,
+  groupItem,
+  groupsOf,
+  move as moveRows,
+  removeSources,
+  rowMenu,
+  useRowDrag
+} from './groups.tsx'
 import { copyDdl, copySchemaDialog, ddlInConsole, runFileDialog, schemaDdlDialog } from './copy.tsx'
 import { copyTableDialog, exportDialog, importDialog } from './transfer.tsx'
 
@@ -50,6 +61,8 @@ interface Node {
   ref?: ObjRef
   leaf?: boolean
   depth: number
+  /** As one of the rows that can be dragged and connected. */
+  row?: Row
   bad?: boolean
 }
 const ICON: Record<ObjKind, string> = {
@@ -84,6 +97,8 @@ const GROUPS: [ObjKind, () => string][] = [
 ]
 const BROWSE = new Set<ObjKind>(['table', 'view', 'matview', 'collection', 'key'])
 
+/** The project in view, where one would name an entry. */
+const HEAD = '^'
 export function Explorer() {
   const list = useCell(sources),
     others = useCell(allSources).length - list.length,
@@ -290,8 +305,9 @@ export function Explorer() {
       out.push(n)
       if (!n.leaf && open.has(n.key)) kids(n)
     }
-    const sourceNode = (s: DataSource, depth: number, under = '') =>
+    const sourceNode = (s: DataSource, depth: number, under: string, project?: Project | null) =>
       add({
+        row: { key: under + s.id, ds: s, members: [s], project },
         key: under + s.id,
         type: 'source',
         name: s.name,
@@ -308,21 +324,40 @@ export function Explorer() {
         ds: s,
         depth
       })
-    // With no project in view, each one's connections are under its name.
-    const loose = at ? list : list.filter((s) => !s.projects)
-    if (!at)
-      for (const [key, name] of new Map(list.flatMap((s) => (s.projects ?? []).map((x) => [x.key, x.name])))) {
-        const n: Node = { key: `project:${key}`, type: 'folder', name, icon: 'schema', depth: 0 }
-        out.push(n)
-        if (open.has(n.key)) for (const s of list.filter((x) => within(x, { key, name }))) sourceNode(s, 1, `${n.key}/`)
+    /** Groups first, in the order of their first member, then the connections in none. */
+    const section = (l: DataSource[], depth: number, under: string, project?: Project | null) => {
+      for (const group of groupsOf(l)) {
+        const members = l.filter((s) => s.folder === group),
+          key = `${under}folder:${group}`
+        out.push({
+          key,
+          type: 'folder',
+          name: group,
+          note: String(members.length),
+          icon: 'schema',
+          depth,
+          row: { key, group, members, project }
+        })
+        if (open.has(key)) for (const s of members) sourceNode(s, depth + 1, under, project)
       }
-    const folders = [...new Set(loose.map((s) => s.folder).filter((f): f is string => !!f))].sort()
-    for (const f of folders) {
-      const n: Node = { key: `folder:${f}`, type: 'folder', name: f, icon: 'schema', depth: 0 }
-      out.push(n)
-      if (open.has(n.key)) for (const s of loose.filter((x) => x.folder === f)) sourceNode(s, 1)
+      for (const s of l) if (!s.folder) sourceNode(s, depth, under, project)
     }
-    for (const s of loose.filter((x) => !x.folder)) sourceNode(s, 0)
+    if (at) section(list, 0, '')
+    else {
+      // With no project in view, each one's connections are under its name.
+      for (const p of new Map(list.flatMap((s) => (s.projects ?? []).map((x) => [x.key, x]))).values()) {
+        const key = `project:${p.key}`,
+          members = list.filter((s) => within(s, p))
+        out.push({ key, type: 'folder', name: p.name, icon: 'schema', depth: 0, row: { key, members, project: p } })
+        if (open.has(key)) section(members, 1, `${key}/`, p)
+      }
+      section(
+        list.filter((s) => !s.projects),
+        0,
+        '',
+        null
+      )
+    }
     return out
   }, [list, open, data, loading, filter, system, at])
 
@@ -335,37 +370,38 @@ export function Explorer() {
     void load(root, true)
     for (const x of nodes) if (x.key.startsWith(root.key + '/') && open.has(x.key) && x.type !== 'group') void load(x, true)
   }
-  /** After its settings changed: they decide what is loaded. */
-  const reload = async (n: Node) => {
+  /** Reads them again: after their settings changed, or once they can be reached. */
+  const reload = async (ids: string[]) => {
     await refreshSources()
-    refresh({ ...n, ds: sourceOf(n.ds!.id) ?? n.ds! })
+    const about = (k: string) => ids.some((id) => k.includes(id)),
+      seen = nodes.filter((x) => about(x.key) && open.has(x.key))
+    setData((m) => new Map([...m].filter(([k]) => !about(k))))
+    // What is out of sight is read when it is opened.
+    setOpen((o) => new Set([...o].filter((k) => !about(k) || seen.some((x) => x.key === k))))
+    for (const x of seen) if (x.type !== 'group') void load({ ...x, ds: sourceOf(x.ds!.id) ?? x.ds! }, true)
   }
   const connect = (n: Node) => {
     setOpen((o) => new Set(o).add(n.key))
     refresh(n)
   }
-  const disconnect = async (n: Node) => {
-    try {
-      await call('ds.disconnect', { id: n.ds!.id })
-    } catch (e) {
-      if ((e as ApiError).code !== 'IN_TX') throw e
-      if (
-        !(await confirmBox({
-          title: t(`中斷 ${n.ds!.name}？`, `Disconnect ${n.ds!.name}?`),
-          text: t('還有未提交的交易，中斷後會全部復原。', 'A transaction is still open; its changes will be lost.'),
-          ok: t('中斷並復原', 'Disconnect'),
-          danger: true
-        }))
-      )
-        return
-      await call('ds.disconnect', { id: n.ds!.id, force: true })
-    }
-    setOpen((o) => new Set([...o].filter((k) => !k.includes(n.ds!.id))))
+  const disconnect = async (l: DataSource[]) => {
+    const off = await disconnectAll(l)
+    setOpen((o) => new Set([...o].filter((k) => !off.some((s) => k.includes(s.id)))))
   }
-  const edit = async (n: Node) => {
-    if (await sourceDialog(n.ds)) await reload(n)
+  /** All of a group or a project, which shows that it is at work. */
+  const connectRow = async (r: Row) => {
+    setLoading((s) => new Set(s).add(r.key))
+    await connectAll(r.members)
+    const bad = r.members.filter((s) => nodes.some((x) => x.ds === s && data.get(x.key) instanceof Error))
+    if (bad.length) await reload(bad.map((s) => s.id))
+    setLoading((s) => new Set([...s].filter((k) => k !== r.key)))
   }
-  /** Those listed together with it: they are what it can be moved among. */
+  const add = () => sourceDialog(undefined, { source: fresh('postgres') })
+  const edit = async (s?: DataSource) => {
+    const saved = await sourceDialog(s)
+    if (saved?.length) await reload(saved)
+  }
+  /** Those listed together with it, among which the keys move it. */
   const beside = (n: Node) =>
     nodes.filter(
       (x) =>
@@ -374,12 +410,8 @@ export function Explorer() {
         x.ds!.folder === n.ds!.folder &&
         x.key.slice(0, -x.ds!.id.length) === n.key.slice(0, -n.ds!.id.length)
     )
-  const place = async (n: Node, to: Node, after: boolean) => {
-    await call('ds.place', { id: n.ds!.id, to: to.ds!.id, after })
-    await refreshSources()
-  }
   const wasOpen = useRef(false)
-  const [drag, setDrag] = useState<{ n: Node; to?: Node; after?: boolean }>()
+  const drag = useRowDrag()
   const activate = (n: Node) => {
     if (n.type === 'object' && n.ref) {
       if (BROWSE.has(n.ref.kind)) openData(n.ds!, n.ref)
@@ -455,6 +487,13 @@ export function Explorer() {
             : `SELECT ${tb}(${args})`
     })
   }
+  const folderMenu = (r: Row): MenuItem[] =>
+    rowMenu(
+      r,
+      r.project ? list.filter((s) => within(s, r.project!)) : r.project === null ? list.filter((s) => !s.projects) : list,
+      () => connectRow(r),
+      () => disconnect(r.members)
+    )
   const menu = (n: Node): MenuItem[] => {
     const s = n.ds,
       d = s && DIALECTS[s.kind],
@@ -470,7 +509,7 @@ export function Explorer() {
           }
         }
       ]
-    if (n.type === 'folder') return [{ label: open.has(n.key) ? t('收合', 'Collapse') : t('展開', 'Expand'), run: () => expand(n) }]
+    if (n.type === 'folder') return folderMenu(n.row!)
     const runFile = {
         label: t('執行 SQL 檔…', 'Run SQL file…'),
         icon: 'play',
@@ -491,7 +530,7 @@ export function Explorer() {
                 if (!name || !(await runSql(s!, n.catalog, [createSchema(s!.kind, name)!], { title }))) return
                 // Where only some databases are listed, the new one is among them.
                 if (s!.databases && !d!.catalogs) await call('ds.assign', { id: s!.id, databases: [...s!.databases, name] })
-                await reload(n)
+                await reload([s!.id])
               }
             }
           ]
@@ -504,7 +543,7 @@ export function Explorer() {
         ...make,
         { label: t('重新整理', 'Refresh'), icon: 'refresh', run: () => refresh(n) },
         live.includes(s!.id)
-          ? { label: t('中斷連線', 'Disconnect'), icon: 'unplug', run: () => disconnect(n) }
+          ? { label: t('中斷連線', 'Disconnect'), icon: 'unplug', run: () => disconnect([s!]) }
           : { label: t('連線', 'Connect'), icon: 'plug', run: () => connect(n) },
         {
           label: t('使用者與權限', 'Users and permissions'),
@@ -517,13 +556,13 @@ export function Explorer() {
             )
         },
         null,
-        { label: t('設定…', 'Properties…'), icon: 'gear', run: () => edit(n) },
+        { label: t('設定…', 'Properties…'), icon: 'gear', run: () => edit(s!) },
         {
           label: t('選擇資料庫…', 'Choose databases…'),
           icon: 'db',
           disabled: !listable(s!.kind),
           run: async () => {
-            if (await databasesDialog(s!)) await reload(n)
+            if (await databasesDialog(s!)) await reload([s!.id])
           }
         },
         {
@@ -561,33 +600,14 @@ export function Explorer() {
               }
             ]
           : []),
+        groupItem([s!], n.row!.project ? list.filter((x) => within(x, n.row!.project!)) : list),
         { label: t('複製一份', 'Duplicate'), icon: 'copy', run: () => call('ds.duplicate', { id: s!.id }) },
         {
           label: system ? t('隱藏系統 schema', 'Hide system schemas') : t('顯示系統 schema', 'Show system schemas'),
           run: () => setSystem(!system)
         },
         null,
-        {
-          label: t('移除…', 'Remove…'),
-          icon: 'trash',
-          danger: true,
-          run: async () => {
-            if (
-              await confirmBox({
-                title: t(`移除資料來源 ${s!.name}？`, `Remove data source ${s!.name}?`),
-                text: t(
-                  '只會移除連線設定與已存的密碼，資料庫本身不受影響。',
-                  'Only the connection settings and saved password are removed; the database is not touched.'
-                ),
-                ok: t('移除', 'Remove'),
-                danger: true
-              })
-            ) {
-              for (const x of doc.value.tabs) if ('ds' in x && x.ds === s!.id && x.kind !== 'console') closeTab(x.id)
-              await call('ds.delete', { id: s!.id })
-            }
-          }
-        }
+        { label: t('移除…', 'Remove…'), icon: 'trash', danger: true, run: () => removeSources([s!]) }
       ]
     const common: MenuItem[] = [
       { label: t('重新整理', 'Refresh'), icon: 'refresh', run: () => refresh(n) },
@@ -998,7 +1018,7 @@ export function Explorer() {
       const l = beside(n),
         after = e.key === 'ArrowDown',
         to = l[l.indexOf(n) + (after ? 1 : -1)]
-      if (to) void place(n, to, after).catch(failed)
+      if (to) void moveRows({ ids: [n.ds!.id], near: { id: to.ds!.id, after } }).catch(failed)
     } else if (e.key === 'ArrowDown') move(i + 1)
     else if (e.key === 'ArrowUp') move(i < 0 ? 0 : i - 1)
     else if (e.key === 'Home') move(0)
@@ -1024,7 +1044,9 @@ export function Explorer() {
   }
   const chosen = nodes[i],
     source = chosen?.type === 'source' ? chosen : undefined,
-    linked = !!source && live.includes(source.ds!.id),
+    // The project in view is picked by its name above the list.
+    row: Row | undefined = sel === HEAD ? { key: HEAD, members: list } : chosen?.row,
+    linked = !!row && allLive(row.members, live),
     pickedDs = chosen?.ds ?? (list.length === 1 ? list[0] : undefined)
   const seek = () => {
       if (pickedDs) void findDialog(pickedDs, chosen?.catalog)
@@ -1061,7 +1083,7 @@ export function Explorer() {
   return (
     <>
       <div class="bar">
-        <Btn icon="plus" title={t('新增資料來源', 'New data source')} onClick={() => sourceDialog()} />
+        <Btn icon="plus" title={t('新增資料來源', 'New data source')} onClick={() => add().catch(failed)} />
         <Btn
           icon="term"
           title={t('新增主控台', 'New console')}
@@ -1071,10 +1093,12 @@ export function Explorer() {
         <Btn
           icon={linked ? 'unplug' : 'plug'}
           title={linked ? t('中斷連線', 'Disconnect') : t('連線', 'Connect')}
-          disabled={!source || loading.has(source.key)}
-          onClick={() => (linked ? void disconnect(source!).catch(failed) : connect(source!))}
+          disabled={!row?.members.length || loading.has(row.key)}
+          onClick={() =>
+            linked ? void disconnect(row!.members).catch(failed) : source ? connect(source) : void connectRow(row!).catch(failed)
+          }
         />
-        <Btn icon="gear" title={t('設定', 'Properties')} disabled={!source} onClick={() => void edit(source!).catch(failed)} />
+        <Btn icon="gear" title={t('設定', 'Properties')} onClick={() => void edit(row?.members[0] ?? chosen?.ds).catch(failed)} />
         <Btn icon="refresh" title={t('重新整理', 'Refresh')} disabled={!chosen?.ds} onClick={() => chosen && refresh(chosen)} />
         <span class="sp" />
         {mode === 'panel' && (
@@ -1103,10 +1127,20 @@ export function Explorer() {
         <Btn icon="more" title={t('更多', 'More')} onClick={(e) => openMenu(e, tools, e.currentTarget)} />
       </div>
       {at && (
-        <div class="proj" title={at.name}>
-          <Icon n="schema" />
+        <button
+          type="button"
+          class={`proj ${sel === HEAD ? 'on' : ''}`}
+          title={at.name}
+          onClick={() => setSel(HEAD)}
+          onContextMenu={(e) => {
+            setSel(HEAD)
+            openMenu(e, folderMenu({ key: HEAD, members: list }))
+          }}
+        >
+          {loading.has(HEAD) ? <Spin /> : <Icon n="schema" />}
           <span>{at.name}</span>
-        </div>
+          {allLive(list, live) && <span class="live" title={t('已連線', 'Connected')} />}
+        </button>
       )}
       {list.length > 0 && (
         <div class="filter">
@@ -1135,7 +1169,7 @@ export function Explorer() {
             {others ? t('這個專案還沒有資料來源', 'This project has no data sources yet') : t('還沒有資料來源', 'No data sources yet')}
           </h3>
           <p>{t('新增一個連線，就能瀏覽資料表、執行查詢與編輯資料。', 'Add a connection to browse tables, run queries and edit data.')}</p>
-          <Btn kind="go" icon="plus" label={t('新增資料來源', 'New data source')} onClick={() => sourceDialog()} />
+          <Btn kind="go" icon="plus" label={t('新增資料來源', 'New data source')} onClick={() => add().catch(failed)} />
           <Btn label={t('從 .env 匯入…', 'Import from .env…')} onClick={() => detectDialog()} />
           {others > 0 && <Btn label={t('加入其他專案的連線…', 'Add from another project…')} onClick={() => othersDialog()} />}
         </div>
@@ -1157,29 +1191,8 @@ export function Explorer() {
                 aria-level={n.depth + 1}
                 aria-selected={n.key === sel}
                 aria-expanded={n.leaf ? undefined : open.has(n.key)}
-                class={`node ${n.key === sel ? 'on' : ''} ${drag?.to?.key === n.key ? (drag.after ? 'after' : 'before') : ''}`}
-                draggable={n.type === 'source'}
-                onDragStart={(e) => {
-                  e.dataTransfer!.effectAllowed = 'move'
-                  e.dataTransfer!.setData('text/plain', n.name)
-                  setDrag({ n })
-                }}
-                onDragEnd={() => setDrag(undefined)}
-                onDragOver={(e) => {
-                  if (!drag) return
-                  if (drag.n.key === n.key || !beside(drag.n).includes(n)) {
-                    if (drag.to) setDrag({ n: drag.n })
-                    return
-                  }
-                  e.preventDefault()
-                  const after = e.clientY - e.currentTarget.getBoundingClientRect().top > ROW / 2
-                  if (drag.to?.key !== n.key || drag.after !== after) setDrag({ n: drag.n, to: n, after })
-                }}
-                onDrop={(e) => {
-                  e.preventDefault()
-                  if (drag?.to) void place(drag.n, drag.to, !!drag.after).catch(failed)
-                  setDrag(undefined)
-                }}
+                class={`node ${n.key === sel ? 'on' : ''}`}
+                {...drag(n.row)}
                 style={{ top: (r0 + k) * ROW, paddingLeft: 4 + n.depth * 13 }}
                 title={`${n.name}${n.note ? `\n${n.note}` : ''}`}
                 onClick={(e) => {
@@ -1217,7 +1230,7 @@ export function Explorer() {
                   n.icon && <Icon n={n.icon} {...(n.color ? { c: n.color } : n.bad ? { c: 'var(--bad)' } : {})} />
                 )}
                 <span class={`nm ${n.bad ? 'bad-t' : n.type === 'message' ? 'dim' : ''}`}>{n.name}</span>
-                {n.type === 'source' && live.includes(n.ds!.id) && <span class="live" title={t('已連線', 'Connected')} />}
+                {n.row && allLive(n.row.members, live) && <span class="live" title={t('已連線', 'Connected')} />}
                 <span class="nt">{n.note}</span>
               </div>
             ))}

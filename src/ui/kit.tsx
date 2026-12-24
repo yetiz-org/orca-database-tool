@@ -82,11 +82,20 @@ export function Btn({
 export const Spin = () => <span class="spin" role="status" aria-label={t('載入中', 'Loading')} />
 
 // ---- dialogs: alert(), confirm() and prompt() do nothing in plugin frames --
-type Dialog = { id: number; render: (close: (v?: unknown) => void) => ComponentChildren; resolve: (v: any) => void }
+type Dialog = {
+  id: number
+  leave: (() => Promise<boolean>) | undefined
+  render: (close: (v?: unknown) => void) => ComponentChildren
+  resolve: (v: any) => void
+}
 const dialogs = new Cell_<Dialog[]>([])
 let next = 0
-export function openDialog<T>(render: (close: (v?: T) => void) => ComponentChildren): Promise<T | undefined> {
-  return new Promise((resolve) => dialogs.update((l) => [...l, { id: ++next, render: render as Dialog['render'], resolve }]))
+/** `leave`: asked before Esc closes it. */
+export function openDialog<T>(
+  render: (close: (v?: T) => void) => ComponentChildren,
+  leave?: () => Promise<boolean>
+): Promise<T | undefined> {
+  return new Promise((resolve) => dialogs.update((l) => [...l, { id: ++next, leave, render: render as Dialog['render'], resolve }]))
 }
 export function Dialogs() {
   const list = useCell(dialogs)
@@ -129,14 +138,15 @@ function DialogFrame({ d }: { d: Dialog }) {
       onKeyDown={(e) => {
         if (e.key === 'Escape' && !e.defaultPrevented) {
           e.stopPropagation()
-          close()
+          if (d.leave) void d.leave().then((ok) => ok && close())
+          else close()
         }
         // Shortcuts of the view behind stay out of reach.
         else e.stopPropagation()
         if (e.key === 'Tab') {
           const f = [
             ...ref.current!.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select, textarea, [tabindex="0"]')
-          ]
+          ].filter((x) => x.getClientRects().length)
           const i = f.indexOf(document.activeElement as HTMLElement)
           if (e.shiftKey ? i <= 0 : i === f.length - 1) {
             e.preventDefault()

@@ -335,7 +335,7 @@ describe('each project has its own connections', { concurrency: false }, () => {
     await add('按鈕')
     await node('按鈕').click()
     await node('public').click()
-    assert.deepEqual([await button('連線').isDisabled(), await button('設定').isDisabled()], [true, true], 'only with a connection picked')
+    assert.equal(await button('連線').isDisabled(), true, 'only with a connection picked')
     await node('按鈕').click()
     await button('中斷連線').click()
     await button('連線').waitFor()

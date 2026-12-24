@@ -247,14 +247,26 @@ export class Service {
       this.host.post('sources', {})
       return s
     },
-    /** Puts a data source right before or after another one in the list. */
-    'ds.place': async (p: { id: string; to: string; after: boolean }) => {
-      const s = this.source(p.id),
-        l = this.sources.filter((x) => x !== s),
-        i = l.findIndex((x) => x.id === p.to)
-      if (i < 0) return
-      l.splice(i + (p.after ? 1 : 0), 0, s)
-      this.sources = l
+    /** Puts data sources in a group (none for ''), from one project into another or into all of them (null), and beside another one in the list. */
+    'ds.move': async (p: {
+      ids: string[]
+      folder?: string
+      project?: { from?: string; to: Project | null }
+      near?: { id: string; after: boolean }
+    }) => {
+      const moved = p.ids.map((id) => {
+        const { folder, projects, ...s } = this.source(id),
+          group = p.folder ?? folder,
+          { from, to } = p.project ?? {},
+          l = !p.project ? projects : to ? [...(projects ?? []).filter((x) => x.key !== from && x.key !== to.key), to] : undefined
+        return { ...s, ...(group ? { folder: group } : {}), ...(l?.length ? { projects: l } : {}) }
+      })
+      const by = new Map(moved.map((s) => [s.id, s]))
+      if (p.near && !by.has(p.near.id)) {
+        const rest = this.sources.filter((s) => !by.has(s.id)),
+          i = rest.findIndex((s) => s.id === p.near!.id)
+        this.sources = i < 0 ? this.sources.map((s) => by.get(s.id) ?? s) : rest.toSpliced(i + (p.near.after ? 1 : 0), 0, ...moved)
+      } else this.sources = this.sources.map((s) => by.get(s.id) ?? s)
       await this.saveSources()
       this.host.post('sources', {})
     },

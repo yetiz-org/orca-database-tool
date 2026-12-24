@@ -244,6 +244,33 @@ test('sources belong to projects', async () => {
     assert.ok(!('projects' in (h.host.data.get('dataSources') as any[])[0]))
     assert.ok(!('projects' in (await h.m['ds.save']({ source: { ...s, id: 'none', projects: [] } })).source))
     await assert.rejects(h.m['ds.assign']({ id: 'nope', projects: [] }), /no longer exists/)
+    // Moved: the copy and two more, among each other, into a group and between projects.
+    for (const id of ['x', 'y']) await h.m['ds.save']({ source: { ...s, id, name: id, projects: [a] } })
+    const [one, copy] = (await h.m.hello()).sources.map((x) => x.id) as [string, string],
+      list = async () => (await h.m.hello()).sources.map((x) => [x.id, x.folder, x.projects?.map((q) => q.key).join()])
+    await h.m['ds.delete']({ id: 'none' })
+    await h.m['ds.move']({ ids: ['y', 'x'], folder: 'G', near: { id: one, after: false } })
+    assert.deepEqual(await list(), [
+      ['y', 'G', 'a'],
+      ['x', 'G', 'a'],
+      [one, undefined, undefined],
+      [copy, undefined, 'b']
+    ])
+    await h.m['ds.move']({ ids: ['y'], project: { from: 'a', to: b }, near: { id: copy, after: true } })
+    await h.m['ds.move']({ ids: ['x'], project: { to: b } })
+    await h.m['ds.move']({ ids: [copy], folder: 'G', project: { from: 'b', to: null } })
+    assert.deepEqual(await list(), [
+      ['x', 'G', 'a,b'],
+      [one, undefined, undefined],
+      [copy, 'G', undefined],
+      ['y', 'G', 'b']
+    ])
+    await h.m['ds.move']({ ids: ['x', 'y'], folder: '' })
+    assert.deepEqual(
+      (await list()).map((x) => x[1]),
+      [undefined, undefined, 'G', undefined]
+    )
+    await assert.rejects(h.m['ds.move']({ ids: ['nope'], folder: 'G' }), /no longer exists/)
     // What version 0.1.0 saved.
     const { projects: _, ...old } = s
     await h.host.storage.set('dataSources', [
