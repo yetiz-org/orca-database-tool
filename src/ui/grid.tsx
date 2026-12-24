@@ -1,0 +1,499 @@
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks'
+import { formatRows } from '../shared/formats.ts'
+import type { Cell, Column, DbKind, ExportFormat, ObjRef } from '../shared/types.ts'
+import { copyText } from './api.ts'
+import { t } from './i18n.ts'
+import { Icon, type MenuItem, drag, mac, mod, openMenu } from './kit.tsx'
+import { failed, toast } from './store.ts'
+
+export interface Range {
+  r0: number
+  c0: number
+  r1: number
+  c1: number
+  /** Focused corner. */ r: number
+  c: number
+}
+interface GridProps {
+  columns: Column[]
+  count: number
+  row: (r: number) => Cell[] | undefined
+  /** Rows now on screen, so missing ones can be fetched. */
+  onView?: (from: number, to: number) => void
+  rowClass?: (r: number) => string
+  cellClass?: (r: number, c: number) => string
+  rowNumber?: (r: number) => string
+  hidden?: Set<string>
+  sort?: { column: string; desc: boolean }[]
+  onSort?: (column: string, add: boolean) => void
+  keyColumns?: string[]
+  editable?: (r: number, c: number) => boolean
+  onEdit?: (cells: { r: number; c: number }[], value: Cell) => void
+  onPaste?: (at: Range, rows: string[][]) => void
+  onOpen?: (r: number, c: number) => void
+  menu?: (sel: Range) => MenuItem[]
+  onSelect?: (sel: Range | null) => void
+  /** Full text of a shortened cell. */
+  full?: (r: number, c: number) => Promise<Cell>
+  /** Where copied SQL should point. */
+  sql?: { kind: DbKind; ref: ObjRef; key: string[] }
+  find?: string
+}
+
+const ROW = 24,
+  HEAD = 27,
+  MAX_PX = 8_000_000
+const show = (c: Cell): string => (c === null ? 'NULL' : typeof c === 'string' ? c.slice(0, 400).replace(/\r?\n/g, '↵') : String(c))
+
+export function Grid(p: GridProps) {
+  const box = useRef<HTMLDivElement>(null)
+  const [port, setPort] = useState({ top: 0, left: 0, w: 600, h: 300 })
+  const [widths, setWidths] = useState<Record<string, number>>({})
+  const [sel, setSel] = useState<Range | null>(null)
+  const [edit, setEdit] = useState<{ r: number; c: number; text: string } | null>(null)
+  const select = (s: Range | null) => {
+    setSel(s)
+    p.onSelect?.(s)
+  }
+
+  const cols = useMemo(
+    () => p.columns.map((col, i) => ({ col, i, id: `${i}:${col.name}` })).filter((x) => !p.hidden?.has(x.col.name)),
+    [p.columns, p.hidden]
+  )
+  const first = p.count > 0 ? p.row(0) : undefined
+  const auto = useMemo(
+    () =>
+      cols.map(({ col, i }) => {
+        let n = col.name.length + Math.min(col.type.length, 12) * 0.8 + 4
+        for (let r = 0; r < Math.min(p.count, 60); r++) {
+          const v = p.row(r)?.[i]
+          if (v !== undefined)
+            n = Math.max(
+              n,
+              [...show(v)].reduce((a, ch) => a + (ch > '\u2e7f' ? 1.8 : 1), 0)
+            )
+        }
+        return Math.round(Math.min(380, Math.max(56, n * 7.3 + 16)))
+      }),
+    [cols, !!first]
+  )
+  const layout = useMemo(() => {
+    let x = 0
+    return cols.map((c, i) => {
+      const w = widths[c.id] ?? auto[i]!
+      const at = { ...c, x, w }
+      x += w
+      return at
+    })
+  }, [cols, auto, widths])
+  const num = Math.max(38, String(p.count).length * 7.5 + 18),
+    total = (layout.at(-1)?.x ?? 0) + (layout.at(-1)?.w ?? 0)
+  // Browsers stop placing elements past a certain height, so a very long grid scrolls in proportion.
+  const real = p.count * ROW,
+    tall = Math.min(real, MAX_PX),
+    scale = real > tall ? (real - port.h + HEAD) / (tall - port.h + HEAD) : 1
+  const topPx = port.top * scale,
+    r0 = Math.max(0, Math.floor(topPx / ROW) - 4),
+    r1 = Math.min(p.count, Math.ceil((topPx + port.h) / ROW) + 4)
+  const shift = port.top - topPx
+  const seen = layout.filter((c) => c.x + c.w >= port.left - 200 && c.x <= port.left + port.w + 200)
+
+  useLayoutEffect(() => {
+    const el = box.current!,
+      read = () => setPort({ top: el.scrollTop, left: el.scrollLeft, w: el.clientWidth, h: el.clientHeight })
+    read()
+    const o = new ResizeObserver(read)
+    o.observe(el)
+    return () => o.disconnect()
+  }, [])
+  useEffect(() => {
+    p.onView?.(r0, r1)
+  }, [r0, r1, p.count, p.row])
+  useEffect(() => {
+    select(null)
+    setEdit(null)
+  }, [p.columns])
+
+  const reveal = (r: number, c: number) => {
+    const el = box.current!,
+      l = layout.find((x) => x.i === c)
+    const y = r * ROW
+    if (y < topPx) el.scrollTop = y / scale
+    else if (y + ROW > topPx + port.h - HEAD - 12) el.scrollTop = (y + ROW - port.h + HEAD + 12) / scale
+    if (l) {
+      if (l.x < port.left) el.scrollLeft = l.x
+      else if (l.x + l.w > port.left + port.w - num) el.scrollLeft = l.x + l.w - port.w + num
+    }
+  }
+  const inSel = (r: number, c: number) => !!sel && r >= sel.r0 && r <= sel.r1 && c >= sel.c0 && c <= sel.c1
+  /** Column positions, as shown: hidden columns are never part of a selection. */
+  const pos = (i: number) => layout.findIndex((x) => x.i === i)
+  const cellsOf = (s: Range) => {
+    const out: { r: number; c: number }[] = []
+    for (let r = s.r0; r <= s.r1; r++) for (const x of layout) if (x.i >= s.c0 && x.i <= s.c1) out.push({ r, c: x.i })
+    return out
+  }
+  const pick = (r: number, c: number, extend: boolean) => {
+    const a = extend && sel ? { r: sel.r === sel.r0 ? sel.r1 : sel.r0, c: sel.c === sel.c0 ? sel.c1 : sel.c0 } : { r, c }
+    select({ r0: Math.min(a.r, r), r1: Math.max(a.r, r), c0: Math.min(a.c, c), c1: Math.max(a.c, c), r, c })
+    reveal(r, c)
+  }
+
+  const gather = async (s: Range, whole: boolean): Promise<{ columns: Column[]; rows: Cell[][] }> => {
+    const cs = layout.filter((x) => whole || (x.i >= s.c0 && x.i <= s.c1)),
+      rows: Cell[][] = []
+    for (let r = s.r0; r <= s.r1; r++) {
+      const row = p.row(r)
+      if (!row) throw new Error(t('部分資料列尚未載入，請先捲動到該處', 'Some rows are not loaded yet; scroll to them first'))
+      rows.push(await Promise.all(cs.map((x) => p.full?.(r, x.i) ?? row[x.i]!)))
+    }
+    return { columns: cs.map((x) => x.col), rows }
+  }
+  const copy = async (format: ExportFormat | 'text' | 'where', range: Range | null = sel) => {
+    if (!range) return
+    try {
+      let text: string
+      // Shortened cells need a fetch, and the browser forgets the click by then; so take what is there first.
+      const wholeRows = format === 'sql-insert' || format === 'sql-update'
+      const g = await gather(range, wholeRows)
+      if (format === 'text')
+        text =
+          g.rows.length === 1 && g.columns.length === 1
+            ? g.rows[0]![0] === null
+              ? ''
+              : String(g.rows[0]![0])
+            : formatRows({ format: 'tsv', columns: g.columns, header: false }, g.rows)
+      else if (format === 'where') {
+        const { literal, prettyId } = await import('../shared/dialects.ts')
+        const k = p.sql?.kind ?? 'postgres'
+        text = g.columns
+          .map((c, i) => {
+            const v = [...new Set(g.rows.map((r) => r[i]!))]
+            const l = v.filter((x) => x !== null).map((x) => literal(k, x, c.type, c.kind))
+            const q = prettyId(k, c.name)
+            return [
+              l.length === 1 ? `${q} = ${l[0]}` : l.length ? `${q} IN (${l.join(', ')})` : '',
+              (v as Cell[]).includes(null) ? `${q} IS NULL` : ''
+            ]
+              .filter(Boolean)
+              .join(' OR ')
+          })
+          .map((x, _i, a) => (a.length > 1 ? `(${x})` : x))
+          .join(' AND ')
+      } else
+        text = formatRows(
+          {
+            format: format as Exclude<ExportFormat, 'xlsx'>,
+            columns: g.columns,
+            sql: p.sql ?? { kind: 'postgres', ref: { name: 'result', kind: 'table' } }
+          },
+          g.rows
+        )
+      if (copyText(text)) toast(t(`已複製 ${g.rows.length} 列`, `Copied ${g.rows.length} row(s)`))
+      else toast(t('無法複製，請再按一次', 'Could not copy; try again'), 'warn')
+    } catch (e) {
+      failed(e)
+    }
+  }
+  const begin = (r: number, c: number, text?: string) => {
+    if (!p.editable?.(r, c)) {
+      p.onOpen?.(r, c)
+      return
+    }
+    const have = p.row(r)?.[c]
+    const start = (v: Cell | undefined) => setEdit({ r, c, text: text ?? (v === null || v === undefined ? '' : String(v)) })
+    if (text === undefined && p.full) p.full(r, c).then(start, failed)
+    else start(have)
+  }
+  const finish = (save: boolean, dr = 0, dc = 0) => {
+    if (!edit) return
+    const { r, c, text } = edit,
+      old = p.row(r)?.[c]
+    setEdit(null)
+    // Leaving a NULL cell untouched must not turn it into an empty string.
+    if (save && !(old === null && text === '') && text !== String(old ?? '')) p.onEdit?.([{ r, c }], text)
+    box.current?.focus()
+    if (dr || dc) {
+      const i = pos(c) + dc
+      pick(Math.max(0, Math.min(p.count - 1, r + dr)), layout[Math.max(0, Math.min(layout.length - 1, i))]!.i, false)
+    }
+  }
+  const items = (at: Range | null = sel): MenuItem[] => [
+    ...(p.menu && at ? p.menu(at) : []),
+    null,
+    { label: t('複製', 'Copy'), icon: 'copy', key: `${mod}C`, run: () => copy('text', at) },
+    { label: t('複製為 CSV（含標題）', 'Copy as CSV with header'), run: () => copy('csv', at) },
+    { label: t('複製為 JSON', 'Copy as JSON'), run: () => copy('json', at) },
+    { label: t('複製為 Markdown', 'Copy as Markdown'), run: () => copy('markdown', at) },
+    { label: t('複製為 INSERT', 'Copy as INSERT'), run: () => copy('sql-insert', at) },
+    { label: t('複製為 UPDATE', 'Copy as UPDATE'), run: () => copy('sql-update', at), disabled: !p.sql?.key.length },
+    { label: t('複製為 WHERE 條件', 'Copy as WHERE condition'), run: () => copy('where', at) }
+  ]
+  /** The menu acts on the cell under the pointer, inside a selection or not; `at` says so before it has rendered. */
+  const menuFor = (r: number, c: number) => items(inSel(r, c) ? { ...sel!, r, c } : { r0: r, r1: r, c0: c, c1: c, r, c })
+  const onKey = (e: KeyboardEvent) => {
+    if (edit || !p.count || !layout.length) return
+    const s = sel ?? { r: 0, c: layout[0]!.i, r0: 0, r1: 0, c0: 0, c1: 0 },
+      m = mac ? e.metaKey : e.ctrlKey,
+      i = pos(s.c),
+      go = (r: number, k: number) =>
+        pick(Math.max(0, Math.min(p.count - 1, r)), layout[Math.max(0, Math.min(layout.length - 1, k))]!.i, e.shiftKey && e.key !== 'Tab'),
+      page = Math.max(1, Math.floor(port.h / ROW) - 2)
+    switch (e.key) {
+      case 'ArrowDown':
+        go(m ? p.count - 1 : s.r + 1, i)
+        break
+      case 'ArrowUp':
+        go(m ? 0 : s.r - 1, i)
+        break
+      case 'ArrowLeft':
+        go(s.r, m ? 0 : i - 1)
+        break
+      case 'ArrowRight':
+        go(s.r, m ? layout.length - 1 : i + 1)
+        break
+      case 'PageDown':
+        go(s.r + page, i)
+        break
+      case 'PageUp':
+        go(s.r - page, i)
+        break
+      case 'Home':
+        go(m ? 0 : s.r, 0)
+        break
+      case 'End':
+        go(m ? p.count - 1 : s.r, layout.length - 1)
+        break
+      case 'Enter':
+      case 'F2':
+        if (sel) begin(s.r, s.c)
+        break
+      case 'Escape':
+        select(null)
+        break
+      case 'Delete':
+      case 'Backspace': {
+        if (!sel || !p.onEdit) return
+        const c = cellsOf(sel).filter((x) => p.editable?.(x.r, x.c))
+        if (c.length) p.onEdit(c, null)
+        break
+      }
+      case 'ContextMenu': {
+        const l = layout[i]!
+        openMenu(
+          {
+            clientX: box.current!.getBoundingClientRect().left + num + l.x - port.left,
+            clientY: box.current!.getBoundingClientRect().top + HEAD + s.r * ROW - topPx + ROW,
+            preventDefault() {}
+          },
+          items()
+        )
+        break
+      }
+      default:
+        if (m && e.key.toLowerCase() === 'a') select({ r0: 0, r1: p.count - 1, c0: layout[0]!.i, c1: layout.at(-1)!.i, r: s.r, c: s.c })
+        else if (m && e.key.toLowerCase() === 'c') void copy('text')
+        else if (sel && !m && !e.altKey && e.key.length === 1 && p.editable?.(s.r, s.c)) begin(s.r, s.c, e.key)
+        else return
+    }
+    e.preventDefault()
+  }
+  const needle = p.find?.toLowerCase()
+  const ed = edit && layout.find((x) => x.i === edit.c)
+  return (
+    <div
+      class="grid"
+      role="grid"
+      aria-rowcount={p.count}
+      aria-colcount={layout.length}
+      tabIndex={0}
+      ref={box}
+      onScroll={(e) => setPort((o) => ({ ...o, top: e.currentTarget.scrollTop, left: e.currentTarget.scrollLeft }))}
+      onKeyDown={onKey}
+      onPaste={(e) => {
+        if (edit || !sel || !p.onPaste) return
+        const text = e.clipboardData?.getData('text/plain')
+        if (!text) return
+        e.preventDefault()
+        p.onPaste(
+          sel,
+          text
+            .replace(/\r?\n$/, '')
+            .split(/\r?\n/)
+            .map((l) => l.split('\t'))
+        )
+      }}
+    >
+      <div style={{ width: total + num, height: tall + HEAD, position: 'relative' }}>
+        <div class="head" style={{ width: total + num }} role="row">
+          <div
+            class="rn"
+            style={{ width: num, cursor: 'default' }}
+            onClick={() =>
+              p.count && layout.length && select({ r0: 0, r1: p.count - 1, c0: layout[0]!.i, c1: layout.at(-1)!.i, r: 0, c: layout[0]!.i })
+            }
+          />
+          {seen.map(({ col, x, w, i, id }) => {
+            const s = p.sort?.findIndex((y) => y.column === col.name) ?? -1
+            return (
+              <div
+                key={id}
+                role="columnheader"
+                class="hc"
+                style={{ left: num + x, width: w }}
+                title={`${col.name}\n${col.type}`}
+                onClick={(e) => {
+                  if ((e.target as HTMLElement).className === 'rs') return
+                  if (p.onSort) p.onSort(col.name, e.shiftKey)
+                  else if (p.count) select({ r0: 0, r1: p.count - 1, c0: i, c1: i, r: 0, c: i })
+                }}
+              >
+                {p.keyColumns?.includes(col.name) && <Icon n="key" c="var(--key)" />}
+                <span>{col.name}</span>
+                <span class="ty">{col.type}</span>
+                {s >= 0 && (
+                  <span>
+                    {p.sort![s]!.desc ? '↓' : '↑'}
+                    {p.sort!.length > 1 ? s + 1 : ''}
+                  </span>
+                )}
+                <div
+                  class="rs"
+                  onPointerDown={(e) => {
+                    const w0 = w
+                    drag(e, (dx) => setWidths((o) => ({ ...o, [id]: Math.max(36, w0 + dx) })))
+                  }}
+                  onDblClick={() =>
+                    setWidths((o) => {
+                      const n = { ...o }
+                      delete n[id]
+                      return n
+                    })
+                  }
+                />
+              </div>
+            )
+          })}
+        </div>
+        {Array.from({ length: Math.max(0, r1 - r0) }, (_, k) => r0 + k).map((r) => {
+          const row = p.row(r)
+          return (
+            <div
+              key={r}
+              role="row"
+              aria-rowindex={r + 1}
+              class={`r ${p.rowClass?.(r) ?? ''}`}
+              style={{ top: HEAD + r * ROW + shift, width: total + num }}
+            >
+              <div
+                class="rn"
+                style={{ width: num }}
+                onPointerDown={(e) => {
+                  if (layout.length) {
+                    const s = { r0: r, r1: r, c0: layout[0]!.i, c1: layout.at(-1)!.i, r, c: layout[0]!.i }
+                    select(e.shiftKey && sel ? { ...s, r0: Math.min(sel.r0, r), r1: Math.max(sel.r1, r) } : s)
+                  }
+                }}
+                onContextMenu={(e) => openMenu(e, items())}
+              >
+                {p.rowNumber?.(r) ?? r + 1}
+              </div>
+              {seen.map(({ col, i, x, w }) => {
+                const v = row?.[i]
+                return (
+                  <div
+                    key={i}
+                    role="gridcell"
+                    class={`c ${col.kind === 'number' ? 'num' : ''} ${inSel(r, i) ? 's' : ''} ${sel?.r === r && sel.c === i ? 'f' : ''} ${p.cellClass?.(r, i) ?? ''} ${needle && v !== undefined && v !== null && String(v).toLowerCase().includes(needle) ? 'hit' : ''}`}
+                    style={{ left: num + x, width: w }}
+                    onPointerDown={(e) => {
+                      if (e.button === 0) {
+                        if (edit) finish(true)
+                        pick(r, i, e.shiftKey)
+                      } else if (!inSel(r, i)) pick(r, i, false)
+                    }}
+                    onPointerEnter={(e) => {
+                      if (e.buttons === 1 && sel && !edit) pick(r, i, true)
+                    }}
+                    onDblClick={() => begin(r, i)}
+                    onContextMenu={(e) => {
+                      if (!inSel(r, i)) pick(r, i, false)
+                      openMenu(e, menuFor(r, i))
+                    }}
+                  >
+                    {v === undefined ? <span class="null">…</span> : v === null ? <span class="null">NULL</span> : <span>{show(v)}</span>}
+                  </div>
+                )
+              })}
+            </div>
+          )
+        })}
+        {edit && ed && (
+          <textarea
+            class="ed"
+            autofocus
+            value={edit.text}
+            ref={(el) => {
+              if (el && document.activeElement !== el) {
+                el.focus()
+                el.setSelectionRange(el.value.length, el.value.length)
+              }
+            }}
+            style={{
+              left: num + ed.x,
+              top: HEAD + edit.r * ROW + shift,
+              width: Math.max(ed.w, 160),
+              height: edit.text.includes('\n') || edit.text.length > 60 ? 96 : ROW + 1,
+              lineHeight: edit.text.includes('\n') || edit.text.length > 60 ? '18px' : '20px'
+            }}
+            onInput={(e) => setEdit({ ...edit, text: e.currentTarget.value })}
+            onBlur={() => finish(true)}
+            onKeyDown={(e) => {
+              e.stopPropagation()
+              if (e.isComposing) return
+              if (e.key === 'Enter' && !e.shiftKey && !e.altKey) {
+                e.preventDefault()
+                finish(true, 1)
+              } else if (e.key === 'Tab') {
+                e.preventDefault()
+                finish(true, 0, e.shiftKey ? -1 : 1)
+              } else if (e.key === 'Escape') {
+                e.preventDefault()
+                setEdit(null)
+                box.current?.focus()
+              }
+            }}
+          />
+        )}
+      </div>
+    </div>
+  )
+}
+
+/** Sum, average and count of the selected cells. */
+export function summarize(p: Pick<GridProps, 'row' | 'columns'>, s: Range | null): string {
+  if (!s || (s.r0 === s.r1 && s.c0 === s.c1)) return ''
+  let n = 0,
+    k = 0,
+    sum = 0,
+    min = Infinity,
+    max = -Infinity
+  for (let r = s.r0; r <= Math.min(s.r1, s.r0 + 20000); r++) {
+    const row = p.row(r)
+    if (row)
+      for (let c = s.c0; c <= s.c1; c++) {
+        const v = row[c]
+        if (v === null || v === undefined) continue
+        n++
+        const x = p.columns[c]?.kind === 'number' ? Number(v) : NaN
+        if (Number.isFinite(x)) {
+          k++
+          sum += x
+          min = Math.min(min, x)
+          max = Math.max(max, x)
+        }
+      }
+  }
+  const f = (x: number) => String(Number(x.toPrecision(12)))
+  return `${t('計數', 'Count')} ${n}${k ? ` · ${t('總和', 'Sum')} ${f(sum)} · ${t('平均', 'Avg')} ${f(sum / k)} · ${t('最小', 'Min')} ${f(min)} · ${t('最大', 'Max')} ${f(max)}` : ''}`
+}

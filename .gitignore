@@ -1,0 +1,26 @@
+# Local workspaces and work records
+.worktrees
+.sessions
+.claude/
+.orca/
+.orca-preparing
+tmp/
+
+# Workbench files the plugin creates in a workspace (they hold SQL drafts)
+.orca-db/
+
+# Dependencies and test caches; dist is what Orca loads, so it is committed
+node_modules/
+
+# Secrets and local settings
+.env
+.env.*
+!.env.example
+
+# OS, editor and sync-tool files
+.DS_Store
+*.log
+*.swp
+*.sync-conflict-*
+.stfolder
+.stversions

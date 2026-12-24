@@ -1,0 +1,404 @@
+import { createHash } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
+import { DIALECTS } from '../shared/dialects.ts'
+import { classify } from '../shared/split.ts'
+import { MASK, type DataSource, type Secrets, type TxMode } from '../shared/types.ts'
+import { DbError, type ConnectConfig, type Connection, type Driver, within } from './drivers/base.ts'
+import { loadDriver } from './drivers/index.ts'
+import { type HostKeys, type Tunnel, expand, openTunnel } from './tunnel.ts'
+
+const CONNECT_TIMEOUT = 15000
+const IDLE_MS = 10 * 60_000
+
+function fullOptions(source: DataSource, secrets: Secrets): Record<string, string> {
+  const own = secrets.options ? (JSON.parse(secrets.options) as Record<string, string>) : {}
+  return Object.fromEntries(
+    Object.entries(source.options ?? {}).map(([k, v]) => {
+      if (v !== MASK) return [k, v]
+      if (own[k] === undefined) throw new DbError(`Enter the option ${k} again in the data source settings`)
+      return [k, own[k]!]
+    })
+  )
+}
+
+/** Data sources an SSH tunnel makes no sense for: a file, and a web service of AWS. */
+const NO_TUNNEL = ['sqlite', 'dynamodb']
+/** The server named in a JDBC URL: every driver has its own way to write it, but nearly all have host:port. */
+const JDBC_HOST = /(\/\/|@|:)([A-Za-z0-9_.-]+|\[[0-9A-Fa-f:]+\]):(\d{2,5})(?=[/;?:,&]|$)/
+
+interface Opened {
+  conn: Connection
+  driver: Driver
+  release: () => void
+}
+
+/** Makes one connection from a data source, through its tunnel when it has one. */
+export async function openConnection(source: DataSource, secrets: Secrets, catalog: string | undefined, tunnels: Tunnels): Promise<Opened> {
+  const d = DIALECTS[source.kind],
+    driver = await loadDriver(source.kind)
+  let host = source.host || 'localhost',
+    port = source.port || d.port || 0,
+    release = () => {},
+    refused = (): string | undefined => undefined
+  const via = source.ssh?.enabled && !NO_TUNNEL.includes(source.kind)
+  const inUrl = via && source.kind === 'jdbc' ? JDBC_HOST.exec(source.jdbc?.url ?? '') : undefined
+  if (inUrl === null) throw new DbError('To use an SSH tunnel, write the host and the port in the JDBC URL')
+  if (inUrl) {
+    host = inUrl[2]!.replace(/^\[|\]$/g, '')
+    port = Number(inUrl[3])
+  }
+  if (via && source.options?.['connectString'])
+    throw new DbError('An SSH tunnel cannot be used with the option connectString; fill in host, port and service')
+  const where = `${host.split(',')[0]!.trim()}:${port}`
+  if (via) {
+    const t = await tunnels.get(source, secrets, { host: host.split(',')[0]!.trim(), port })
+    refused = () => {
+      const why = t.refused()
+      return why && `The SSH host cannot reach the database at ${where}: ${why}`
+    }
+    host = '127.0.0.1'
+    port = t.port
+    release = t.release
+  }
+  const mode = source.ssl?.mode ?? 'disable'
+  const pem = async (p?: string) => (p ? await readFile(expand(p), 'utf8') : undefined)
+  try {
+    const [ca, cert, key] = await Promise.all([pem(source.ssl?.ca), pem(source.ssl?.cert), pem(source.ssl?.key)])
+    const servername = (source.host || 'localhost').split(',')[0]!
+    const config: ConnectConfig = {
+      source: inUrl
+        ? {
+            ...source,
+            jdbc: { ...source.jdbc!, url: source.jdbc!.url.replace(JDBC_HOST, (_, before: string) => `${before}127.0.0.1:${port}`) }
+          }
+        : source,
+      host,
+      port,
+      options: fullOptions(source, secrets),
+      tunneled: !!via,
+      timeoutMs: CONNECT_TIMEOUT,
+      ...(source.user ? { user: source.user } : {}),
+      ...(secrets.password ? { password: secrets.password } : {}),
+      ...(catalog || source.database ? { database: catalog || source.database! } : {}),
+      ...(mode !== 'disable'
+        ? {
+            tls: {
+              rejectUnauthorized: mode === 'verify',
+              ...(ca ? { ca } : {}),
+              ...(cert ? { cert } : {}),
+              ...(key ? { key } : {}),
+              ...(/^[\d.]+$|:/.test(servername) ? {} : { servername })
+            }
+          }
+        : {})
+    }
+    try {
+      return { conn: await driver.connect(config), driver, release }
+    } catch (e: any) {
+      if (
+        mode !== 'prefer' ||
+        !/not support (SSL|secure)|SSL is not|wrong version number|packet length too long|EPROTO|ECONNRESET|socket hang up/i.test(
+          `${e.message} ${e.code}`
+        )
+      )
+        throw e
+      const { tls: _, ...plain } = config
+      return { conn: await driver.connect(plain), driver, release }
+    }
+  } catch (e) {
+    const why = refused()
+    release()
+    throw why ? new DbError(why, { code: 'SSH_REFUSED' }) : e
+  }
+}
+
+/** One tunnel per data source and target, closed when its last connection is. */
+class Tunnels {
+  private readonly map = new Map<string, { tunnel: Promise<Tunnel>; users: number }>()
+  constructor(private readonly keys: HostKeys) {}
+  async get(
+    s: DataSource,
+    secrets: Secrets,
+    target: { host: string; port: number }
+  ): Promise<{ port: number; release: () => void; refused: () => string | undefined }> {
+    // Other credentials get a tunnel of their own, or testing a wrong password would succeed on an open one.
+    const id = createHash('sha256')
+      .update(JSON.stringify([s.ssh, target, secrets.sshPassword, secrets.sshPassphrase]))
+      .digest('hex')
+    let e = this.map.get(id)
+    if (
+      e &&
+      !(await e.tunnel.then(
+        (t) => t.open,
+        () => false
+      ))
+    ) {
+      if (this.map.get(id) === e) this.map.delete(id)
+      e = this.map.get(id)
+    }
+    if (!e) this.map.set(id, (e = { tunnel: openTunnel(s.ssh!, secrets, target, this.keys, CONNECT_TIMEOUT), users: 0 }))
+    const entry = e
+    entry.users++
+    let released = false
+    const release = () => {
+      if (released) return
+      released = true
+      if (--entry.users === 0) {
+        if (this.map.get(id) === entry) this.map.delete(id)
+        entry.tunnel.then(
+          (t) => t.close(),
+          () => {}
+        )
+      }
+    }
+    try {
+      const t = await entry.tunnel
+      return { port: t.port, release, refused: () => t.refused }
+    } catch (err) {
+      release()
+      throw err
+    }
+  }
+}
+
+/** A connection with a queue in front, so callers never overlap on it. */
+class Session {
+  private opened: Opened | undefined
+  private opening: Promise<Opened> | undefined
+  private tail: Promise<unknown> = Promise.resolve()
+  private schema: string | undefined
+  private closed = false
+  /** Ends what is running now, whether or not the database still answers. */
+  private abort: ((e: Error) => void) | undefined
+  private stopping = 0
+  pending = 0
+  lastUsed = Date.now()
+  mode: TxMode = 'auto'
+  isolation: string | undefined
+  inTx = false
+  constructor(
+    readonly source: DataSource,
+    readonly catalog: string | undefined,
+    private readonly open: () => Promise<Opened>,
+    private readonly changed: () => void
+  ) {}
+
+  get connected(): boolean {
+    return !!this.opened?.conn.open
+  }
+  private async connection(): Promise<Opened> {
+    if (this.closed) throw new DbError('This session was closed')
+    if (this.opened && !this.opened.conn.open) {
+      const lost = this.inTx
+      void this.drop(undefined, false)
+      // Going on silently would run the rest of a transaction without its beginning.
+      if (lost)
+        throw new DbError('The connection was lost, and the open transaction with it. Nothing in it was saved.', { code: 'TX_LOST' })
+    }
+    if (this.opened) return this.opened
+    this.opening ??= this.open().finally(() => {
+      this.opening = undefined
+    })
+    this.opened = await this.opening
+    if (this.closed) {
+      void this.drop(undefined, false)
+      throw new DbError('This session was closed')
+    }
+    this.changed()
+    return this.opened
+  }
+  private async drop(why = 'This session was closed', running = true): Promise<void> {
+    const o = this.opened,
+      abort = running ? this.abort : undefined
+    this.opened = undefined
+    this.inTx = false
+    this.schema = undefined
+    this.changed()
+    if (!o) {
+      abort?.(new DbError(why, { code: 'CLOSED' }))
+      return
+    }
+    // Closing the line alone leaves the statement running on the server.
+    if (abort) {
+      const stopped = within(o.conn.cancel(), 1500)
+      abort(new DbError(why, { code: 'CLOSED' }))
+      await stopped
+    }
+    await o.conn
+      .close()
+      .catch(() => {})
+      .finally(o.release)
+  }
+
+  /** `turn` is told when the wait for earlier work is over. */
+  use<T>(fn: (conn: Connection, driver: Driver) => Promise<T>, schema?: string, turn?: () => void): Promise<T> {
+    this.pending++
+    const run = this.tail
+      .then(
+        () =>
+          new Promise<T>((ok, fail) => {
+            this.abort = fail
+            turn?.()
+            const go = async () => {
+              const { conn, driver } = await this.connection()
+              this.lastUsed = Date.now()
+              // Stopped while it was still connecting; the connection stays for the next query.
+              if (this.abort !== fail) return undefined as T
+              if (schema && schema !== this.schema && conn.use) {
+                await conn.use(schema)
+                this.schema = schema
+              }
+              return fn(conn, driver)
+            }
+            go().then(ok, fail)
+          })
+      )
+      .finally(() => {
+        this.pending--
+        this.lastUsed = Date.now()
+        this.abort = undefined
+        this.stopping = 0
+      })
+    this.tail = run.catch(() => {})
+    return run
+  }
+  /** The database's own schema may have been changed by a statement. */
+  forgetSchema(): void {
+    this.schema = undefined
+  }
+  /** A second try, some seconds after one that did not help, gives up the connection. */
+  async cancel(): Promise<void> {
+    if (!this.abort) return
+    if (!this.opened) {
+      this.abort(new DbError('Cancelled'))
+      return
+    }
+    if (this.stopping && Date.now() - this.stopping > 3000)
+      return this.drop('The query did not stop, so its connection was closed; an open transaction was not saved')
+    this.stopping ||= Date.now()
+    if (this.opened) await within(this.opened.conn.cancel(), 5000)
+  }
+  /** Opens the transaction a manual session needs before its next statement. */
+  async ensureTx(conn: Connection): Promise<void> {
+    if (this.mode !== 'manual' || this.inTx || !conn.begin) return
+    await conn.begin(this.isolation)
+    this.inTx = true
+    this.changed()
+  }
+  finish(how: 'commit' | 'rollback'): Promise<void> {
+    return this.use(async (conn) => {
+      if (!this.inTx) return
+      try {
+        await conn[how]!()
+      } finally {
+        this.inTx = false
+        this.changed()
+      }
+    })
+  }
+  /** Some drivers know better than the text whether a transaction is open. An error may have ended it. */
+  askTx(conn: Connection): void {
+    const now = conn.inTx?.() ?? this.inTx
+    if (now !== this.inTx) {
+      this.inTx = now
+      this.changed()
+    }
+  }
+  /** BEGIN, COMMIT and ROLLBACK typed by hand. */
+  noteTx(sql: string, conn?: Connection): void {
+    if (conn?.inTx?.() !== undefined) {
+      this.askTx(conn)
+      return
+    }
+    const k = this.source.kind,
+      w = sql.replace(/^(\s|--[^\n]*\n|\/\*[\s\S]*?\*\/)+/, '').slice(0, 60)
+    const before = this.inTx
+    if (
+      (k !== 'oracle' && /^begin\s*(;|$|tran|work|transaction|isolation|read|immediate|exclusive|deferred)/i.test(w)) ||
+      /^start\s+transaction/i.test(w)
+    )
+      this.inTx = true
+    else if (/^(commit|end)\b/i.test(w) || (/^(rollback|abort)\b/i.test(w) && !/^rollback\s+(work\s+|transaction\s+)?to\b/i.test(w)))
+      this.inTx = false
+    if (before !== this.inTx) this.changed()
+  }
+  close(): Promise<void> {
+    this.closed = true
+    return this.drop()
+  }
+}
+
+export class Sessions {
+  private readonly map = new Map<string, Session>()
+  private readonly timer: NodeJS.Timeout
+  readonly tunnels: Tunnels
+  constructor(
+    private readonly sourceOf: (id: string) => DataSource,
+    private readonly secretsOf: (id: string) => Promise<Secrets>,
+    keys: HostKeys,
+    private readonly changed: () => void
+  ) {
+    this.tunnels = new Tunnels(keys)
+    this.timer = setInterval(() => this.sweep(), 60_000)
+    this.timer.unref?.()
+  }
+  /** `purpose` keeps consoles, the explorer and grids off each other's connection. */
+  get(ds: string, catalog: string | undefined, purpose: string): Session {
+    const key = JSON.stringify([ds, catalog ?? '', purpose])
+    let s = this.map.get(key)
+    if (!s) {
+      const source = this.sourceOf(ds)
+      this.map.set(
+        key,
+        (s = new Session(
+          source,
+          catalog,
+          async () => openConnection(source, await this.secretsOf(ds), catalog, this.tunnels),
+          this.changed
+        ))
+      )
+    }
+    return s
+  }
+  peek(ds: string, catalog: string | undefined, purpose: string): Session | undefined {
+    return this.map.get(JSON.stringify([ds, catalog ?? '', purpose]))
+  }
+  closeWhere(test: (ds: string, catalog: string, purpose: string) => boolean): void {
+    for (const [k, s] of this.map) {
+      const [d, c, p] = JSON.parse(k) as [string, string, string]
+      if (test(d, c, p)) {
+        this.map.delete(k)
+        void s.close()
+      }
+    }
+    this.changed()
+  }
+  private sweep(): void {
+    for (const [k, s] of this.map)
+      if (!s.inTx && !s.pending && Date.now() - s.lastUsed > IDLE_MS && s.mode === 'auto') {
+        this.map.delete(k)
+        void s.close()
+      }
+  }
+  stats(): { connected: string[]; transactions: number } {
+    const connected = new Set<string>()
+    let transactions = 0
+    for (const [k, s] of this.map) {
+      if (s.connected) connected.add((JSON.parse(k) as string[])[0]!)
+      if (s.inTx) transactions++
+    }
+    return { connected: [...connected], transactions }
+  }
+  async closeAll(): Promise<void> {
+    clearInterval(this.timer)
+    const all = [...this.map.values()]
+    this.map.clear()
+    await within(Promise.all(all.map((s) => s.close())), 2500)
+  }
+}
+
+/** Refuses anything not known to only read. The connection is read-only too where the database allows it. */
+export function guard(source: DataSource, sql: string): void {
+  if (source.readOnly && !classify(sql, source.kind).read) throw new DbError('This data source is read-only', { code: 'READ_ONLY' })
+}
+export const hasTx = (s: DataSource): boolean => DIALECTS[s.kind].transactions

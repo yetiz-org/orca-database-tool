@@ -1,0 +1,314 @@
+import type { Cell, Column, DataSource, ObjInfo, ObjRef, PlanNode, TableInfo, ValueKind } from '../../shared/types.ts'
+import type { Bound, ParamStyle } from '../../shared/sqlgen.ts'
+
+export interface ConnectConfig {
+  source: DataSource
+  host: string
+  port: number
+  user?: string
+  password?: string
+  database?: string
+  /** Set when TLS is on. */
+  tls?: { rejectUnauthorized: boolean; ca?: string; cert?: string; key?: string; servername?: string }
+  options: Record<string, string>
+  /** Traffic goes through a tunnel, so other cluster nodes cannot be reached. */
+  tunneled: boolean
+  timeoutMs: number
+}
+
+export interface Sink {
+  /** Called once per result set, before its rows. */
+  columns(columns: Column[]): void
+  /** Resolves to false when no more rows are wanted. */
+  rows(rows: Cell[][]): Promise<boolean> | boolean
+}
+export interface RunOptions {
+  params?: Bound['params']
+  /** Rows the caller can use; drivers may stop there. */
+  maxRows?: number
+}
+export interface RunInfo {
+  affected?: number
+  messages?: string[]
+}
+
+export interface Connection {
+  /** Whether a transaction is open, where the driver can tell. */
+  inTx?(): boolean | undefined
+  readonly version: string
+  readonly open: boolean
+  run(sql: string, sink: Sink, options?: RunOptions): Promise<RunInfo>
+  cancel(): Promise<void>
+  close(): Promise<void>
+  begin?(isolation?: string): Promise<void>
+  commit?(): Promise<void>
+  rollback?(): Promise<void>
+  /** Default schema for unqualified names. */
+  use?(schema: string): Promise<void>
+}
+
+export interface Driver {
+  /** How bound values are written. */
+  params: ParamStyle
+  connect(config: ConnectConfig): Promise<Connection>
+  catalogs?(c: Connection): Promise<{ name: string; current: boolean }[]>
+  schemas(c: Connection): Promise<{ name: string; current: boolean }[]>
+  objects(c: Connection, schema: string): Promise<ObjInfo[]>
+  /** Full table structure, for one table or a whole schema. */
+  describe(c: Connection, schema: string, table?: string): Promise<TableInfo[]>
+  /** Source text the database itself keeps; undefined when it has to be generated. */
+  ddl?(c: Connection, ref: ObjRef): Promise<string | undefined>
+  explain?(c: Connection, sql: string, analyze: boolean): Promise<PlanNode[]>
+  /** Rows of an object that is not reached by SELECT. */
+  browse?(
+    c: Connection,
+    ref: ObjRef,
+    o: { offset: number; limit: number; where?: string; orderBy?: string }
+  ): Promise<{ columns: Column[]; rows: Cell[][]; hasMore: boolean; key: string[]; statement: string; readOnlyReason?: string }>
+  /** Where the database has no COUNT. `where` has been checked. */
+  count?(c: Connection, ref: ObjRef, where?: string): Promise<number>
+  /** One whole value of a row, where a key alone does not make a filter. */
+  cell?(c: Connection, ref: ObjRef, key: Record<string, Cell>, column: string, type?: string): Promise<Cell>
+  /** Row edits that are not SQL. Resolves to the statements it ran. */
+  applyChanges?(c: Connection, ref: ObjRef, changes: import('../../shared/types.ts').RowChange[], dryRun: boolean): Promise<string[]>
+}
+
+export class DbError extends Error {
+  code?: string
+  pos?: number
+  /** Changes that stayed, when a batch without a transaction stops halfway. */
+  saved?: number
+  constructor(message: string, o: { code?: string; pos?: number; saved?: number } = {}) {
+    super(message)
+    this.name = 'DbError'
+    if (o.code) this.code = o.code
+    if (o.pos) this.pos = o.pos
+    if (o.saved !== undefined) this.saved = o.saved
+  }
+}
+
+/** Runs a query and returns rows as objects with lower-case keys. */
+export async function query(c: Connection, sql: string, params: Cell[] = []): Promise<Record<string, any>[]> {
+  const out: Record<string, any>[] = []
+  let names: string[] = []
+  await c.run(
+    sql,
+    {
+      columns: (cols) => {
+        names = cols.map((x) => x.name.toLowerCase())
+      },
+      rows: (rows) => {
+        for (const r of rows) out.push(Object.fromEntries(r.map((v, i) => [names[i]!, v])))
+        return true
+      }
+    },
+    params.length ? { params: params.map((value) => ({ value })) } : {}
+  )
+  return out
+}
+export async function tryQuery(c: Connection, sql: string, params: Cell[] = []): Promise<Record<string, any>[]> {
+  try {
+    return await query(c, sql, params)
+  } catch {
+    return []
+  }
+}
+
+/** Lets callbacks of one run be ended from outside, when the answer they wait for can no longer come. */
+export class Breaker {
+  private broken: Error | undefined
+  private fail: ((e: Error) => void) | undefined
+  readonly trip = (e: Error): void => {
+    this.broken ??= e
+    this.fail?.(this.broken)
+  }
+  wait<T>(f: (ok: (v: T) => void, fail: (e: unknown) => void) => void): Promise<T> {
+    return new Promise<T>((ok, fail) => {
+      if (this.broken) return fail(this.broken)
+      this.fail = fail
+      f(ok, fail)
+    }).finally(() => {
+      this.fail = undefined
+    })
+  }
+}
+export const LOST = 'The connection to the database was lost'
+/** Resolves with the promise, or after `ms` without it. */
+export const within = async (p: Promise<unknown>, ms: number): Promise<void> => {
+  let t: NodeJS.Timeout | undefined
+  try {
+    await Promise.race([
+      p.catch(() => {}),
+      new Promise((ok) => {
+        t = setTimeout(ok, ms)
+      })
+    ])
+  } finally {
+    clearTimeout(t)
+  }
+}
+
+export const hex = (b: Uint8Array): string => '0x' + Buffer.from(b.buffer, b.byteOffset, b.byteLength).toString('hex')
+export const unhex = (s: string): Buffer => Buffer.from(s.replace(/^0x/i, ''), 'hex')
+
+/** Integers a JS number holds exactly become numbers; anything else stays text. */
+export function exactNumber(s: string): Cell {
+  return /^-?\d{1,15}$/.test(s) && !/^-?0\d/.test(s) ? Number(s) : s
+}
+export const list = <T>(v: unknown): T[] => (typeof v === 'string' ? (JSON.parse(v) as T[]) : Array.isArray(v) ? (v as T[]) : [])
+
+/** Groups flat catalog rows into tables, in first-seen order. */
+export class TableSet {
+  private readonly map = new Map<string, TableInfo>()
+  constructor(private readonly schema?: string) {}
+  get(name: string, kind: TableInfo['kind'] = 'table'): TableInfo {
+    let t = this.map.get(name)
+    if (!t)
+      this.map.set(name, (t = { ...(this.schema ? { schema: this.schema } : {}), name, kind, columns: [], indexes: [], foreignKeys: [] }))
+    return t
+  }
+  find(name: string): TableInfo | undefined {
+    return this.map.get(name)
+  }
+  index(table: string, name: string, column: string, unique: boolean, type?: string, constraint?: string): void {
+    const t = this.map.get(table)
+    if (!t) return
+    let i = t.indexes.find((x) => x.name === name)
+    if (!i) t.indexes.push((i = { name, columns: [], unique, ...(type ? { type } : {}), ...(constraint ? { constraint } : {}) }))
+    i.columns.push(column)
+  }
+  foreignKey(
+    table: string,
+    name: string,
+    f: { column: string; refSchema?: string; refTable: string; refColumn: string; onDelete?: string; onUpdate?: string }
+  ): void {
+    const t = this.map.get(table)
+    if (!t) return
+    let k = t.foreignKeys.find((x) => x.name === name)
+    if (!k)
+      t.foreignKeys.push(
+        (k = {
+          name,
+          columns: [],
+          refTable: f.refTable,
+          refColumns: [],
+          ...(f.refSchema ? { refSchema: f.refSchema } : {}),
+          ...(f.onDelete ? { onDelete: f.onDelete } : {}),
+          ...(f.onUpdate ? { onUpdate: f.onUpdate } : {})
+        })
+      )
+    k.columns.push(f.column)
+    k.refColumns.push(f.refColumn)
+  }
+  all(): TableInfo[] {
+    return [...this.map.values()]
+  }
+}
+
+/** Builds a plan tree from rows that name their parent. */
+export function planTree<T>(rows: T[], id: (r: T) => unknown, parent: (r: T) => unknown, node: (r: T) => PlanNode): PlanNode[] {
+  const nodes = new Map(rows.map((r) => [String(id(r)), node(r)]))
+  const roots: PlanNode[] = []
+  for (const r of rows) {
+    const n = nodes.get(String(id(r)))!,
+      p = nodes.get(String(parent(r)))
+    if (p && p !== n) p.children.push(n)
+    else roots.push(n)
+  }
+  return roots
+}
+/** Plan text whose indentation is its structure. */
+export function planFromText(text: string): PlanNode[] {
+  const roots: PlanNode[] = [],
+    stack: { depth: number; node: PlanNode }[] = []
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue
+    const depth = /^[\s│├└─•|+\\`'-]*(?:->)?\s*/.exec(line)![0].length
+    const node: PlanNode = { label: line.slice(depth).trim() || line.trim(), children: [] }
+    while (stack.length && stack.at(-1)!.depth >= depth) stack.pop()
+    ;(stack.at(-1)?.node.children ?? roots).push(node)
+    stack.push({ depth, node })
+  }
+  return roots
+}
+export function planFromJson(label: string, value: unknown): PlanNode {
+  if (value === null || typeof value !== 'object') return { label, detail: String(value), children: [] }
+  const simple: string[] = [],
+    children: PlanNode[] = []
+  for (const [k, v] of Object.entries(value)) {
+    if (v !== null && typeof v === 'object')
+      children.push(
+        ...(Array.isArray(v) && v.every((x) => x === null || typeof x !== 'object')
+          ? [{ label: k, detail: v.join(', '), children: [] }]
+          : Array.isArray(v)
+            ? v.map((x, i) => planFromJson(`${k}[${i}]`, x))
+            : [planFromJson(k, v)])
+      )
+    else simple.push(`${k}=${v}`)
+  }
+  return { label, ...(simple.length ? { detail: simple.join(', ') } : {}), children }
+}
+export const pad = (n: number, w = 2) => String(n).padStart(w, '0')
+export function utcText(d: Date, digits = 3): string {
+  const base = `${pad(d.getUTCFullYear(), 4)}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`
+  const ms = d.getUTCMilliseconds()
+  return digits && ms ? `${base}.${pad(ms, 3)}` : base
+}
+export const kindFromJs = (v: unknown): ValueKind =>
+  typeof v === 'number' || typeof v === 'bigint'
+    ? 'number'
+    : typeof v === 'boolean'
+      ? 'bool'
+      : v instanceof Uint8Array
+        ? 'binary'
+        : v instanceof Date
+          ? 'date'
+          : v && typeof v === 'object'
+            ? 'json'
+            : 'text'
+
+/** A built-in type with its length, from a row of SQL Server's catalog. */
+export function sized(r: Record<string, any>): string {
+  const ty = String(r['ty']),
+    len = Number(r['len'])
+  return /^(decimal|numeric)$/.test(ty)
+    ? `${ty}(${r['pr']},${r['sc']})`
+    : /^n(var)?char$/.test(ty)
+      ? `${ty}(${len < 0 ? 'max' : len / 2})`
+      : /^((var)?char|(var)?binary)$/.test(ty)
+        ? `${ty}(${len < 0 ? 'max' : len})`
+        : /^(datetime2|datetimeoffset|time)$/.test(ty) && r['sc'] !== 7
+          ? `${ty}(${r['sc']})`
+          : ty
+}
+/** A type made with CREATE TYPE … FROM, by its name as SQL spells it. */
+export async function aliasType(
+  c: Connection,
+  name: string
+): Promise<
+  | {
+      base: string
+      nullable: boolean
+      collation: string | null
+      schema: string
+      /** Whether the type of that name is this one, as a condition. */ same: string
+    }
+  | undefined
+> {
+  const r = (
+    await query(
+      c,
+      'SELECT TYPE_NAME(system_type_id) AS ty, max_length AS len, precision AS pr, scale AS sc, is_nullable AS n, collation_name AS co, SCHEMA_NAME(schema_id) AS s FROM sys.types WHERE user_type_id = TYPE_ID(@p1) AND is_user_defined = 1 AND is_table_type = 0 AND is_assembly_type = 0',
+      [name]
+    )
+  )[0]
+  return (
+    r && {
+      base: sized(r),
+      nullable: !!r['n'],
+      collation: r['co'] as string | null,
+      schema: r['s'] as string,
+      same: `TYPE_NAME(system_type_id) = '${r['ty']}' AND max_length = ${r['len']} AND precision = ${r['pr']} AND scale = ${r['sc']}`
+    }
+  )
+}

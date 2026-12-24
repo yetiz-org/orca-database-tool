@@ -1,0 +1,1679 @@
+import { randomUUID } from 'node:crypto'
+import { createReadStream, existsSync } from 'node:fs'
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { baseType, DIALECTS, isCql, isMy, isPg, kindOfType, literal, qualify, quoteId } from '../shared/dialects.ts'
+import { classify, codeOnly, familyOf, hasComment, stripLeading } from '../shared/split.ts'
+import { changeSql, createTable, mongoColl, selectPage, truncateTable } from '../shared/sqlgen.ts'
+import {
+  type Cell,
+  type Column,
+  type ColumnInfo,
+  type DataSource,
+  type HistoryItem,
+  type JobState,
+  MASK,
+  type ObjRef,
+  type PageRequest,
+  type PageResult,
+  type Project,
+  type RowChange,
+  type Secrets,
+  type StatementResult,
+  type TableInfo,
+  type TxMode
+} from '../shared/types.ts'
+import { isSecret, parseUrl, toUrl } from '../shared/url.ts'
+import { type Account, hasAccounts } from '../shared/admin.ts'
+import { accountGrants, listAccounts } from './accounts.ts'
+import { type DataDiff, DataDiffer, type DiffStatus, diffChanges, stillSame } from './datadiff.ts'
+import { DbError, type Connection, type Driver, query, within, tryQuery } from './drivers/base.ts'
+import { downloadJars, missingJars } from './drivers/jdbc.ts'
+import { Results, trimPage } from './results.ts'
+import { Sessions, guard, hasTx, openConnection } from './sessions.ts'
+import { sshHosts } from './ssh-config.ts'
+import {
+  followRows,
+  settle,
+  CodePages,
+  type ExportOptions,
+  Files,
+  KEEP_ZERO,
+  Out,
+  RowWriter,
+  fileSink,
+  collations,
+  oneZone,
+  quiet,
+  fitTimes,
+  translateTable
+} from './transfer.ts'
+import { dump } from './dump.ts'
+
+/** What the service needs from Orca; tests pass their own. */
+export interface Host {
+  storage: { get(key: string): Promise<unknown>; set(key: string, value: any): Promise<void>; delete(key: string): Promise<void> }
+  secrets: {
+    available(): Promise<boolean>
+    get(key: string): Promise<string | null>
+    set(key: string, value: string): Promise<void>
+    delete(key: string): Promise<void>
+  }
+  post(event: string, payload: any): void
+  status(text: string, tone: 'neutral' | 'warning'): void
+  workspaces(): Promise<{ id: string; path: string; name: string; local: boolean; focused: boolean; project: Project }[]>
+  /** `path` is relative to the workspace. */
+  openFile(workspaceId: string, path: string): Promise<void>
+}
+interface Job {
+  state: JobState
+  cancel: () => Promise<void>
+  wake: (() => void)[]
+  cancelled: boolean
+  finishedAt?: number
+  ended: Promise<void>
+}
+interface StatementInput {
+  text: string
+  repeat?: number
+  params?: { value: Cell; kind?: Column['kind'] }[]
+}
+
+const SECRET_FIELDS = ['password', 'sshPassword', 'sshPassphrase', 'options'] as const
+
+export class Service {
+  /** Changes with every worker start, so a panel can tell its sessions are gone. */
+  readonly epoch = randomUUID()
+  private sources: DataSource[] = []
+  private readonly memory = new Map<string, Secrets>()
+  private readonly jobs = new Map<string, Job>()
+  private readonly results = new Results()
+  readonly files = new Files()
+  readonly sessions: Sessions
+  private readonly imports = new Map<
+    string,
+    {
+      writer: RowWriter
+      conn: Connection
+      tx: boolean
+      /** Takes the table back that was made for this import. */ made?: string
+      release: () => void
+      tail: Promise<void>
+    }
+  >()
+  private history: HistoryItem[] = []
+  private saving: Promise<void> = Promise.resolve()
+
+  constructor(private readonly host: Host) {
+    this.sessions = new Sessions(
+      (id) => this.source(id),
+      (id) => this.secretsOf(id),
+      {
+        get: async (h) => ((await host.storage.get('sshHosts')) as Record<string, string> | null)?.[h] ?? null,
+        set: async (h, f) => {
+          await host.storage.set('sshHosts', { ...((await host.storage.get('sshHosts')) as object | null), [h]: f })
+        }
+      },
+      () => this.announce()
+    )
+  }
+  async start(): Promise<void> {
+    this.sources = ((await this.host.storage.get('dataSources')) as DataSource[] | null) ?? []
+    this.history = ((await this.host.storage.get('history')) as HistoryItem[] | null) ?? []
+    this.announce()
+  }
+  private last = ''
+  private announce(): void {
+    const s = this.sessions?.stats() ?? { connected: [], transactions: 0 }
+    const key = JSON.stringify(s)
+    if (key === this.last) return
+    this.last = key
+    this.host.status(
+      s.transactions ? `DB ${s.connected.length} · TX ${s.transactions}` : s.connected.length ? `DB ${s.connected.length}` : 'DB',
+      s.transactions ? 'warning' : 'neutral'
+    )
+    this.host.post('connections', s)
+  }
+  private source(id: string): DataSource {
+    const s = this.sources.find((x) => x.id === id)
+    if (!s) throw new DbError('This data source no longer exists', { code: 'NO_SOURCE' })
+    return s
+  }
+
+  // ---- data sources ------------------------------------------------------
+  private async secretsOf(id: string): Promise<Secrets> {
+    const out: Secrets = { ...this.memory.get(id) }
+    for (const f of SECRET_FIELDS)
+      if (out[f] === undefined) {
+        const v = await this.host.secrets.get(`${id}.${f}`).catch(() => null)
+        if (v !== null) out[f] = v
+      }
+    return out
+  }
+  /** Keeps a password in Orca's encrypted store, or only in memory when this computer has none. */
+  private async keepSecrets(id: string, s: Secrets): Promise<boolean> {
+    let kept = true
+    const mem: Secrets = { ...this.memory.get(id) }
+    for (const f of SECRET_FIELDS) {
+      const v = s[f]
+      if (v === undefined) continue
+      try {
+        if (v === '') await this.host.secrets.delete(`${id}.${f}`)
+        else await this.host.secrets.set(`${id}.${f}`, v)
+        delete mem[f]
+      } catch {
+        if (v !== '') {
+          mem[f] = v
+          kept = false
+        } else delete mem[f]
+      }
+    }
+    this.memory.set(id, mem)
+    return kept
+  }
+  /** Which project a window is looking at, or null when it shows none. */
+  private async project(workspaceId?: string | null): Promise<Project | null> {
+    if (workspaceId === null) return null
+    const w = (await this.host.workspaces().catch(() => [])).find((x) => (workspaceId ? x.id === workspaceId : x.focused))
+    return w ? w.project : null
+  }
+  private saveSources(): Promise<void> {
+    this.saving = this.saving.catch(() => {}).then(() => this.host.storage.set('dataSources', this.sources))
+    return this.saving
+  }
+
+  readonly methods = {
+    /** `workspaceId`: the workspace a window says it shows now; without it, the one Orca has in focus. */
+    hello: async (p: { workspaceId?: string | null } = {}) => ({
+      epoch: this.epoch,
+      sources: this.sources,
+      project: await this.project(p.workspaceId),
+      secrets: await this.host.secrets.available(),
+      ...this.sessions.stats()
+    }),
+    'ds.save': async (p: { source: DataSource; secrets?: Secrets }) => {
+      const { source: s, secrets } = hideOptions(clean(p.source), p.secrets, await this.secretsOf(p.source.id)),
+        i = this.sources.findIndex((x) => x.id === s.id)
+      const next = [...this.sources]
+      if (i < 0) next.push(s)
+      else next[i] = s
+      this.sources = next
+      await this.saveSources()
+      const kept = await this.keepSecrets(s.id, secrets)
+      this.sessions.closeWhere((d) => d === s.id)
+      this.host.post('sources', {})
+      return { source: s, kept }
+    },
+    /** Gives a source to a project, or to all of them. */
+    'ds.move': async (p: { id: string; project: Project | null }) => {
+      this.source(p.id)
+      this.sources = this.sources.map((s) => {
+        if (s.id !== p.id) return s
+        const { project: _, ...rest } = s
+        return p.project ? { ...rest, project: { key: p.project.key, name: p.project.name } } : rest
+      })
+      await this.saveSources()
+      this.host.post('sources', {})
+    },
+    /** The URL with its password, for someone who asks to copy just that. */
+    'ds.url': async (p: { source: DataSource; password?: string }) => {
+      const password = p.password ?? (await this.secretsOf(p.source.id)).password ?? ''
+      return { url: toUrl(p.source, password), password: !!password }
+    },
+    'ds.duplicate': async (p: { id: string }) => {
+      const from = this.source(p.id),
+        s = { ...structuredClone(from), id: randomUUID(), name: `${from.name} copy` }
+      this.sources = [...this.sources, s]
+      await this.saveSources()
+      await this.keepSecrets(s.id, await this.secretsOf(p.id))
+      this.host.post('sources', {})
+      return s
+    },
+    'ds.delete': async (p: { id: string }) => {
+      this.sessions.closeWhere((d) => d === p.id)
+      this.sources = this.sources.filter((x) => x.id !== p.id)
+      await this.saveSources()
+      this.memory.delete(p.id)
+      for (const f of SECRET_FIELDS) await this.host.secrets.delete(`${p.id}.${f}`).catch(() => {})
+      this.host.post('sources', {})
+    },
+    'ds.test': async (p: { source: DataSource; secrets?: Secrets }) => {
+      const old = await this.secretsOf(p.source.id),
+        { source: s, secrets } = hideOptions(clean(p.source), p.secrets, old),
+        t0 = performance.now()
+      const given = Object.fromEntries(Object.entries(secrets).filter(([, v]) => v !== undefined))
+      const { conn, release } = await openConnection(s, { ...old, ...given }, undefined, this.sessions.tunnels)
+      try {
+        return { version: conn.version.split('\n')[0], ms: Math.round(performance.now() - t0) }
+      } finally {
+        await conn.close()
+        release()
+      }
+    },
+    'ds.disconnect': async (p: { id: string }) => {
+      this.sessions.closeWhere((d) => d === p.id)
+    },
+    'ds.forgetHost': async (p: { host: string }) => {
+      const all = { ...((await this.host.storage.get('sshHosts')) as Record<string, string> | null) }
+      delete all[p.host]
+      await this.host.storage.set('sshHosts', all)
+    },
+    /** Reads .env files of local workspaces for connection URLs. Runs only when asked. */
+    'ds.detect': async (p: { project?: string } = {}) => {
+      const out: { source: Partial<DataSource>; password?: string; from: string }[] = []
+      for (const w of (await this.host.workspaces()).filter((x) => x.local && (!p.project || x.project.key === p.project))) {
+        const names = (await readdir(w.path).catch(() => [])).filter(
+          (n) => /^\.env(\.|$)|^database\.url$/.test(n) && !/example|sample/.test(n)
+        )
+        for (const n of names)
+          for (const line of (await readFile(join(w.path, n), 'utf8').catch(() => '')).split('\n')) {
+            const m = /^\s*(?:export\s+)?([A-Za-z_]\w*)\s*=\s*(.+?)\s*$/.exec(line),
+              u = m && parseUrl(m[2]!)
+            if (u) out.push({ ...u, from: `${w.name}/${n} · ${m![1]}` })
+          }
+      }
+      return out.slice(0, 100)
+    },
+    /** Hosts of ~/.ssh/config to pick from. */
+    'ssh.hosts': async () =>
+      (await sshHosts()).map((h) => ({
+        alias: h.alias,
+        host: h.host,
+        port: h.port,
+        user: h.user,
+        keys: h.keys,
+        jump: h.jump,
+        ...(h.ignoreHostKey ? { ignoreHostKey: true } : {}),
+        ...(h.proxyCommand ? { unsupported: 'ProxyCommand' } : {})
+      })),
+    'jdbc.missing': async (p: { preset: string }) => missingJars(p.preset),
+    'jdbc.download': async (p: { preset: string }) =>
+      this.job(async (job) => {
+        await downloadJars(p.preset, (s) => this.progress(job, s))
+      }).id,
+
+    // ---- explorer --------------------------------------------------------
+    'tree.catalogs': (p: { ds: string }) => this.meta(p.ds, undefined, async (c, d) => (d.catalogs ? d.catalogs(c) : [])),
+    'tree.schemas': (p: { ds: string; catalog?: string }) => this.meta(p.ds, p.catalog, (c, d) => d.schemas(c)),
+    'tree.objects': (p: { ds: string; catalog?: string; schema: string }) => this.meta(p.ds, p.catalog, (c, d) => d.objects(c, p.schema)),
+    'tree.table': (p: { ds: string; ref: ObjRef }) =>
+      this.meta(p.ds, p.ref.catalog, async (c, d) => (await d.describe(c, p.ref.schema ?? '', p.ref.name))[0] ?? null),
+    'tree.model': (p: { ds: string; catalog?: string; schema: string }) => this.meta(p.ds, p.catalog, (c, d) => d.describe(c, p.schema)),
+    ddl: (p: { ds: string; ref: ObjRef }) =>
+      this.meta(p.ds, p.ref.catalog, async (c, d) => {
+        const own = await d.ddl?.(c, p.ref)
+        if (own) return own
+        if (p.ref.kind !== 'table' && p.ref.kind !== 'collection')
+          return `-- ${DIALECTS[this.source(p.ds).kind].label}: no definition available for this ${p.ref.kind}`
+        const t = (await d.describe(c, p.ref.schema ?? '', p.ref.name))[0]
+        if (!t) throw new DbError(`${p.ref.name} was not found`)
+        return createTable(this.source(p.ds).kind, t)
+          .map((s) => s + ';')
+          .join('\n\n')
+      }),
+
+    // ---- console ---------------------------------------------------------
+    'exec.start': async (p: {
+      ds: string
+      catalog?: string
+      schema?: string
+      session: string
+      statements: StatementInput[]
+      maxRows: number
+      keepGoing?: boolean
+    }) => {
+      const source = this.source(p.ds),
+        s = this.sessions.get(p.ds, p.catalog, `c:${p.session}`)
+      for (const x of p.statements) guard(source, x.text)
+      const all = p.statements.flatMap((x) => Array.from({ length: x.repeat ?? 1 }, () => x))
+      let mine = false
+      const job = this.job(
+        (j) =>
+          s
+            .use(
+              async (conn) => {
+                for (const [i, x] of all.entries()) {
+                  if (j.cancelled) throw new DbError('Cancelled')
+                  j.state.current = i
+                  const t0 = performance.now(),
+                    out: StatementResult = { sql: x.text, ms: 0 }
+                  j.state.statements.push(out)
+                  let stored: ReturnType<Results['create']> | undefined
+                  const finish = () => {
+                    if (stored)
+                      out.result = { id: stored.id, columns: stored.columns, rowCount: stored.rows.length, truncated: stored.truncated }
+                  }
+                  try {
+                    if (
+                      !/^\s*(begin|start\s|commit|rollback|end|abort)\b/i.test(stripLeading(x.text, familyOf(source.kind))) ||
+                      source.kind === 'oracle'
+                    )
+                      await s.ensureTx(conn)
+                    const info = await conn.run(
+                      x.text,
+                      {
+                        columns: (c) => {
+                          // A procedure can return several sets; each gets its own entry.
+                          if (stored) {
+                            finish()
+                            j.state.statements.push({ sql: x.text, ms: 0, result: out.result! })
+                            delete out.result
+                          }
+                          stored = this.results.create(c)
+                        },
+                        rows: (r) => {
+                          const room = p.maxRows - stored!.rows.length
+                          if (r.length > room) {
+                            stored!.truncated = true
+                            r = r.slice(0, room)
+                          }
+                          if (!this.results.push(stored!, r)) stored!.truncated = true
+                          finish()
+                          this.wake(j)
+                          return !stored!.truncated && !j.cancelled
+                        }
+                      },
+                      { maxRows: p.maxRows + 1, ...(x.params?.length ? { params: x.params } : {}) }
+                    )
+                    finish()
+                    Object.assign(
+                      out,
+                      info.affected !== undefined ? { affected: info.affected } : {},
+                      info.messages ? { messages: info.messages } : {}
+                    )
+                    s.noteTx(x.text, conn)
+                    if (!classify(x.text, source.kind).read) this.forgetShapes(p.ds)
+                    // USE and SET search_path move the default away from the one picked in the toolbar.
+                    if (/^\s*(use|set|alter\s+session)\b/i.test(x.text)) s.forgetSchema()
+                  } catch (e: any) {
+                    s.askTx(conn)
+                    out.error = j.cancelled ? 'Cancelled' : e.message
+                    if (e.pos) out.errorPos = e.pos
+                  }
+                  out.ms = Math.round(performance.now() - t0)
+                  this.remember({
+                    at: Date.now(),
+                    ds: p.ds,
+                    dsName: source.name,
+                    sql: x.text.slice(0, 20000),
+                    ms: out.ms,
+                    ok: !out.error,
+                    ...(out.result ? { rows: out.result.rowCount } : out.affected !== undefined ? { rows: out.affected } : {})
+                  })
+                  this.wake(j)
+                  if (out.error && (!p.keepGoing || j.cancelled)) {
+                    // Or everything after this would be read and not run, without a word.
+                    if (source.kind === 'sqlserver' && /\bset\s+noexec\s+on\b/i.test(x.text))
+                      await conn.run('SET NOEXEC OFF', quiet).catch(() => {})
+                    if (unsettled(all.slice(0, i).map((y) => stripLeading(y.text, familyOf(source.kind)))))
+                      out.error +=
+                        '\nThe statements before changed settings of this session, such as foreign key checks or the time zone, and stopped before they were set back. Disconnect before you go on.'
+                    break
+                  }
+                }
+                j.state.inTransaction = s.inTx
+              },
+              p.schema,
+              () => {
+                mine = true
+              }
+            )
+            .finally(() => {
+              mine = false
+            }),
+        async () => {
+          if (mine) await s.cancel()
+        }
+      )
+      job.state.total = all.length
+      return job.id
+    },
+    'tx.mode': async (p: { ds: string; catalog?: string; session: string; mode: TxMode; isolation?: string }) => {
+      const s = this.sessions.get(p.ds, p.catalog, `c:${p.session}`)
+      if (p.mode === 'auto' && s.inTx) throw new DbError('Commit or roll back first', { code: 'IN_TX' })
+      if (p.isolation && !/^(READ UNCOMMITTED|READ COMMITTED|REPEATABLE READ|SERIALIZABLE)$/.test(p.isolation))
+        throw new DbError('Unknown isolation level')
+      s.mode = p.mode
+      s.isolation = p.isolation
+    },
+    'tx.finish': async (p: { ds: string; catalog?: string; session: string; how: 'commit' | 'rollback' }) => {
+      await this.sessions.get(p.ds, p.catalog, `c:${p.session}`).finish(p.how)
+    },
+    'session.state': async (p: { ds: string; catalog?: string; session: string }) => {
+      const s = this.sessions.peek(p.ds, p.catalog, `c:${p.session}`)
+      return { connected: !!s?.connected, inTx: !!s?.inTx, mode: s?.mode ?? 'auto', epoch: this.epoch }
+    },
+    'session.close': async (p: { session: string }) => {
+      this.sessions.closeWhere((_d, _c, x) => x === `c:${p.session}`)
+    },
+    'result.page': async (p: { id: string; offset: number; limit: number }) => {
+      const r = this.results.get(p.id),
+        t = trimPage(r.rows.slice(p.offset, p.offset + Math.min(p.limit, 2000)))
+      return { rows: t.rows, cut: t.cut }
+    },
+    'result.cell': async (p: { id: string; row: number; col: number }) => this.results.get(p.id).rows[p.row]?.[p.col] ?? null,
+    'result.drop': async (p: { ids: string[] }) => {
+      for (const id of p.ids) this.results.drop(id)
+    },
+    plan: async (p: { ds: string; catalog?: string; schema?: string; session: string; sql: string; analyze: boolean }) => {
+      const source = this.source(p.ds),
+        read = classify(p.sql, source.kind).read
+      if (p.analyze && !read && !isPg(source.kind)) throw new DbError('This would run the statement for real; use Explain Plan')
+      if (p.analyze) guard(source, p.sql)
+      return this.sessions.get(p.ds, p.catalog, `c:${p.session}`).use(async (c, d) => {
+        if (!d.explain) throw new DbError(`${DIALECTS[source.kind].label} has no plan to show here`)
+        if (!p.analyze || read) return d.explain(c, p.sql, p.analyze)
+        // EXPLAIN ANALYZE runs the statement; a savepoint would do too, but an own transaction cannot leak.
+        const s = this.sessions.get(p.ds, p.catalog, `c:${p.session}`)
+        if (s.inTx) throw new DbError('Commit or roll back before analysing a statement that writes')
+        await c.begin!()
+        try {
+          return await d.explain(c, p.sql, true)
+        } finally {
+          await c.rollback!()
+        }
+      }, p.schema)
+    },
+
+    // ---- jobs ------------------------------------------------------------
+    /** Answers when something changed, at the latest after 20 seconds. */
+    'job.wait': async (p: { id: string; seen?: number }) => {
+      const j = this.jobs.get(p.id)
+      if (!j) throw new DbError('This job is unknown; the database worker may have restarted', { code: 'NO_JOB' })
+      if (!j.state.done) await within(new Promise<void>((ok) => j.wake.push(ok)), 20000)
+      return j.state
+    },
+    'job.cancel': async (p: { id: string }) => {
+      const j = this.jobs.get(p.id)
+      if (j && !j.state.done) {
+        j.cancelled = true
+        await j.cancel()
+      }
+    },
+
+    // ---- table data ------------------------------------------------------
+    'data.page': (p: PageRequest & { ds: string }) =>
+      this.sessions.get(p.ds, p.ref.catalog, 'data').use((c, d) => this.page(this.source(p.ds), c, d, p), undefined),
+    'data.count': (p: { ds: string; ref: ObjRef; where?: string }) =>
+      this.sessions.get(p.ds, p.ref.catalog, 'data').use(async (c, d) => {
+        const s = this.source(p.ds)
+        if (s.kind === 'mongodb')
+          return countOf(
+            await query(c, `use ${p.ref.schema}`).then(() =>
+              query(c, `${mongoColl(p.ref.name)}.countDocuments(${p.where?.trim() || '{}'})`)
+            )
+          )
+        if (s.kind === 'redis') return null
+        if (p.where) checkFragment(s, p.where)
+        const ref = s.kind === 'couchbase' ? { catalog: undefined, schema: undefined, name: '' } : p.ref
+        const from =
+          s.kind === 'couchbase'
+            ? p.ref
+                .schema!.split('.')
+                .map((x) => quoteId('couchbase', x))
+                .join('.') +
+              '.' +
+              quoteId('couchbase', p.ref.name) +
+              ' AS d'
+            : `${qualify(s.kind, ref as ObjRef)}${s.kind === 'sqlserver' || s.kind === 'oracle' ? ' t' : ''}`
+        if (d.count) return d.count(c, p.ref, p.where?.trim() || undefined)
+        return countOf(
+          await query(
+            c,
+            `SELECT COUNT(*) AS n FROM ${from}${p.where?.trim() ? ` WHERE ${p.where.trim()}${isCql(s.kind) ? ' ALLOW FILTERING' : ''}` : ''}`
+          )
+        )
+      }),
+    'data.cell': (p: { ds: string; ref: ObjRef; key: Record<string, Cell>; column: string; type?: string }) =>
+      this.sessions.get(p.ds, p.ref.catalog, 'data').use(async (c, d) => {
+        const s = this.source(p.ds)
+        if (d.cell) return d.cell(c, p.ref, p.key, p.column, p.type)
+        if (s.kind === 'couchbase') {
+          const where = `META(d).id = ${JSON.stringify(p.key['_id'])}`
+          const r = await d.browse!(c, p.ref, { offset: 0, limit: 1, where })
+          return r.rows[0]?.[r.columns.findIndex((x) => x.name === p.column)] ?? null
+        }
+        const info = (await d.describe(c, p.ref.schema ?? '', p.ref.name))[0],
+          types = Object.fromEntries((info?.columns ?? []).map((x) => [x.name, baseType(x)]))
+        const b = changeSql(s.kind, p.ref, { type: 'delete', key: p.key }, types, d.params)
+        let value: Cell = null
+        await c.run(
+          `SELECT ${quoteId(s.kind, p.column)} ${b.sql.replace(/^DELETE /, '')}`,
+          {
+            columns() {},
+            rows: (r) => {
+              value = r[0]?.[0] ?? null
+              return true
+            }
+          },
+          { params: b.params }
+        )
+        return value
+      }),
+    /** `types` are those of the page the edits were made on. */
+    'data.changes': (p: { ds: string; ref: ObjRef; changes: RowChange[]; types?: Record<string, string>; dryRun?: boolean }) =>
+      this.changes(p),
+
+    // ---- transfer --------------------------------------------------------
+    'export.start': async (p: {
+      ds: string
+      name: string
+      from:
+        | { type: 'table'; ref: ObjRef; where?: string; orderBy?: string }
+        | { type: 'result'; id: string; rows?: number[] }
+        | { type: 'sql'; sql: string; catalog?: string; schema?: string }
+        | { type: 'dump'; catalog?: string; schema: string; tables?: string[]; ddl: boolean; data: boolean; empty: boolean }
+      options: Omit<ExportOptions, 'kind'>
+    }) => {
+      const source = this.source(p.ds),
+        f = p.from
+      if (f.type === 'sql') guard({ ...source, readOnly: true }, f.sql)
+      let live: Connection | undefined
+      return this.job(
+        async (j) => {
+          const file = await this.files.create(p.name.replace(/[\\/:*?"<>|\x00-\x1f]/g, '_')),
+            out = new Out(file.path)
+          const sink = fileSink(out, { ...p.options, kind: source.kind }, (n) => {
+            this.progress(j, String(n))
+            if (j.cancelled) throw new DbError('Cancelled')
+          })
+          try {
+            if (f.type === 'result') {
+              const r = this.results.get(f.id),
+                rows = f.rows ? f.rows.map((i) => r.rows[i]!).filter(Boolean) : r.rows
+              sink.columns(r.columns)
+              for (let i = 0; i < rows.length; i += 1000) await sink.rows(rows.slice(i, i + 1000))
+            } else {
+              // A connection of its own: a long export must not hold up the grids.
+              const catalog = f.type === 'table' ? f.ref.catalog : f.catalog
+              const o = await openConnection(source, await this.secretsOf(p.ds), catalog, this.sessions.tunnels)
+              live = o.conn
+              try {
+                if (f.type === 'dump')
+                  await dump(o.conn, o.driver, source, f.schema, f.tables, f, out, (s) => {
+                    this.progress(j, s)
+                    if (j.cancelled) throw new DbError('Cancelled')
+                  })
+                else if (f.type === 'table' && o.driver.browse) {
+                  // One set of columns has to fit every page, and only the last page completes it: rows wait in a file.
+                  const wait = await this.files.create('rows'),
+                    hold = new Out(wait.path)
+                  let columns: Column[] = [],
+                    more = true,
+                    n = 0
+                  try {
+                    for (let offset = 0; more; offset += 1000) {
+                      if (j.cancelled) throw new DbError('Cancelled')
+                      const r = await o.driver.browse(o.conn, f.ref, {
+                        offset,
+                        limit: 1000,
+                        ...(f.where ? { where: f.where } : {}),
+                        ...(f.orderBy ? { orderBy: f.orderBy } : {})
+                      })
+                      for (const c of r.columns) if (!columns.some((x) => x.name === c.name)) columns = [...columns, c]
+                      const at = r.columns.map((c) => columns.findIndex((x) => x.name === c.name))
+                      await hold.write(
+                        r.rows
+                          .map((x) => {
+                            const y: Cell[] = []
+                            x.forEach((v, i) => {
+                              y[at[i]!] = v
+                            })
+                            return JSON.stringify(y) + '\n'
+                          })
+                          .join('')
+                      )
+                      more = r.hasMore && r.rows.length > 0
+                      this.progress(j, String((n += r.rows.length)))
+                    }
+                    await hold.end()
+                    sink.columns(columns)
+                    let batch: Cell[][] = []
+                    for await (const line of createInterface({ input: createReadStream(wait.path), crlfDelay: Infinity })) {
+                      const r = JSON.parse(line) as Cell[]
+                      batch.push(columns.map((_, i) => r[i] ?? null))
+                      if (batch.length >= 1000) {
+                        await sink.rows(batch)
+                        batch = []
+                      }
+                    }
+                    if (batch.length) await sink.rows(batch)
+                  } finally {
+                    await hold.end().catch(() => {})
+                    await this.files.drop(wait.id)
+                  }
+                } else {
+                  if (f.type === 'sql' && f.schema && o.conn.use) await o.conn.use(f.schema)
+                  const table = f.type === 'table' ? (await o.driver.describe(o.conn, f.ref.schema ?? '', f.ref.name))[0] : undefined
+                  const sql = f.type === 'sql' ? f.sql : exportSelect(source, table, f)
+                  sink.identity = !!table?.columns.some((c) => c.auto)
+                  sink.table = table
+                  const writable = p.options.format.startsWith('sql-')
+                    ? (table?.columns.filter((c) => c.generated).map((c) => c.name) ?? [])
+                    : []
+                  if (!writable.length) await o.conn.run(sql, sink)
+                  else {
+                    let keep: number[] = []
+                    await o.conn.run(sql, {
+                      columns: (c) => {
+                        keep = c.map((_, i) => i).filter((i) => !writable.includes(c[i]!.name))
+                        sink.columns(keep.map((i) => c[i]!))
+                      },
+                      rows: (r) => sink.rows(r.map((x) => keep.map((i) => x[i]!)))
+                    })
+                  }
+                }
+              } finally {
+                await o.conn.close()
+                o.release()
+              }
+            }
+            await sink.finish()
+            return { file: file.id, name: p.name, size: await out.end() }
+          } catch (e) {
+            await out.end().catch(() => {})
+            await this.files.drop(file.id)
+            throw e
+          }
+        },
+        async () => {
+          await live?.cancel()
+        }
+      ).id
+    },
+    'file.read': (p: { id: string; offset: number; length: number }) => this.files.read(p.id, p.offset, p.length),
+    'file.downloads': (p: { id: string }) => this.files.toDownloads(p.id),
+    'file.drop': (p: { id: string }) => this.files.drop(p.id),
+    'import.open': async (p: { ds: string; ref: ObjRef; columns: string[]; create?: TableInfo; truncate?: boolean }) => {
+      const source = this.source(p.ds)
+      if (source.readOnly) throw new DbError('This data source is read-only', { code: 'READ_ONLY' })
+      const o = await openConnection(source, await this.secretsOf(p.ds), p.ref.catalog, this.sessions.tunnels)
+      let made: string | undefined
+      try {
+        if (p.create)
+          for (const s of createTable(source.kind, p.create)) {
+            await o.conn.run(s, quiet)
+            made = `DROP TABLE ${qualify(source.kind, p.create)}`
+          }
+        const info = (await o.driver.describe(o.conn, p.ref.schema ?? '', p.ref.name))[0]
+        if (!info && !o.driver.browse) throw new DbError(`${p.ref.name} was not found`)
+        const columns = p.columns.map((name): Column => {
+          const c = info?.columns.find((x) => x.name === name)
+          if (!c && !o.driver.browse) throw new DbError(`Column ${name} was not found`)
+          const type = c ? baseType(c) : 'text'
+          return { name, type, kind: kindOfType(type) }
+        })
+        const tx = hasTx(source) && !!o.conn.begin
+        if (tx) await o.conn.begin!()
+        // DELETE, not TRUNCATE: it can still be undone when a later row fails.
+        // CQL has no DELETE for a whole table, and nothing to undo it with either.
+        if (p.truncate)
+          await o.conn.run(isCql(source.kind) ? truncateTable(source.kind, p.ref) : `DELETE FROM ${qualify(source.kind, p.ref)}`, quiet)
+        const id = randomUUID()
+        this.imports.set(id, {
+          writer: new RowWriter(o.conn, o.driver, source.kind, p.ref, columns, info),
+          conn: o.conn,
+          tx,
+          ...(made ? { made } : {}),
+          release: o.release,
+          tail: Promise.resolve()
+        })
+        return { id, transactional: tx }
+      } catch (e) {
+        if (made) await o.conn.run(made, quiet).catch(() => {})
+        await o.conn.close()
+        o.release()
+        throw e
+      }
+    },
+    'import.rows': async (p: { id: string; rows: Cell[][] }) => {
+      const i = this.imports.get(p.id)
+      if (!i) throw new DbError('This import has ended')
+      const step = i.tail.then(() => i.writer.write(p.rows))
+      i.tail = step.catch(() => {})
+      try {
+        await step
+      } catch (e: any) {
+        await this.endImport(p.id, false)
+        throw new DbError(e.message + (i.tx ? '\nNothing was saved.' : `\n${i.writer.written} rows before this were saved.`), {
+          code: e.code
+        })
+      }
+      return i.writer.written
+    },
+    'import.close': async (p: { id: string; commit: boolean }) => this.endImport(p.id, p.commit),
+    'copy.start': async (p: { from: { ds: string; ref: ObjRef; where?: string }; to: { ds: string; ref: ObjRef }; create: boolean }) => {
+      const a = this.source(p.from.ds),
+        b = this.source(p.to.ds)
+      if (b.readOnly) throw new DbError('The target data source is read-only', { code: 'READ_ONLY' })
+      const live: Connection[] = []
+      return this.job(
+        async (j) => {
+          const src = await openConnection(a, await this.secretsOf(a.id), p.from.ref.catalog, this.sessions.tunnels)
+          live.push(src.conn)
+          try {
+            const table = (await src.driver.describe(src.conn, p.from.ref.schema ?? '', p.from.ref.name))[0]
+            if (!table) throw new DbError(`${p.from.ref.name} was not found`)
+            const dst = await openConnection(b, await this.secretsOf(b.id), p.to.ref.catalog, this.sessions.tunnels)
+            live.push(dst.conn)
+            let tx = false,
+              made = false
+            try {
+              if (isMy(a.kind) && isMy(b.kind)) await oneZone(src.conn, dst.conn, !!p.from.where)
+              const target = translateTable(table, a.kind, b.kind, p.to.ref)
+              // Without it the text would get the code page the other database happens to use.
+              if (p.create && a.kind === 'sqlserver' && b.kind === 'sqlserver') {
+                const l = await collations(src.conn, p.from.ref)
+                for (const [i, c] of target.columns.entries()) target.columns[i] = await settle(dst.conn, c, l.get(c.name))
+              }
+              if (p.create && DIALECTS[b.kind].editStructure)
+                for (const s of createTable(b.kind, target)) {
+                  await dst.conn.run(s, quiet)
+                  made = true
+                }
+              const info = p.create ? target : (await dst.driver.describe(dst.conn, p.to.ref.schema ?? '', p.to.ref.name))[0]
+              tx = hasTx(b) && !!dst.conn.begin
+              if (tx) await dst.conn.begin!()
+              // DynamoDB fixes the types of its keys only.
+              const fixed = (c: ColumnInfo) => !c.generated && (b.kind !== 'dynamodb' || info?.primaryKey?.columns.includes(c.name))
+              const types = new Map((info?.columns ?? []).filter(fixed).map((c) => [c.name, baseType(c)]))
+              // The driver of SQL Server gives decimals as text, so the table itself is asked.
+              const given = new Map(src.driver.browse ? [] : table.columns.map((c) => [c.name, baseType(c)]))
+              const typeOf = (c: Column) => {
+                const type = types.get(c.name) ?? given.get(c.name) ?? c.type,
+                  parts = type.split(' | ')
+                // Only DynamoDB marks the text in a column of several types that could be taken for something else.
+                if (b.kind !== 'dynamodb' || a.kind === 'dynamodb') return type
+                return parts.every((x) => kindOfType(x) === kindOfType(parts[0]!)) ? parts[0]! : 'text'
+              }
+              let writer: RowWriter | undefined,
+                earlier = 0,
+                keep: number[] = [],
+                fit: ReturnType<typeof fitTimes>
+              const put = async (columns: Column[], rows: Cell[][]) => {
+                if (!writer) {
+                  // Without a fixed structure, the target's columns are only those of a few of its rows.
+                  const any = !types.size || !DIALECTS[b.kind].editStructure
+                  keep = columns.map((_, i) => i).filter((i) => any || types.has(columns[i]!.name))
+                  writer = new RowWriter(
+                    dst.conn,
+                    dst.driver,
+                    b.kind,
+                    p.to.ref,
+                    keep.map((i) => {
+                      const c = columns[i]!,
+                        type = typeOf(c)
+                      return { name: c.name, type, kind: kindOfType(type) }
+                    }),
+                    info
+                  )
+                  fit = fitTimes(
+                    a.kind,
+                    b.kind,
+                    keep.map((i) => typeOf(columns[i]!))
+                  )
+                }
+                if (rows.length) await writer.write(rows.map((r) => fit(keep.map((i) => r[i]!))))
+                this.progress(j, String(earlier + writer.written))
+                if (j.cancelled) throw new DbError('Cancelled')
+              }
+              if (src.driver.browse)
+                for (let offset = 0, more = true; more; offset += 1000) {
+                  const r = await src.driver.browse(src.conn, p.from.ref, {
+                    offset,
+                    limit: 1000,
+                    ...(p.from.where ? { where: p.from.where } : {})
+                  })
+                  earlier += writer?.written ?? 0
+                  writer = undefined
+                  await put(r.columns, r.rows)
+                  more = r.hasMore && r.rows.length > 0
+                }
+              else {
+                let columns: Column[] = []
+                await src.conn.run(exportSelect(a, table, p.from), {
+                  columns: (c) => {
+                    columns = c
+                  },
+                  rows: async (r) => {
+                    await put(columns, r)
+                    return true
+                  }
+                })
+              }
+              await writer?.finish()
+              if (tx) {
+                await dst.conn.commit!()
+                tx = false
+              }
+              made = false
+              // Oracle's sequence does not follow the rows, and moving it would commit them.
+              const id = b.kind === 'oracle' && p.create && writer?.written ? info?.columns.find((c) => c.auto) : undefined
+              if (id)
+                await dst.conn.run(
+                  `ALTER TABLE ${qualify(b.kind, p.to.ref)} MODIFY (${quoteId(b.kind, id.name)} GENERATED BY DEFAULT AS IDENTITY (START WITH LIMIT VALUE))`,
+                  quiet
+                )
+              return { rows: earlier + (writer?.written ?? 0) }
+            } catch (e) {
+              if (tx) await dst.conn.rollback!().catch(() => {})
+              // The table was made for this copy; left behind, it would stop the next try.
+              if (made) await dst.conn.run(`DROP TABLE ${qualify(b.kind, p.to.ref)}`, quiet).catch(() => {})
+              throw e
+            } finally {
+              await dst.conn.close()
+              dst.release()
+            }
+          } finally {
+            await src.conn.close()
+            src.release()
+          }
+        },
+        async () => {
+          await Promise.all(live.map((c) => c.cancel().catch(() => {})))
+        }
+      ).id
+    },
+    /** Where a name is used: foreign keys, and the source text of views, routines and triggers. */
+    'usages.start': async (p: { ds: string; catalog?: string; schema: string; name: string }) => {
+      const s = this.source(p.ds)
+      let live: Connection | undefined
+      return this.job(
+        async (j) => {
+          const o = await openConnection(s, await this.secretsOf(p.ds), p.catalog, this.sessions.tunnels)
+          live = o.conn
+          const hits: { ref: ObjRef; how: 'fk' | 'code'; line?: number; text: string }[] = [],
+            base = { ...(p.catalog ? { catalog: p.catalog } : {}), schema: p.schema }
+          const word = new RegExp(`(?<![\\p{L}\\p{N}_$#])${p.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}_$#])`, 'iu')
+          try {
+            for (const x of await o.driver.describe(o.conn, p.schema))
+              for (const f of x.foreignKeys)
+                if (f.refTable === p.name)
+                  hits.push({
+                    ref: { ...base, name: x.name, kind: 'table' },
+                    how: 'fk',
+                    text: `${f.name}: ${f.columns.join(', ')} → ${f.refTable} (${f.refColumns.join(', ')})`
+                  })
+            const objects = (await o.driver.objects(o.conn, p.schema)).filter((x) =>
+              [
+                'view',
+                'matview',
+                'function',
+                'aggregate',
+                'procedure',
+                'package',
+                'trigger',
+                ...(isCql(this.source(p.ds).kind) ? ['type'] : [])
+              ].includes(x.kind)
+            )
+            for (const [i, x] of objects.entries()) {
+              if (j.cancelled) throw new DbError('Cancelled')
+              this.progress(j, `${i + 1}/${objects.length} ${x.name}`)
+              const ref: ObjRef = { ...base, name: x.name, kind: x.kind, ...(x.detail ? { detail: x.detail } : {}) },
+                text = await o.driver.ddl?.(o.conn, ref).catch(() => undefined)
+              // An object always names itself in its own first line.
+              const lines = (text ?? '').split('\n'),
+                n = lines.findIndex((l, k) => word.test(k === 0 && x.name === p.name ? l.replace(word, '') : l))
+              if (n >= 0) hits.push({ ref, how: 'code', line: n + 1, text: lines[n]!.trim().slice(0, 300) })
+            }
+          } finally {
+            await o.conn.close()
+            o.release()
+          }
+          return hits
+        },
+        async () => {
+          await live?.cancel()
+        }
+      ).id
+    },
+    'accounts.list': (p: { ds: string; catalog?: string }) => {
+      const k = this.source(p.ds).kind
+      if (!hasAccounts(k)) throw new DbError(`${DIALECTS[k].label}: users are not available here`)
+      return this.meta(p.ds, p.catalog, (c) => listAccounts(k, c))
+    },
+    'accounts.grants': (p: { ds: string; catalog?: string; account: Account }) =>
+      this.meta(p.ds, p.catalog, (c) => accountGrants(this.source(p.ds).kind, c, p.account)),
+
+    /** How the name of this MySQL database has to be written: as a pattern (false), or as it is (true) with partial_revokes on. Taking a grant back uses the ways it was given. */
+    'accounts.plain': (p: { ds: string; catalog?: string; account: Account; schema: string; on: boolean }) =>
+      this.meta(p.ds, p.catalog, async (c): Promise<boolean[]> => {
+        const k = this.source(p.ds).kind
+        if (!isMy(k) || !/[\\_%]/.test(p.schema)) return [false]
+        if (p.on) return [Number((await tryQuery(c, 'SELECT @@global.partial_revokes AS v'))[0]?.['v'] ?? 0) === 1]
+        const have = (await accountGrants(k, c, p.account)).join('\n'),
+          as = [false, true].filter((plain) =>
+            have.includes(` ON ${quoteId(k, plain ? p.schema : p.schema.replace(/[\\_%]/g, '\\$&'))}.* `)
+          )
+        return as.length ? as : [false]
+      }),
+
+    /** Compares the rows of two tables by key, in any order and across databases. */
+    'datadiff.start': async (p: {
+      from: { ds: string; ref: ObjRef; where?: string }
+      to: { ds: string; ref: ObjRef; where?: string }
+      key?: string[]
+    }) => {
+      const a = this.source(p.from.ds),
+        b = this.source(p.to.ds),
+        live: Connection[] = []
+      for (const s of [a, b])
+        if (!DIALECTS[s.kind].sql || isCql(s.kind) || ['dynamodb', 'couchbase'].includes(s.kind))
+          throw new DbError(`${DIALECTS[s.kind].label}: data cannot be compared here`)
+      return this.job(
+        async (j) => {
+          const open = async (s: DataSource, ref: ObjRef) => {
+            const o = await openConnection(s, await this.secretsOf(s.id), ref.catalog, this.sessions.tunnels)
+            live.push(o.conn)
+            return o
+          }
+          const x = await open(a, p.from.ref)
+          try {
+            const y = await open(b, p.to.ref)
+            try {
+              const [ta, tb] = [
+                (await x.driver.describe(x.conn, p.from.ref.schema ?? '', p.from.ref.name))[0],
+                (await y.driver.describe(y.conn, p.to.ref.schema ?? '', p.to.ref.name))[0]
+              ]
+              if (!ta || !tb) throw new DbError(`${(ta ? p.to : p.from).ref.name} was not found`)
+              // The target's zone: what is written later is written in it.
+              if (isMy(a.kind) && isMy(b.kind)) await oneZone(y.conn, x.conn, true)
+              const key = p.key?.length ? p.key : keyOf(tb).length ? keyOf(tb) : keyOf(ta)
+              // Names meet without case, so ID in one database is id in the other.
+              const pairs = tb.columns
+                .filter((c) => !c.generated)
+                .flatMap((c) => {
+                  const f =
+                    ta.columns.find((z) => z.name === c.name) ?? ta.columns.find((z) => z.name.toLowerCase() === c.name.toLowerCase())
+                  return f ? [{ to: c, from: f }] : []
+                })
+              const columns = pairs.map((q): Column => ({ name: q.to.name, type: baseType(q.to), kind: kindOfType(baseType(q.to)) }))
+              if (!key.length) throw new DbError('These tables have no key; name the columns that identify a row')
+              for (const k of key) if (!columns.some((c) => c.name === k)) throw new DbError(`Column ${k} is not in both tables`)
+              const d = new DataDiffer(columns, key, a.kind === 'oracle' || b.kind === 'oracle'),
+                read = (...x: Parameters<Service['readSide']> extends [Job, ...infer R] ? R : never) => this.readSide(j, ...x)
+              const fit = fitTimes(
+                a.kind,
+                b.kind,
+                columns.map((c) => c.type)
+              )
+              await read(
+                b,
+                y.conn,
+                tb,
+                p.to,
+                pairs.map((q) => q.to.name),
+                (r) => d.addTarget(r)
+              )
+              await read(
+                a,
+                x.conn,
+                ta,
+                p.from,
+                pairs.map((q) => q.from.name),
+                (r) => d.addSource(r.map(fit))
+              )
+              d.finish()
+              const id = randomUUID()
+              this.diffs.set(id, {
+                ds: b.id,
+                ref: p.to.ref,
+                ...(p.to.where ? { where: p.to.where } : {}),
+                columns,
+                key,
+                rows: d.rows,
+                same: d.same
+              })
+              // Only the last few are kept; each can be large.
+              for (const old of [...this.diffs.keys()].slice(0, -4)) this.diffs.delete(old)
+              const count = (s: DiffStatus) => d.rows.reduce((n, r) => n + (r.status === s ? 1 : 0), 0)
+              return {
+                id,
+                columns,
+                key,
+                same: d.same,
+                added: count('added'),
+                changed: count('changed'),
+                removed: count('removed'),
+                skipped: [...ta.columns, ...tb.columns]
+                  .filter((c) => !pairs.some((q) => q.to.name.toLowerCase() === c.name.toLowerCase()))
+                  .map((c) => c.name)
+              }
+            } finally {
+              await y.conn.close()
+              y.release()
+            }
+          } finally {
+            await x.conn.close()
+            x.release()
+          }
+        },
+        async () => {
+          await Promise.all(live.map((c) => c.cancel().catch(() => {})))
+        }
+      ).id
+    },
+    'datadiff.page': async (p: { id: string; only: DiffStatus[]; offset: number; limit: number }) => {
+      const d = this.diffOf(p.id),
+        rows = d.rows.filter((r) => p.only.includes(r.status)),
+        cut = (r?: Cell[]) => r?.map((v) => (typeof v === 'string' && v.length > 500 ? v.slice(0, 500) + '…' : v))
+      return {
+        total: rows.length,
+        rows: rows
+          .slice(p.offset, p.offset + Math.min(p.limit, 500))
+          .map((r) => ({ ...r, ...(r.a ? { a: cut(r.a)! } : {}), ...(r.b ? { b: cut(r.b)! } : {}) }))
+      }
+    },
+    /** The first statements, to read before anything runs. */
+    'datadiff.sql': async (p: { id: string; only: DiffStatus[]; limit: number }) => {
+      const d = this.diffOf(p.id),
+        k = this.source(d.ds).kind,
+        all = diffChanges(d, p.only),
+        types = Object.fromEntries(d.columns.map((c) => [c.name, c.type]))
+      return { total: all.length, sql: all.slice(0, Math.min(p.limit, 2000)).map((c) => changeSql(k, d.ref, c, types, 'inline').sql) }
+    },
+    'datadiff.apply': async (p: { id: string; only: DiffStatus[] }) => {
+      const d = this.diffOf(p.id)
+      return this.job(async (j) => {
+        await this.checkTarget(j, d, p.only)
+        const l = await this.changes({ ds: d.ds, ref: d.ref, changes: diffChanges(d, p.only) }, (n) => {
+          this.progress(j, String(n))
+          if (j.cancelled) throw new DbError('Cancelled')
+        })
+        this.diffs.delete(p.id)
+        return { changes: l.length }
+      }).id
+    },
+    'search.start': async (p: { ds: string; catalog?: string; schema: string; text: string; tables?: string[] }) => this.search(p),
+
+    // ---- history, workbench ---------------------------------------------
+    'history.list': async () => this.history,
+    'history.clear': async () => {
+      this.history = []
+      await this.host.storage.delete('history')
+    },
+    /** Opens the wide view in the focused workspace, when its files are on this computer. */
+    'workbench.open': async (p: { text?: string }) => {
+      const w = (await this.host.workspaces()).find((x) => x.focused)
+      if (!w) return { opened: false, reason: 'no-workspace' }
+      if (!w.local || !existsSync(w.path)) return { opened: false, reason: 'remote' }
+      const dir = join(w.path, '.orca-db'),
+        file = join(dir, 'workbench.orcadb')
+      await mkdir(dir, { recursive: true })
+      // The folder ignores itself, so it never shows up in the project's changes.
+      if (!existsSync(join(dir, '.gitignore'))) await writeFile(join(dir, '.gitignore'), '*\n')
+      if (!existsSync(file)) await writeFile(file, p.text ?? '')
+      await this.host.openFile(w.id, '.orca-db/workbench.orcadb')
+      return { opened: true }
+    }
+  }
+
+  // ---- helpers -----------------------------------------------------------
+  private readonly diffs = new Map<string, DataDiff>()
+  private diffOf(id: string): DataDiff {
+    const d = this.diffs.get(id)
+    if (!d) throw new DbError('This comparison is no longer in memory; run it again')
+    return d
+  }
+  private meta<T>(ds: string, catalog: string | undefined, fn: (c: Connection, d: Driver) => Promise<T>): Promise<T> {
+    return this.sessions.get(ds, catalog, 'meta').use(fn)
+  }
+
+  private job(run: (j: Job) => Promise<unknown>, cancel: () => Promise<void> = async () => {}): { id: string; state: JobState } {
+    const id = randomUUID(),
+      state: JobState = { id, done: false, statements: [], current: 0, total: 0 }
+    const j: Job = { state, cancel, wake: [], cancelled: false, ended: Promise.resolve() }
+    this.jobs.set(id, j)
+    for (const [k, x] of this.jobs) if (x.finishedAt && Date.now() - x.finishedAt > 5 * 60_000) this.jobs.delete(k)
+    j.ended = run(j)
+      .then(
+        (v) => {
+          if (v !== undefined) state.value = v
+        },
+        (e) => {
+          state.error = j.cancelled ? 'Cancelled' : e.message
+          if (e.code) state.value = { code: e.code }
+        }
+      )
+      .finally(() => {
+        state.done = true
+        j.finishedAt = Date.now()
+        this.wake(j)
+      })
+    return { id, state }
+  }
+  private wake(j: Job): void {
+    for (const f of j.wake.splice(0)) f()
+  }
+  private progress(j: Job, s: string): void {
+    if (j.state.progress !== s) {
+      j.state.progress = s
+      this.wake(j)
+    }
+  }
+
+  private historyTimer: NodeJS.Timeout | undefined
+  private remember(h: HistoryItem): void {
+    // Statements that set passwords stay out of the stored history.
+    if (hasSecret(h.sql, this.sources.find((s) => s.id === h.ds)?.kind))
+      h = { ...h, sql: `${/^\s*[A-Za-z]+/.exec(h.sql)?.[0].trim() ?? ''} … (not kept: may contain a password)` }
+    if (this.history[0]?.sql === h.sql && this.history[0].ds === h.ds) this.history.shift()
+    this.history.unshift(h)
+    this.history.length = Math.min(this.history.length, 300)
+    this.historyTimer ??= setTimeout(() => {
+      this.historyTimer = undefined
+      void this.host.storage.set('history', this.history).catch(() => {})
+    }, 1500)
+  }
+
+  private async readSide(
+    j: Job,
+    s: DataSource,
+    c: Connection,
+    t: TableInfo,
+    side: { ref: ObjRef; where?: string },
+    names: string[],
+    put: (rows: Cell[][]) => void
+  ): Promise<void> {
+    let at: number[] = [],
+      n = 0
+    await c.run(exportSelect(s, t, side), {
+      columns: (l) => {
+        at = names.map((z) => l.findIndex((w) => w.name === z))
+      },
+      rows: (rows) => {
+        if (j.cancelled) throw new DbError('Cancelled')
+        put(rows.map((r) => at.map((i) => r[i] ?? null)))
+        this.progress(j, `${side.ref.name}: ${(n += rows.length)}`)
+        return true
+      }
+    })
+  }
+  /** Someone may have worked on the target while the differences were being read. */
+  private async checkTarget(j: Job, d: DataDiff, only: DiffStatus[]): Promise<void> {
+    if (this.source(d.ds).readOnly || !d.rows.some((r) => r.b && only.includes(r.status))) return
+    const s = this.source(d.ds),
+      o = await openConnection(s, await this.secretsOf(s.id), d.ref.catalog, this.sessions.tunnels),
+      now = stillSame(d, only)
+    try {
+      const t = (await o.driver.describe(o.conn, d.ref.schema ?? '', d.ref.name))[0]
+      if (!t) throw new DbError(`${d.ref.name} was not found`)
+      await this.readSide(
+        j,
+        s,
+        o.conn,
+        t,
+        d,
+        d.columns.map((c) => c.name),
+        (r) => now.add(r)
+      )
+      now.end()
+    } finally {
+      await o.conn.close()
+      o.release()
+    }
+  }
+  /** Table structures of recent pages, so paging does not read the catalog every time. */
+  private readonly shapes = new Map<string, { at: number; table: TableInfo | undefined }>()
+  private async shape(s: DataSource, c: Connection, d: Driver, ref: ObjRef, fresh: boolean): Promise<TableInfo | undefined> {
+    const id = JSON.stringify([s.id, ref.catalog ?? '', ref.schema ?? '', ref.name]),
+      have = this.shapes.get(id)
+    if (have && !fresh && Date.now() - have.at < 60_000) return have.table
+    const table = (await d.describe(c, ref.schema ?? '', ref.name))[0]
+    if (this.shapes.size > 200) this.shapes.clear()
+    this.shapes.set(id, { at: Date.now(), table })
+    return table
+  }
+  private forgetShapes(ds: string): void {
+    for (const k of this.shapes.keys()) if ((JSON.parse(k) as string[])[0] === ds) this.shapes.delete(k)
+  }
+
+  private async page(s: DataSource, c: Connection, d: Driver, p: PageRequest): Promise<PageResult> {
+    const t0 = performance.now(),
+      limit = Math.min(Math.max(1, p.limit), 5000),
+      ms = () => Math.round(performance.now() - t0)
+    if (d.browse) {
+      const r = await d.browse(c, p.ref, {
+          offset: p.offset,
+          limit,
+          ...(p.where ? { where: p.where } : {}),
+          ...(p.orderBy ? { orderBy: p.orderBy } : {})
+        }),
+        t = trimPage(r.rows)
+      return {
+        columns: r.columns,
+        rows: t.rows,
+        cut: t.cut,
+        hasMore: r.hasMore || !t.full,
+        key: s.readOnly ? [] : r.key,
+        sql: r.statement,
+        ms: ms(),
+        ...(s.readOnly ? { readOnlyReason: 'read-only' } : r.readOnlyReason ? { readOnlyReason: r.readOnlyReason } : {})
+      }
+    }
+    for (const part of [p.where, p.orderBy]) if (part) checkFragment(s, part)
+    const table = await this.shape(s, c, d, p.ref, !!p.fresh)
+    let key = keyOf(table),
+      rowId: string | undefined,
+      reason: string | undefined
+    if (table && table.kind !== 'table') {
+      key = []
+      reason = 'view'
+    } else if (s.readOnly) {
+      key = []
+      reason = 'read-only'
+    } else if (s.kind === 'clickhouse') {
+      key = []
+      reason = 'clickhouse'
+    } else if (!key.length) {
+      if (s.kind === 'sqlite' && hasRowId(table)) {
+        rowId = 'rowid'
+        key = ['rowid']
+      } else reason = 'no-key'
+    }
+    const sql = selectPage(s.kind, table, p.ref, {
+      offset: p.offset,
+      limit: limit + 1,
+      ...(p.where ? { where: p.where } : {}),
+      ...(p.orderBy ? { orderBy: p.orderBy } : {}),
+      ...(rowId ? { rowId } : {})
+    })
+    // These have no OFFSET, so earlier rows are read and passed over.
+    const skip = isCql(s.kind) || s.kind === 'jdbc' ? p.offset : 0
+    let columns: Column[] = [],
+      seen = 0
+    const rows: Cell[][] = []
+    await c.run(
+      sql,
+      {
+        columns: (x) => {
+          columns = x
+        },
+        rows: (r) => {
+          for (const x of r) if (seen++ >= skip && rows.length <= limit) rows.push(x)
+          return rows.length <= limit
+        }
+      },
+      { maxRows: skip + limit + 1 }
+    )
+    if (table)
+      columns = columns.map((x) => {
+        const i = table.columns.find((y) => y.name === x.name)
+        return i
+          ? {
+              name: x.name,
+              type: i.type,
+              kind:
+                x.kind === 'number' && kindOfType(baseType(i)) === 'bool' && s.kind !== 'sqlite'
+                  ? 'bool'
+                  : kindOfType(baseType(i)) === 'number'
+                    ? 'number'
+                    : x.kind
+            }
+          : x
+      })
+    const more = rows.length > limit,
+      t = trimPage(rows.slice(0, limit))
+    return {
+      columns,
+      rows: t.rows,
+      cut: t.cut,
+      hasMore: more || !t.full,
+      key,
+      sql: selectPage(s.kind, undefined, p.ref, {
+        offset: p.offset,
+        limit,
+        ...(p.where ? { where: p.where } : {}),
+        ...(p.orderBy ? { orderBy: p.orderBy } : {})
+      }),
+      ms: ms(),
+      ...(table ? { table } : {}),
+      ...(reason ? { readOnlyReason: reason } : {})
+    }
+  }
+
+  private async changes(
+    p: { ds: string; ref: ObjRef; changes: RowChange[]; types?: Record<string, string>; dryRun?: boolean },
+    onRow?: (n: number) => void
+  ): Promise<string[]> {
+    const s = this.source(p.ds)
+    if (s.readOnly && !p.dryRun) throw new DbError('This data source is read-only', { code: 'READ_ONLY' })
+    return this.sessions.get(p.ds, p.ref.catalog, 'data').use(async (c, d) => {
+      if (d.applyChanges)
+        return d.applyChanges(c, p.ref, p.changes, !!p.dryRun).catch((e) => {
+          throw e instanceof DbError && e.saved !== undefined
+            ? new DbError(e.message + (e.saved ? `\nThe first ${e.saved} change(s) were saved.` : '\nNothing was saved.'), {
+                code: e.code!
+              })
+            : e
+        })
+      const info = (await d.describe(c, p.ref.schema ?? '', p.ref.name))[0]
+      const types = Object.fromEntries((info?.columns ?? []).map((x) => [x.name, baseType(x)]))
+      // Without a fixed structure, what `describe` knows comes from a few rows, and not from the ones that were edited.
+      if (d.browse) for (const [n, type] of Object.entries(p.types ?? {})) if (type !== 'null') types[n] = type
+      const identity = s.kind === 'postgres' ? (info?.columns ?? []).filter((x) => x.auto).map((x) => x.name) : []
+      const preview = p.changes.map((ch) => changeSql(s.kind, p.ref, ch, types, 'inline', identity).sql)
+      if (p.dryRun) return preview
+      const key = keyOf(info),
+        own = s.kind === 'sqlite' && !key.length && hasRowId(info) ? ['rowid'] : key
+      // An edit may only ever name one row, whatever the caller says its key is.
+      for (const ch of p.changes)
+        if (ch.type !== 'insert' && (!own.length || own.some((k) => !(k in (ch.key ?? {})))))
+          throw new DbError('This table has no key that names a single row')
+      if (s.kind === 'sqlserver') {
+        const pages = new CodePages(c, p.ref)
+        for (const x of info?.columns ?? [])
+          await pages.check(
+            x,
+            p.changes.map((ch) => {
+              const v = ch.values?.[x.name]
+              return typeof v === 'string' ? v : undefined
+            })
+          )
+      }
+      const tx = hasTx(s) && !!c.begin
+      if (tx) await c.begin!()
+      let done = 0
+      // SQL Server takes a value for an identity column only when told so, one table at a time.
+      const ids = s.kind === 'sqlserver' ? new Set(info?.columns.filter((x) => x.auto).map((x) => x.name)) : undefined,
+        given = (ch: RowChange) =>
+          ch.type === 'insert' && Object.entries(ch.values ?? {}).some(([n, v]) => !!ids?.has(n) && v !== null && typeof v !== 'object')
+      let on = false
+      const numbers = async (want: boolean) => {
+        if (want !== on) {
+          await c.run(`SET IDENTITY_INSERT ${qualify(s.kind, p.ref)} ${want ? 'ON' : 'OFF'}`, quiet)
+          on = want
+        }
+      }
+      const [before, after] =
+        isMy(s.kind) && p.changes.some((ch) => ch.type === 'insert') ? [KEEP_ZERO, 'SET SESSION sql_mode = @odbt_mode'] : []
+      try {
+        if (before) await c.run(before, quiet)
+        for (const [i, ch] of p.changes.entries()) {
+          if (ch.type === 'insert') await numbers(given(ch))
+          const b = changeSql(s.kind, p.ref, ch, types, d.params, identity),
+            r = await c.run(b.sql, quiet, { params: b.params })
+          if (r.affected !== undefined && r.affected !== 1 && s.kind !== 'clickhouse' && !isCql(s.kind))
+            throw new DbError(
+              r.affected === 0
+                ? `The row was changed or deleted by someone else: ${preview[i]}`
+                : `This would change ${r.affected} rows: ${preview[i]}`,
+              { code: 'NOT_ONE_ROW' }
+            )
+          done++
+          if (onRow && done % 100 === 0) onRow(done)
+        }
+        await numbers(false)
+        // Most rows bring no number of their own, and then there is nothing to look up.
+        const numbered = (info?.columns ?? [])
+          .filter(
+            (x) =>
+              (x.auto || /\bnextval\(/.test(x.default ?? '')) &&
+              p.changes.some((ch) => {
+                const v = ch.type === 'insert' ? ch.values?.[x.name] : undefined
+                return v !== undefined && v !== null && typeof v !== 'object'
+              })
+          )
+          .map((x) => x.name)
+        if (numbered.length) await followRows(c, s.kind, p.ref, numbered)
+        if (after) await c.run(after, quiet)
+        if (tx) await c.commit!()
+      } catch (e: any) {
+        if (tx) await c.rollback!().catch(() => {})
+        if (after) await c.run(after, quiet).catch(() => {})
+        await numbers(false).catch(() => {})
+        throw new DbError(e.message + (tx || !done ? '\nNothing was saved.' : `\nThe first ${done} change(s) were saved.`), {
+          code: e.code
+        })
+      }
+      return preview
+    })
+  }
+
+  private async endImport(id: string, commit: boolean): Promise<number> {
+    const i = this.imports.get(id)
+    if (!i) return 0
+    this.imports.delete(id)
+    await i.tail
+    try {
+      if (commit) await i.writer.finish()
+      if (i.tx) await (commit ? i.conn.commit!() : i.conn.rollback!())
+      if (!commit && i.made && (i.tx || !i.writer.written)) await i.conn.run(i.made, quiet).catch(() => {})
+    } finally {
+      await i.conn.close()
+      i.release()
+    }
+    return commit || !i.tx ? i.writer.written : 0
+  }
+
+  private async search(p: { ds: string; catalog?: string; schema: string; text: string; tables?: string[] }): Promise<string> {
+    const s = this.source(p.ds),
+      k = s.kind
+    if ((!DIALECTS[k].sql && k !== 'mongodb') || k === 'dynamodb' || isCql(k) || k === 'couchbase')
+      throw new DbError(`${DIALECTS[k].label}: search is not available`)
+    let live: Connection | undefined
+    return this.job(
+      async (j) => {
+        const o = await openConnection(s, await this.secretsOf(p.ds), p.catalog, this.sessions.tunnels)
+        live = o.conn
+        const hits: { ref: ObjRef; columns: Column[]; rows: Cell[][]; where: string; more: boolean }[] = [],
+          skipped: string[] = []
+        try {
+          const tables = (await o.driver.describe(o.conn, p.schema)).filter(
+            (t) => t.kind !== 'view' && (!p.tables || p.tables.includes(t.name))
+          )
+          for (const [i, t] of tables.entries()) {
+            if (j.cancelled) throw new DbError('Cancelled')
+            this.progress(j, `${i + 1}/${tables.length} ${t.name}`)
+            const cols = t.columns.filter((c) => kindOfType(baseType(c)) !== 'binary')
+            if (!cols.length) continue
+            const ref: ObjRef = {
+              ...(p.catalog ? { catalog: p.catalog } : {}),
+              schema: p.schema,
+              name: t.name,
+              kind: t.kind === 'collection' ? 'collection' : 'table'
+            }
+            const where =
+              k === 'mongodb'
+                ? JSON.stringify({
+                    $or: cols
+                      .filter((c) => /string/.test(c.type))
+                      .map((c) => ({ [c.name]: { $regex: p.text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' } }))
+                  })
+                : cols.map((c) => likeSql(s, c.name, p.text)).join(' OR ')
+            if (k === 'mongodb' && where === '{"$or":[]}') continue
+            try {
+              const r = await this.page(s, o.conn, o.driver, { ref, offset: 0, limit: 20, where })
+              if (r.rows.length)
+                hits.push({
+                  ref,
+                  columns: r.columns,
+                  rows: r.rows.map((x) => x.map((c) => (typeof c === 'string' ? c.slice(0, 200) : c))),
+                  where,
+                  more: r.hasMore
+                })
+            } catch (e: any) {
+              if (j.cancelled) throw e
+              skipped.push(`${t.name}: ${e.message.split('\n')[0]}`)
+            }
+          }
+        } finally {
+          await o.conn.close()
+          o.release()
+        }
+        return { hits, skipped }
+      },
+      async () => {
+        await live?.cancel()
+      }
+    ).id
+  }
+
+  async stop(): Promise<void> {
+    if (this.historyTimer) {
+      clearTimeout(this.historyTimer)
+      await this.host.storage.set('history', this.history).catch(() => {})
+    }
+    const running = [...this.jobs.values()].filter((j) => !j.state.done)
+    for (const j of running) {
+      j.cancelled = true
+      j.cancel().catch(() => {})
+    }
+    await within(Promise.all(running.map((j) => j.ended)), 2000)
+    await within(Promise.all([...this.imports.keys()].map((id) => this.endImport(id, false))), 2000)
+    await this.sessions.closeAll()
+    await this.files.dispose()
+  }
+}
+
+const countOf = (r: Record<string, any>[]): number => Number(Object.values(r[0] ?? { n: 0 })[0])
+/** Columns that name exactly one row: the primary key, else a unique index without NULLs. */
+function keyOf(t: TableInfo | undefined): string[] {
+  if (!t) return []
+  if (t.primaryKey?.columns.length) return t.primaryKey.columns
+  return (
+    t.indexes.find(
+      (i) =>
+        i.unique &&
+        !i.def &&
+        !/ WHERE /.test(i.body ?? '') &&
+        !/\(\d+\)|^\(\(/.test(i.body ?? '') &&
+        i.columns.length &&
+        i.columns.every((c) => t.columns.some((x) => x.name === c && !x.nullable))
+    )?.columns ?? []
+  )
+}
+/** SQLite numbers the rows of a table without a key itself, unless told not to. */
+const hasRowId = (t: TableInfo | undefined): boolean =>
+  t?.kind === 'table' && t.suffix !== 'WITHOUT ROWID' && !t.columns.some((x) => x.name.toLowerCase() === 'rowid')
+/** Statements that may hold a password in any of the places databases take one. Better a gap in the history than a password on disk. */
+function hasSecret(sql: string, kind?: DataSource['kind']): boolean {
+  if (kind === 'redis') return /^\s*(auth|acl|hello|migrate|eval\w*|fcall\w*)\b|\b(requirepass|masterauth|masteruser|\w*pass\w*)/i.test(sql)
+  if (
+    /(password|passwd|passphrase|pwd|secret|credentials?|identified|api_?key|access_?key|sas_?token|private_?key)\b|\bpass\s*[:=]|\bsp_(addlogin|password|addlinkedsrvlogin|addlinkedserver|addapprole|setapprole)\b|\b(openrowset|opendatasource|crypt|hashbytes|pgp_sym_\w+|encrypt\w*|decrypt\w*|aes_\w+|dblink\w*)\s*\(|\bdb\s*\.\s*auth\s*\(/i.test(
+      sql
+    )
+  )
+    return true
+  // user:password@host, and ClickHouse functions that take a password by position.
+  return (
+    /:\/\/[^\s/@:'"]*:[^\s/@]+@/.test(sql) ||
+    (kind === 'clickhouse' && /\b(s3|gcs|azureBlobStorage|mysql|postgresql|mongodb|redis|remote|jdbc|odbc)\w*\s*\(/i.test(sql))
+  )
+}
+/** WHERE and ORDER BY text goes into a SELECT; it must not be able to end it. */
+function checkFragment(s: DataSource, part: string): void {
+  // An open quote would swallow the SQL after it, and let a second fragment close it. The mark shows if one does.
+  const code = codeOnly(`${part}\n\u0001`, s.kind)
+  if (!code.endsWith('\u0001')) throw new DbError('Unclosed quote or comment in the filter')
+  if (code.includes(';')) throw new DbError('A filter cannot contain ;')
+  let depth = 0
+  for (const c of code) {
+    if (c === '(') depth++
+    else if (c === ')' && --depth < 0) throw new DbError('Unbalanced ) in the filter')
+  }
+  if (hasComment(part, s.kind)) throw new DbError('A filter cannot contain comments')
+  guard({ ...s, readOnly: true }, `SELECT 1 WHERE ${part}`)
+}
+
+function likeSql(s: DataSource, col: string, text: string): string {
+  const k = s.kind,
+    q = quoteId(k, col),
+    esc = text
+      .replace(/[\\%_[]/g, (c) => (c === '[' && k !== 'sqlserver' ? c : `!${c}`))
+      .replaceAll('!\\', '\\')
+      .replace(/!(?![%_[])/g, '!!')
+  const pat = literal(k, `%${esc}%`)
+  if (isPg(k)) return `${q}::text ILIKE ${pat} ESCAPE '!'`
+  if (isMy(k)) return `CAST(${q} AS CHAR) LIKE ${pat} ESCAPE '!'`
+  if (k === 'sqlserver') return `CAST(${q} AS nvarchar(max)) LIKE ${pat} ESCAPE '!'`
+  if (k === 'oracle') return `UPPER(TO_CHAR(${q})) LIKE UPPER(${pat}) ESCAPE '!'`
+  if (k === 'clickhouse') return `positionCaseInsensitiveUTF8(toString(${q}), ${literal(k, text)}) > 0`
+  if (k === 'jdbc') return `UPPER(CAST(${q} AS VARCHAR(4000))) LIKE UPPER(${pat}) ESCAPE '!'`
+  return `CAST(${q} AS TEXT) LIKE ${pat} ESCAPE '!'`
+}
+/** Whether statements that ran left foreign key checks off, or the mode and time zone of a dump, which puts them back further down. */
+function unsettled(ran: string[]): boolean {
+  let keys = false,
+    mode = false,
+    dump = false,
+    dates = false
+  for (const s of ran) {
+    // A long INSERT, or a value that reads like a setting, is none.
+    if (!/^\s*(set|pragma|declare @language|\/\*!)/i.test(s)) continue
+    if (/^\s*set\s+dateformat\b/i.test(s)) dates = true
+    else if (/\bset\s+language\b/i.test(s)) dates = false
+    if (/\bforeign_key(_check)?s\s*=/i.test(s)) keys = /\bforeign_key(_check)?s\s*=\s*(0|off)\b/i.test(s)
+    if (/@odbt_sql_mode\s*=/i.test(s)) dump = true
+    if (dump && /\bsql_mode\s*=/i.test(s)) mode = !/\bsql_mode\s*=\s*@odbt_sql_mode\b/i.test(s)
+  }
+  return keys || mode || dates
+}
+function exportSelect(s: DataSource, table: TableInfo | undefined, f: { ref: ObjRef; where?: string; orderBy?: string }): string {
+  for (const part of [f.where, f.orderBy]) if (part) checkFragment(s, part)
+  const one = selectPage(s.kind, table, f.ref, {
+    offset: 0,
+    limit: 1,
+    ...(f.where ? { where: f.where } : {}),
+    ...(f.orderBy ? { orderBy: f.orderBy } : {})
+  })
+  return one
+    .replace(
+      s.kind === 'sqlserver' || s.kind === 'oracle' ? / OFFSET 0 ROWS FETCH NEXT 1 ROWS ONLY$/ : / LIMIT 1( ALLOW FILTERING)?$/,
+      '$1'
+    )
+    .replace(/ ORDER BY \(SELECT NULL\)(\$1)?$/, '')
+    .replace(/\$1$/, '')
+}
+/** Keeps only known fields, so nothing secret typed elsewhere ends up in plain storage. */
+function clean(s: DataSource): DataSource {
+  if (!DIALECTS[s.kind]) throw new DbError(`Unknown database kind ${s.kind}`)
+  const { id, name, kind, host, port, database, user, file, ssl, ssh, aws, options, jdbc, color, folder, project, readOnly } = s
+  if (!name?.trim()) throw new DbError('Enter a name')
+  if (
+    jdbc?.url &&
+    (/(pass|passwd|password|passphrase|pwd|token|secret|private_?key|access_?key|api_?key)\s*=\s*[^;&\s]+/i.test(jdbc.url) ||
+      /\/\/[^/@?;]*:[^/@?;]+@|:[^/@:?;]+\/[^/@?;]+@/.test(jdbc.url))
+  )
+    throw new DbError('Put the password in the password field, not in the URL')
+  return JSON.parse(
+    JSON.stringify({
+      id: id || randomUUID(),
+      name: name.trim(),
+      kind,
+      host,
+      port,
+      database,
+      user,
+      file,
+      ssl,
+      ssh,
+      aws: aws && (kind === 'keyspaces' || kind === 'dynamodb') ? { auth: aws.auth, profile: aws.profile } : undefined,
+      options,
+      jdbc,
+      color,
+      folder,
+      project: project ? { key: project.key, name: project.name } : undefined,
+      readOnly
+    })
+  ) as DataSource
+}
+/** Moves options that are secrets by their name out of the source, which is stored as plain text. */
+function hideOptions(source: DataSource, given: Secrets | undefined, old: Secrets): { source: DataSource; secrets: Secrets } {
+  const before = old.options ? (JSON.parse(old.options) as Record<string, string>) : {},
+    kept: Record<string, string> = {},
+    options = { ...source.options }
+  for (const [k, v] of Object.entries(options)) {
+    if (!isSecret(k, v)) continue
+    if (v !== MASK) kept[k] = v
+    else if (before[k] !== undefined) kept[k] = before[k]
+    options[k] = MASK
+  }
+  const text = Object.keys(kept).length ? JSON.stringify(kept) : ''
+  return {
+    source: { ...source, ...(source.options ? { options } : {}) },
+    secrets: { ...given, ...(text !== (old.options ?? '') ? { options: text } : {}) }
+  }
+}
+export type Methods = Service['methods']

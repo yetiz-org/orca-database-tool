@@ -1,0 +1,260 @@
+/** Contracts shared by the worker and the frames. No Orca, Node or DOM imports here. */
+
+export type DbKind =
+  | 'postgres'
+  | 'cockroachdb'
+  | 'redshift'
+  | 'greenplum'
+  | 'mysql'
+  | 'mariadb'
+  | 'sqlserver'
+  | 'oracle'
+  | 'sqlite'
+  | 'clickhouse'
+  | 'cassandra'
+  | 'keyspaces'
+  | 'mongodb'
+  | 'redis'
+  | 'dynamodb'
+  | 'couchbase'
+  | 'jdbc'
+
+/** Stands in the saved options for a value kept with the passwords. */
+export const MASK = '••••••'
+
+/** 'prefer' encrypts when the server can, without checking who it is. */
+export type SslMode = 'disable' | 'prefer' | 'require' | 'verify'
+
+/** A project of Orca. All its worktrees share one; `key` also tells hosts apart. */
+export interface Project {
+  key: string
+  name: string
+}
+
+export interface DataSource {
+  id: string
+  name: string
+  kind: DbKind
+  host?: string
+  port?: number
+  /** Database, service name, keyspace, Redis index or AWS region, depending on the kind. */
+  database?: string
+  user?: string
+  /** SQLite file. */
+  file?: string
+  ssl?: { mode: SslMode; ca?: string; cert?: string; key?: string }
+  ssh?: {
+    enabled: boolean
+    host: string
+    port: number
+    user: string
+    auth: 'password' | 'key' | 'agent'
+    keyPath?: string
+    /** A host of ~/.ssh/config: everything else then comes from there. */ alias?: string
+    /** Connects whatever key the SSH hosts show, so an impostor is not noticed. */ ignoreHostKey?: boolean
+  }
+  /** Driver options, passed through as given. */
+  options?: Record<string, string>
+  /** Amazon Keyspaces: an access key (the default), a user name and password made for this service alone, or whatever the AWS settings of this computer say. */
+  aws?: { auth: 'key' | 'password' | 'profile'; profile?: string }
+  jdbc?: { preset?: string; url: string; driverClass?: string; jars?: string; java?: string }
+  color?: string
+  folder?: string
+  /** The project it belongs to; without one it is there in every project. */
+  project?: Project
+  readOnly?: boolean
+}
+
+export interface Secrets {
+  password?: string
+  sshPassword?: string
+  sshPassphrase?: string
+  /** JSON of the driver options that are secrets. */ options?: string
+}
+
+export type ValueKind = 'number' | 'text' | 'bool' | 'date' | 'binary' | 'json'
+
+export interface Column {
+  name: string
+  type: string
+  kind: ValueKind
+}
+
+/** A cell as it travels: binary is '0x…' hex, exact numerics and dates are strings. */
+export type Cell = string | number | boolean | null
+
+export interface ObjRef {
+  catalog?: string
+  schema?: string
+  name: string
+  kind: ObjKind
+  /** Routine signature or trigger table. */ detail?: string
+}
+
+export type ObjKind =
+  | 'table'
+  | 'view'
+  | 'matview'
+  | 'function'
+  | 'procedure'
+  | 'sequence'
+  | 'trigger'
+  | 'type'
+  | 'synonym'
+  | 'collection'
+  | 'key'
+  | 'package'
+  | 'aggregate'
+
+export interface ObjInfo {
+  name: string
+  kind: ObjKind
+  comment?: string
+  detail?: string
+}
+
+export interface ColumnInfo {
+  name: string
+  type: string
+  /** The built-in type behind a type someone made (SQL Server). */
+  base?: string
+  /** Only where it is not what a new column would get: changing the column without it converts the text, silently in SQL Server. */
+  collation?: string
+  nullable: boolean
+  default?: string | null
+  comment?: string
+  /** Identity / auto increment. */
+  auto?: boolean
+  /** Computed by the database, so never written. */
+  generated?: boolean
+  /** Left out of `SELECT *`, so it has to be named. */
+  invisible?: boolean
+}
+export interface IndexInfo {
+  name: string
+  columns: string[]
+  unique: boolean
+  type?: string
+  /** Full statement, for indexes that are more than a column list. */ def?: string
+  /** What follows the table name, for the same reason where the database keeps no statement. */ body?: string
+  /** Name of the UNIQUE constraint it belongs to: such an index comes and goes with the constraint. */ constraint?: string
+}
+export interface ForeignKeyInfo {
+  name: string
+  columns: string[]
+  refSchema?: string
+  refTable: string
+  refColumns: string[]
+  onDelete?: string
+  onUpdate?: string
+}
+export interface CheckInfo {
+  name: string
+  expression: string
+}
+export interface TableInfo {
+  schema?: string
+  name: string
+  kind: 'table' | 'view' | 'matview' | 'collection'
+  comment?: string
+  columns: ColumnInfo[]
+  primaryKey?: { name?: string; columns: string[] }
+  indexes: IndexInfo[]
+  foreignKeys: ForeignKeyInfo[]
+  checks?: CheckInfo[]
+  /** ClickHouse engine clause, Cassandra table options … appended to CREATE TABLE. */
+  suffix?: string
+  /** A PostgreSQL partition: made from its parent, which brings all but its `own` indexes and constraints. */
+  childOf?: { schema: string; name: string; bound: string; own: string[] }
+  /** Lives somewhere else, as a foreign table does. */
+  external?: boolean
+  /** Cassandra: how many primary key columns form the partition key. */
+  partition?: number
+  /** Cassandra: the order of rows within a partition, where one of the columns runs downwards. */
+  clustering?: string
+}
+
+export interface ResultSet {
+  id: string
+  columns: Column[]
+  rowCount: number
+  /** True when the row limit cut the result. */
+  truncated: boolean
+}
+export interface StatementResult {
+  sql: string
+  ms: number
+  /** Rows changed, when the statement reports it. */
+  affected?: number
+  result?: ResultSet
+  messages?: string[]
+  error?: string
+  /** 1-based offset of the error inside `sql`, when the database reports it. */
+  errorPos?: number
+}
+export type TxMode = 'auto' | 'manual'
+export interface JobState {
+  id: string
+  done: boolean
+  statements: StatementResult[]
+  /** Statement running now, 0-based. */
+  current: number
+  total: number
+  error?: string
+  /** Free-form progress for exports, imports and searches. */
+  progress?: string
+  value?: unknown
+  inTransaction?: boolean
+}
+
+export interface PlanNode {
+  label: string
+  detail?: string
+  cost?: number
+  rows?: number
+  time?: number
+  children: PlanNode[]
+}
+
+export interface HistoryItem {
+  at: number
+  ds: string
+  dsName: string
+  sql: string
+  ms: number
+  ok: boolean
+  rows?: number
+}
+
+/** One row edit in a data grid. */
+export interface RowChange {
+  type: 'insert' | 'update' | 'delete'
+  /** Key column values that name the row (update, delete). */
+  key?: Record<string, Cell>
+  values?: Record<string, Cell | { default: true }>
+}
+
+export interface PageRequest {
+  ref: ObjRef
+  offset: number
+  limit: number
+  where?: string
+  orderBy?: string
+  /** Reads the table's structure again too. */ fresh?: boolean
+}
+export interface PageResult {
+  columns: Column[]
+  rows: Cell[][]
+  /** 'row,col' pairs whose text was shortened. */
+  cut: string[]
+  hasMore: boolean
+  /** Columns that name one row; empty means updates and deletes are off. */
+  key: string[]
+  readOnlyReason?: string
+  sql: string
+  table?: TableInfo
+  ms: number
+}
+
+export type ExportFormat =
+  'csv' | 'tsv' | 'json' | 'ndjson' | 'sql-insert' | 'sql-update' | 'markdown' | 'html' | 'xml' | 'xlsx' | 'template'

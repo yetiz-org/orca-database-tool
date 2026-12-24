@@ -1,0 +1,335 @@
+import type { ComponentChildren, JSX } from 'preact'
+import { useLayoutEffect, useRef } from 'preact/hooks'
+import { t } from './i18n.ts'
+import { Cell_, toasts, useCell } from './store.ts'
+
+const PATHS: Record<string, string> = {
+  db: 'M3 4c0-1.1 2.2-2 5-2s5 .9 5 2-2.2 2-5 2-5-.9-5-2zM3 4v8c0 1.100 2.200 2 5 2s5-.9 5-2V4M3 8c0 1.100 2.200 2 5 2s5-.9 5-2',
+  schema: 'M2 4h4l1.500 2H14v7H2z',
+  table: 'M2 3h12v10H2zM2 6.500h12M6.500 6.500V13',
+  view: 'M1.500 8S4 3.500 8 3.500 14.500 8 14.500 8 12 12.500 8 12.500 1.500 8 1.500 8zM8 6.200a1.800 1.800 0 100 3.600 1.800 1.800 0 000-3.600z',
+  fn: 'M11 2.500c-3-.5-3 2-3.300 5.500S7 14 4.500 13.500M5 7h6',
+  seq: 'M3 13V9M8 13V6M13 13V3',
+  trig: 'M9 1.500L3.500 9H8l-1 5.500L12.500 7H8z',
+  type: 'M3 4V3h10v1M8 3v10M6 13h4',
+  key: 'M10.500 2a3.500 3.500 0 00-3.300 4.700L2 12v2h2.500v-1.500H6V11l1.300-1.200A3.500 3.500 0 1010.500 2zM11 5h.01',
+  col: 'M5 2.500h6v11H5z',
+  idx: 'M3 4h10M3 8h7M3 12h4',
+  fk: 'M6.500 9.500l3-3M7 4.500l1.500-1.500a2.800 2.800 0 014 4L11 8.500M9 11.500L7.500 13a2.800 2.800 0 01-4-4L5 7.500',
+  right: 'M6 3.500L10.500 8 6 12.500',
+  down: 'M3.500 6L8 10.500 12.500 6',
+  plus: 'M8 3v10M3 8h10',
+  x: 'M4 4l8 8M12 4l-8 8',
+  play: 'M5 3l8 5-8 5z',
+  stop: 'M4 4h8v8H4z',
+  refresh: 'M13 8a5 5 0 11-1.500-3.500M13 2v3h-3',
+  gear: 'M8 5.800a2.200 2.200 0 100 4.400 2.200 2.200 0 000-4.400zM8 1.500v2M8 12.500v2M1.500 8h2M12.500 8h2M3.400 3.400l1.400 1.400M11.200 11.200l1.400 1.400M12.600 3.400l-1.400 1.400M4.800 11.200l-1.400 1.400',
+  trash: 'M3 4.500h10M6 4.500V3h4v1.500M4.500 4.500l.6 9h5.800l.6-9M7 7v4M9 7v4',
+  copy: 'M5.500 5.500h8v8h-8zM10.500 5.500v-3h-8v8h3',
+  save: 'M8 2v8M4.500 7L8 10.500 11.500 7M3 13.500h10',
+  up: 'M8 10.500V2.500M4.500 6L8 2.500 11.500 6M3 13.500h10',
+  edit: 'M11 2.500l2.500 2.500L5.500 13H3v-2.500z',
+  undo: 'M3 6.500h6.500a3.500 3.500 0 010 7H6M5.500 4L3 6.500 5.500 9',
+  check: 'M3 8.500l3.500 3.500L13 4.500',
+  search: 'M7 2.500a4.500 4.500 0 100 9 4.500 4.500 0 000-9zM10.500 10.500L14 14',
+  term: 'M2 3h12v10H2zM4.500 6l2 2-2 2M8 10.500h3',
+  clock: 'M8 2a6 6 0 100 12A6 6 0 008 2zM8 4.500V8l2.500 1.500',
+  graph: 'M2 2.500h4.500v3.500H2zM9.500 10H14v3.500H9.500zM4.200 6v5.800h5.300',
+  diff: 'M5 2.500v8M2.500 8L5 10.500 7.500 8M11 13.500v-8M8.500 8L11 5.500 13.500 8',
+  wide: 'M2 3h12v10H2zM6 3v10',
+  filter: 'M2 3h12l-4.500 5.500V13l-3-1.500v-3z',
+  lock: 'M4 7.500h8v6H4zM5.500 7.500V5a2.500 2.500 0 015 0v2.500',
+  more: 'M3.500 8h.01M8 8h.01M12.500 8h.01',
+  flip: 'M3 5h8M8.500 2.500L11 5 8.500 7.500M13 11H5M7.500 8.500L5 11l2.500 2.500',
+  plan: 'M8 2v3M4 11V8h8v3M2.500 11h3v3h-3zM10.500 11h3v3h-3zM6.500 2h3v3h-3z',
+  braces: 'M6 2.500C3.500 2.500 5.500 7 3 8c2.500 1 .5 5.500 3 5.500M10 2.500c2.500 0 .5 4.500 3 5.500-2.500 1-.5 5.500-3 5.500'
+}
+export function Icon({ n, c }: { n: string; c?: string }) {
+  return (
+    <svg class="i" viewBox="0 0 16 16" aria-hidden="true" style={c ? { color: c } : undefined}>
+      <path d={PATHS[n] ?? PATHS['table']} />
+    </svg>
+  )
+}
+
+export function Btn({
+  icon,
+  label,
+  kind = '',
+  title,
+  on,
+  ...p
+}: { icon?: string; label?: ComponentChildren; kind?: string; title?: string; on?: boolean } & Omit<
+  JSX.IntrinsicElements['button'],
+  'label' | 'icon' | 'title'
+>) {
+  return (
+    <button
+      type="button"
+      {...p}
+      class={`btn ${kind} ${label === undefined ? 'icon' : ''} ${on ? 'on' : ''}`}
+      title={title}
+      aria-label={label === undefined || (typeof label === 'string' && label.length < 2) ? title : undefined}
+      aria-pressed={on === undefined ? undefined : on}
+    >
+      {icon && <Icon n={icon} />}
+      {label}
+    </button>
+  )
+}
+export const Spin = () => <span class="spin" role="status" aria-label={t('載入中', 'Loading')} />
+
+// ---- dialogs: alert(), confirm() and prompt() do nothing in plugin frames --
+type Dialog = { id: number; render: (close: (v?: unknown) => void) => ComponentChildren; resolve: (v: any) => void }
+const dialogs = new Cell_<Dialog[]>([])
+let next = 0
+export function openDialog<T>(render: (close: (v?: T) => void) => ComponentChildren): Promise<T | undefined> {
+  return new Promise((resolve) => dialogs.update((l) => [...l, { id: ++next, render: render as Dialog['render'], resolve }]))
+}
+export function Dialogs() {
+  const list = useCell(dialogs)
+  return (
+    <>
+      {list.map((d) => (
+        <DialogFrame key={d.id} d={d} />
+      ))}
+    </>
+  )
+}
+function DialogFrame({ d }: { d: Dialog }) {
+  const ref = useRef<HTMLDivElement>(null)
+  const close = (v?: unknown) => {
+    dialogs.update((l) => l.filter((x) => x !== d))
+    d.resolve(v)
+  }
+  // Before the first paint: a key pressed right after the dialog appears belongs to it.
+  useLayoutEffect(() => {
+    const before = document.activeElement as HTMLElement | null
+    const first = ref.current?.querySelector<HTMLElement>(
+      '[autofocus], .body input, .body select, .body textarea, footer .btn.go, footer .btn'
+    )
+    ;(first ?? ref.current)?.focus()
+    // When the focused control goes away, the keys (Esc above all) would go to the page behind.
+    const kept = new MutationObserver(() => {
+      if (document.activeElement === document.body && ref.current === [...document.querySelectorAll('.over')].at(-1)) ref.current?.focus()
+    })
+    kept.observe(ref.current!, { childList: true, subtree: true, attributeFilter: ['disabled'] })
+    return () => {
+      kept.disconnect()
+      before?.focus?.()
+    }
+  }, [])
+  return (
+    <div
+      class="over"
+      ref={ref}
+      tabIndex={-1}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape' && !e.defaultPrevented) {
+          e.stopPropagation()
+          close()
+        }
+        // Shortcuts of the view behind stay out of reach.
+        else e.stopPropagation()
+        if (e.key === 'Tab') {
+          const f = [
+            ...ref.current!.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select, textarea, [tabindex="0"]')
+          ]
+          const i = f.indexOf(document.activeElement as HTMLElement)
+          if (e.shiftKey ? i <= 0 : i === f.length - 1) {
+            e.preventDefault()
+            f.at(e.shiftKey ? -1 : 0)?.focus()
+          }
+        }
+      }}
+    >
+      {d.render(close)}
+    </div>
+  )
+}
+export function Dlg({
+  title,
+  width = 460,
+  children,
+  footer
+}: {
+  title: string
+  width?: number
+  children?: ComponentChildren
+  footer: ComponentChildren
+}) {
+  return (
+    <div class="dlg" role="dialog" aria-modal="true" aria-label={title} style={{ width }}>
+      <header>{title}</header>
+      <div class="body">{children}</div>
+      <footer>{footer}</footer>
+    </div>
+  )
+}
+export async function confirmBox(o: {
+  title: string
+  text?: ComponentChildren
+  sql?: string
+  ok: string
+  danger?: boolean
+}): Promise<boolean> {
+  return !!(await openDialog<boolean>((close) => (
+    <Dlg
+      title={o.title}
+      footer={
+        <>
+          <Btn kind="line" label={t('取消', 'Cancel')} onClick={() => close()} autofocus={!!o.danger} />
+          <Btn kind={o.danger ? 'bad' : 'go'} label={o.ok} onClick={() => close(true)} autofocus={!o.danger} />
+        </>
+      }
+    >
+      {o.text && <p style={{ margin: '0 0 8px' }}>{o.text}</p>}
+      {o.sql && (
+        <div class="note" style={{ maxHeight: 260, overflow: 'auto' }}>
+          <pre class="code">{o.sql}</pre>
+        </div>
+      )}
+    </Dlg>
+  )))
+}
+export async function promptBox(o: { title: string; label: string; value?: string; ok: string }): Promise<string | undefined> {
+  return openDialog<string>((close) => {
+    let v = o.value ?? ''
+    return (
+      <Dlg
+        title={o.title}
+        width={380}
+        footer={
+          <>
+            <Btn kind="line" label={t('取消', 'Cancel')} onClick={() => close()} />
+            <Btn kind="go" label={o.ok} onClick={() => close(v)} />
+          </>
+        }
+      >
+        <div class="form">
+          <label>{o.label}</label>
+          <input
+            class="in"
+            value={v}
+            onInput={(e) => {
+              v = e.currentTarget.value
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.isComposing) close(v)
+            }}
+          />
+        </div>
+      </Dlg>
+    )
+  })
+}
+
+// ---- menus ---------------------------------------------------------------
+export type MenuItem = { label: string; icon?: string; key?: string; run: () => unknown; disabled?: boolean; danger?: boolean } | null
+const menu = new Cell_<{ x: number; y: number; items: MenuItem[]; back: HTMLElement | null } | null>(null)
+export function openMenu(e: { clientX: number; clientY: number; preventDefault(): void }, items: MenuItem[], at?: HTMLElement): void {
+  e.preventDefault()
+  const r = at?.getBoundingClientRect()
+  menu.set({ x: r ? r.left : e.clientX, y: r ? r.bottom + 2 : e.clientY, items, back: document.activeElement as HTMLElement | null })
+}
+export function Menu({ onError }: { onError: (e: unknown) => void }) {
+  const m = useCell(menu),
+    ref = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    if (!m || !ref.current) return
+    const b = ref.current.getBoundingClientRect()
+    ref.current.style.left = `${Math.max(4, Math.min(m.x, innerWidth - b.width - 6))}px`
+    ref.current.style.top = `${Math.max(4, Math.min(m.y, innerHeight - b.height - 6))}px`
+    ref.current.querySelector<HTMLElement>('button:not(:disabled)')?.focus()
+    const off = (e: Event) => {
+      if (!ref.current?.contains(e.target as Node)) menu.set(null)
+    }
+    const blur = () => menu.set(null)
+    addEventListener('pointerdown', off, true)
+    addEventListener('blur', blur)
+    return () => {
+      removeEventListener('pointerdown', off, true)
+      removeEventListener('blur', blur)
+    }
+  }, [m])
+  if (!m) return null
+  const items = m.items.filter((x, i, a) => x || (i > 0 && a[i - 1] && i < a.length - 1))
+  return (
+    <div
+      class="menu"
+      role="menu"
+      ref={ref}
+      style={{ left: m.x, top: m.y }}
+      onKeyDown={(e) => {
+        const f = [...ref.current!.querySelectorAll<HTMLElement>('button:not(:disabled)')],
+          i = f.indexOf(document.activeElement as HTMLElement)
+        if (e.key === 'ArrowDown') f[(i + 1) % f.length]?.focus()
+        else if (e.key === 'ArrowUp') f[(i - 1 + f.length) % f.length]?.focus()
+        else if (e.key === 'Escape') {
+          menu.set(null)
+          m.back?.focus()
+        } else return
+        e.preventDefault()
+        e.stopPropagation()
+      }}
+    >
+      {items.map((x, i) =>
+        x ? (
+          <button
+            type="button"
+            key={i}
+            role="menuitem"
+            class={x.danger ? 'bad' : ''}
+            disabled={x.disabled}
+            onClick={() => {
+              menu.set(null)
+              m.back?.focus()
+              try {
+                const r = x.run()
+                if (r instanceof Promise) r.catch(onError)
+              } catch (e) {
+                onError(e)
+              }
+            }}
+          >
+            {x.icon ? <Icon n={x.icon} /> : <span style={{ width: 14 }} />}
+            {x.label}
+            {x.key && <span class="k">{x.key}</span>}
+          </button>
+        ) : (
+          <hr key={i} />
+        )
+      )}
+    </div>
+  )
+}
+export function Toasts() {
+  return (
+    <div class="toasts" aria-live="polite">
+      {useCell(toasts).map((x) => (
+        <div key={x.id} class={`toast ${x.tone}`} onClick={() => toasts.update((l) => l.filter((y) => y !== x))}>
+          {x.text}
+        </div>
+      ))}
+    </div>
+  )
+}
+
+/** Drags a boundary; calls back with the pointer's movement. */
+export function drag(e: PointerEvent, move: (dx: number, dy: number) => void, end?: () => void): void {
+  e.preventDefault()
+  const el = e.currentTarget as HTMLElement,
+    x = e.clientX,
+    y = e.clientY
+  el.setPointerCapture(e.pointerId)
+  const on = (m: PointerEvent) => move(m.clientX - x, m.clientY - y)
+  el.addEventListener('pointermove', on)
+  const stop = () => {
+    el.removeEventListener('pointermove', on)
+    el.removeEventListener('lostpointercapture', stop)
+    end?.()
+  }
+  el.addEventListener('lostpointercapture', stop)
+}
+export const mac = /Mac/i.test(navigator.platform)
+export const mod = mac ? '⌘' : 'Ctrl+'

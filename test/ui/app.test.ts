@@ -1,0 +1,1083 @@
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { after, before, describe, test as nodeTest } from 'node:test'
+import type { Page } from 'playwright-core'
+import { PW, at, connect, ok } from '../db/env.ts'
+
+// A home of its own, so the SSH config is the test's and not the user's.
+const home = mkdtempSync(join(tmpdir(), 'odbt-home-')),
+  bastion = at('ssh', 2222)
+process.env['HOME'] = home
+mkdirSync(join(home, '.ssh'))
+writeFileSync(
+  join(home, '.ssh/config'),
+  `Host bastion\n  HostName ${bastion.host}\n  Port ${bastion.port}\nHost inner\n  HostName 10.1.2.3\n  ProxyJump bastion\n  StrictHostKeyChecking no\nHost odd\n  ProxyCommand nc %h %p\nHost *\n  User tunnel\n`
+)
+import { open } from './harness.ts'
+
+/** The steps build on each other, so the first failure ends the run instead of timing out in every later one. */
+let broken = ''
+const test = (name: string, f: () => unknown) =>
+  nodeTest(name, async () => {
+    if (broken) throw new Error(`skipped: "${broken}" failed`)
+    try {
+      await f()
+    } catch (e) {
+      broken = name
+      throw e
+    }
+  })
+const SHOTS = process.env['ODBT_SHOTS']
+if (SHOTS) mkdirSync(SHOTS, { recursive: true })
+const shot = (p: Page, name: string) => (SHOTS ? p.screenshot({ path: `${SHOTS}/${name}.png` }) : undefined)
+const pg = at('postgres', 5432)
+
+describe('the built plugin in a browser', { concurrency: false }, () => {
+  let h: Awaited<ReturnType<typeof open>>, p: Page, db: Awaited<ReturnType<typeof connect>>
+  const node = (name: string) => p.locator('.node', { has: p.locator('.nm', { hasText: new RegExp(`^${name}$`) }) }).first()
+  const menu = async (item: string | RegExp) => p.locator('.menu button', { hasText: item }).first().click()
+  const cell = (r: number, c: number) => p.locator('.col[role=tabpanel]:visible .grid .r').nth(r).locator('.c').nth(c)
+  const sql = async (text: string) => {
+    const e = p.locator('.col[role=tabpanel]:visible .cm-content')
+    await e.click()
+    await p.keyboard.press('Control+a')
+    await p.keyboard.insertText(text)
+    await p.keyboard.press('Escape')
+  }
+  before(async () => {
+    db = await connect({ kind: 'postgres', ...pg, user: 'postgres' })
+    ok(
+      await db.run(`drop schema if exists shop cascade; create schema shop;
+      create table shop.customers(id serial primary key, name text not null, email varchar(120), vip boolean default false, meta jsonb, joined timestamptz default now());
+      create table shop.products(id serial primary key, title text not null, price numeric(10,2) not null check (price >= 0));
+      create table shop.orders(id serial primary key, customer_id int not null references shop.customers(id) on delete cascade, status text default 'new', placed date);
+      create table shop.order_items(order_id int references shop.orders(id), product_id int references shop.products(id), qty int not null, primary key(order_id, product_id));
+      create index ix_orders_customer on shop.orders(customer_id); comment on table shop.customers is '會員資料';
+      create view shop.vip as select * from shop.customers where vip; create function shop.total(oid int) returns numeric language sql as 'select sum(qty*price) from shop.order_items i join shop.products p on p.id = i.product_id where order_id = oid';
+      insert into shop.customers(name, email, vip, meta) select '客戶 ' || i, 'c' || i || '@example.com', i % 5 = 0, '{"tier":1}' from generate_series(1, 1200) i;
+      insert into shop.products(title, price) select '商品 ' || i, i * 9.99 from generate_series(1, 40) i; insert into shop.orders(customer_id, placed) select case when i % 1000 = 3 then 1 else 1 + i % 1000 end, date '2024-01-01' + i % 300 from generate_series(1, 3000) i;
+      insert into shop.order_items select i, 1 + i % 40, i % 5 + 1 from generate_series(1, 3000) i;`)
+    )
+    h = await open()
+    p = await h.page('workbench', { doc: { text: '' } })
+  })
+  after(async () => {
+    if (broken) await shot(p, 'failed')
+    await h.close()
+    ok(await db.run('drop schema if exists shop cascade'))
+    await db.service.stop()
+  })
+
+  test('add a data source from a URL, and test it', async () => {
+    await shot(p, '01-empty')
+    await p.getByRole('button', { name: '新增資料來源' }).last().click()
+    await p.getByPlaceholder(/postgres:\/\/user/).fill(`postgres://postgres:${PW}@${pg.host}:${pg.port}/postgres`)
+    await p.getByRole('button', { name: '測試連線' }).click()
+    await p.locator('.dlg .good-t', { hasText: 'PostgreSQL 17' }).waitFor()
+    await shot(p, '02-source')
+    await p.locator('.dlg .form .in').nth(1).fill('本機商店')
+    await p.getByRole('button', { name: '儲存' }).click()
+    await node('本機商店').waitFor()
+    assert.equal(await p.evaluate(() => (window as any).docText.includes('Odbt')), false)
+  })
+  test('explorer: schemas, tables, columns, keyboard, filter', async () => {
+    await node('本機商店').click()
+    await node('shop').waitFor()
+    await node('shop').click()
+    await node('資料表').waitFor()
+    await node('資料表').click()
+    await node('customers').waitFor()
+    await node('customers').locator('.tw').click()
+    await node('email').waitFor()
+    await shot(p, '03-explorer')
+    await p.getByPlaceholder('篩選已載入的物件').fill('order_')
+    await node('order_items').waitFor()
+    assert.equal(await node('customers').count(), 0)
+    await p.getByPlaceholder('篩選已載入的物件').fill('')
+    await node('customers').click()
+    await p.keyboard.press('ArrowLeft')
+    await node('email').waitFor({ state: 'detached' })
+  })
+  test('grid: edit, NULL, add, delete, undo, preview, submit', async () => {
+    await node('customers').dblclick()
+    await cell(0, 1).filter({ hasText: '客戶' }).waitFor()
+    await p.locator('.hc', { hasText: 'id' }).first().click()
+    await p.waitForFunction(() => document.querySelector<HTMLInputElement>('.filter label + label input')?.value === 'id')
+    await cell(0, 1)
+      .filter({ hasText: /^客戶 1$/ })
+      .waitFor()
+    await cell(0, 1).dblclick()
+    await p.locator('.ed').fill("O'Hara 😀")
+    await p.keyboard.press('Enter')
+    await cell(0, 1).filter({ hasText: "O'Hara" }).waitFor()
+    await cell(1, 2).click()
+    await p.keyboard.press('Delete')
+    await cell(1, 2).filter({ hasText: 'NULL' }).waitFor()
+    await cell(2, 1).click()
+    await p.keyboard.press('Delete')
+    await p.keyboard.press('Control+z')
+    await cell(2, 1).filter({ hasText: '客戶 3' }).waitFor()
+    await cell(3, 0).click()
+    await p.getByRole('button', { name: '刪除／還原選取的列' }).click()
+    await p.locator('.r.del').waitFor()
+    await p.getByRole('button', { name: '預覽' }).click()
+    const text = await p.locator('.dlg pre').innerText()
+    assert.match(text, /DELETE FROM "shop"."customers" WHERE "id" = 4/)
+    assert.match(text, /SET "name" = 'O''Hara 😀' WHERE "id" = 1/)
+    assert.match(text, /"email" = NULL/)
+    await shot(p, '04-grid-edit')
+    await p.locator('.dlg').getByRole('button', { name: '取消' }).click()
+    await p.getByRole('button', { name: /送出 3 個變更/ }).click()
+    await p.locator('.dlg').getByRole('button', { name: '送出' }).click()
+    await p.locator('.r.del').waitFor({ state: 'detached' })
+    assert.deepEqual(await db.rows('select id, name, email from shop.customers where id < 6 order by id'), [
+      [1, "O'Hara 😀", 'c1@example.com'],
+      [2, '客戶 2', null],
+      [3, '客戶 3', 'c3@example.com'],
+      [5, '客戶 5', 'c5@example.com']
+    ])
+  })
+  test('grid: a failed submit keeps the edits and changes nothing', async () => {
+    await cell(0, 1).click()
+    await p.keyboard.press('Delete')
+    await p.getByRole('button', { name: /送出 1 個變更/ }).click()
+    await p.locator('.toast.error', { hasText: 'null value' }).waitFor()
+    assert.equal(await p.locator('.c.chg').count(), 1)
+    await p.locator('.toast.error').click()
+    await p.getByRole('button', { name: '復原' }).click()
+    assert.equal(await p.locator('.c.chg').count(), 0)
+  })
+  test('grid: filter, page, copy, long lists scroll', async () => {
+    const where = p.locator('.filter input:visible').nth(1)
+    await where.fill('vip')
+    await where.press('Enter')
+    await cell(0, 0).filter({ hasText: /^5$/ }).waitFor()
+    await p.getByRole('button', { name: '下一頁' }).click()
+    await p.locator('.status:visible', { hasText: '201–240' }).waitFor()
+    await cell(0, 1).click({ button: 'right' })
+    await menu('只看相同的值')
+    await p.locator('.status:visible', { hasText: '1–1' }).waitFor()
+    await where.fill('')
+    await where.press('Enter')
+    await p.locator('.status:visible', { hasText: '1–200+' }).waitFor()
+    await p.evaluate(() => {
+      document.addEventListener('copy', (e) => {
+        ;(window as any).copied = (document.activeElement as HTMLTextAreaElement).value ?? ''
+      })
+    })
+    await cell(0, 0).click()
+    await cell(1, 1).click({ modifiers: ['Shift'] })
+    await p.keyboard.press('Control+c')
+    await p.locator('.toast', { hasText: '已複製 2 列' }).waitFor()
+    assert.equal(await p.evaluate(() => (window as any).copied), "1\tO'Hara 😀\n2\t客戶 2\n")
+    await cell(0, 1).click({ button: 'right' })
+    await menu('引用這一列的資料')
+    await menu('orders')
+    await p.locator('.tab.on', { hasText: 'orders' }).waitFor()
+    await cell(0, 1).filter({ hasText: /^1$/ }).waitFor()
+    await cell(0, 1).click({ button: 'right' })
+    await menu('前往 customers')
+    await cell(0, 1).filter({ hasText: "O'Hara" }).waitFor()
+  })
+  test('console: completion, several results, errors, cancel, transactions', async () => {
+    await node('shop').click({ button: 'right' })
+    await menu('新增主控台')
+    await sql('')
+    await p.keyboard.type('select * from cust')
+    await p.locator('.cm-tooltip-autocomplete', { hasText: 'customers' }).waitFor()
+    await shot(p, '05-completion')
+    await p.keyboard.press('Escape')
+    await sql('select id, name, meta from customers order by id;\nselect count(*) from orders;')
+    await p.keyboard.press('Control+Shift+Enter')
+    await p.locator('.sub:visible button', { hasText: 'orders' }).waitFor()
+    await cell(0, 0).filter({ hasText: '3000' }).waitFor()
+    await p.locator('.sub:visible button', { hasText: 'customers' }).click()
+    await cell(0, 1).filter({ hasText: "O'Hara" }).waitFor()
+    await p.locator('.status:visible', { hasText: '已達列數上限' }).waitFor()
+    await p.locator('.grid:visible').evaluate((e) => {
+      e.scrollTop = e.scrollHeight
+    })
+    await p.locator('.grid:visible .rn', { hasText: /^500$/ }).waitFor()
+    await cell(6, 1).filter({ hasText: '客戶' }).waitFor()
+    await shot(p, '06-console')
+    await sql('select nope from customers')
+    await p.keyboard.press('Control+Enter')
+    await p.locator('.log .bad-t', { hasText: 'nope' }).waitFor()
+    await p.locator('.cm-err', { hasText: 'nope' }).waitFor()
+    await sql('select pg_sleep(30)')
+    await p.keyboard.press('Control+Enter')
+    await p.waitForTimeout(500)
+    await p.getByRole('button', { name: '停止' }).click()
+    await p.locator('.log .bad-t', { hasText: '已取消' }).waitFor()
+    await p.getByRole('button', { name: '自動提交' }).click()
+    await menu('手動提交')
+    await sql('delete from order_items where order_id = 1')
+    await p.keyboard.press('Control+Enter')
+    await p.locator('.log .good-t', { hasText: '影響 1 列' }).waitFor()
+    assert.deepEqual(await db.rows('select count(*) from shop.order_items'), [[3000]])
+    await p.getByRole('button', { name: '回復' }).click()
+    await p.locator('.log', { hasText: '已回復' }).waitFor()
+    await sql('delete from order_items')
+    await p.keyboard.press('Control+Enter')
+    await p.locator('.dlg', { hasText: '沒有 WHERE' }).waitFor()
+    await p.locator('.dlg').getByRole('button', { name: '取消' }).click()
+    assert.deepEqual(await db.rows('select count(*) from shop.order_items'), [[3000]])
+    await sql('select * from orders where id = :id')
+    await p.keyboard.press('Control+Enter')
+    await p.locator('.dlg input').fill('7')
+    await p.keyboard.press('Enter')
+    await cell(0, 0).filter({ hasText: /^7$/ }).waitFor()
+  })
+  test('console: what a name is, short forms, a chart, two results side by side', async () => {
+    const dlg = p.locator('.dlg'),
+      word = (w: string) =>
+        p.locator('.col[role=tabpanel]:visible .cm-line span, .col[role=tabpanel]:visible .cm-line').filter({ hasText: w }).last(),
+      tab = (name: string | RegExp) => p.locator('.sub:visible button', { hasText: name }),
+      run = async (q: string, all = false) => {
+        await sql(q)
+        await p.keyboard.press(all ? 'Control+Shift+Enter' : 'Control+Enter')
+      }
+    const point = async (text: string) => {
+      const b = await p.evaluate((w) => {
+        const l = [...document.querySelectorAll<HTMLElement>('.cm-content')].find((e) => e.offsetParent)!,
+          walk = document.createTreeWalker(l, NodeFilter.SHOW_TEXT)
+        for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+          const i = n.nodeValue!.lastIndexOf(w)
+          if (i >= 0) {
+            const r = document.createRange()
+            r.setStart(n, i)
+            r.setEnd(n, i + w.length)
+            const b = r.getBoundingClientRect()
+            return { x: b.x + b.width / 2, y: b.y + b.height / 2 }
+          }
+        }
+        return null
+      }, text)
+      await p.mouse.move(1, 1)
+      await p.mouse.move(b!.x, b!.y)
+    }
+    void word
+    await sql('select c.email, c.id from customers c')
+    await point('customers')
+    await p.locator('.cm-doc', { hasText: '會員資料' }).filter({ hasText: 'varchar(120)' }).waitFor()
+    await shot(p, '06b-hover')
+    await point('email')
+    await p.locator('.cm-doc', { hasText: 'customers.email' }).waitFor()
+    await p.mouse.move(1, 1)
+    await sql('')
+    await p.keyboard.type('upd')
+    await p.locator('.cm-tooltip-autocomplete li', { hasText: 'UPDATE … WHERE …' }).click()
+    await p.keyboard.type('orders')
+    await p.keyboard.press('Tab')
+    await p.keyboard.type('status')
+    await p.waitForFunction(() =>
+      [...document.querySelectorAll<HTMLElement>('.cm-content')].some(
+        (e) => e.offsetParent && e.innerText.replace(/\s+/g, ' ').startsWith('UPDATE orders SET status = value WHERE condition;')
+      )
+    )
+    await p.keyboard.press('Escape')
+    await p.keyboard.press('Escape')
+    await run("select 'Q' || n as quarter, n * n - 6 as gain from generate_series(1, 6) n")
+    await cell(0, 0).filter({ hasText: 'Q1' }).waitFor()
+    await p.getByRole('button', { name: '畫成圖表' }).click()
+    await dlg.locator('svg.chart path').nth(5).waitFor()
+    assert.equal(await dlg.locator('svg.chart path').count(), 6)
+    await dlg.locator('svg.chart').hover({ position: { x: 760, y: 200 } })
+    await dlg.locator('.tip', { hasText: '30' }).filter({ hasText: 'Q6' }).waitFor()
+    await shot(p, '06c-chart')
+    await dlg.getByRole('button', { name: '存成 SVG' }).click()
+    await p.waitForFunction(() =>
+      (window as any).saved.some((s: any) => s.name === 'chart.svg' && s.text.startsWith('<svg') && !s.text.includes('var(--'))
+    )
+    await dlg.getByLabel('圖形').selectOption('line')
+    await dlg.locator('svg.chart path').nth(1).waitFor({ state: 'detached' })
+    assert.equal(await dlg.locator('svg.chart path').count(), 1)
+    await dlg.getByRole('button', { name: '關閉' }).click()
+    await run('select id, status from orders where id < 4 order by id')
+    await tab('orders').waitFor()
+    await tab('orders').click({ button: 'right' })
+    await menu('重新命名')
+    await dlg.locator('input').fill('之前')
+    await p.keyboard.press('Enter')
+    await tab('之前').click({ button: 'right' })
+    await menu('固定這個結果')
+    await tab('之前').getByText('固定').waitFor()
+    await run("select status || case id when 2 then '!' else '' end as status, id from orders where id between 2 and 4 order by id")
+    await tab(/^orders$/).waitFor()
+    await tab(/^orders$/).click({ button: 'right' })
+    await menu('比較：之前')
+    await dlg.getByText('4 列不同').waitFor()
+    await dlg.getByLabel('以欄位對應資料列').selectOption({ label: 'id' })
+    await dlg.getByText('3 列不同').waitFor()
+    await dlg.locator('.grid .c', { hasText: 'new! → new' }).waitFor()
+    await shot(p, '06d-results')
+    await dlg.getByRole('button', { name: '關閉' }).click()
+    // A join gives some names twice; the second id belongs to the second id.
+    await run(
+      'select o.id, p.id, p.status from orders o join orders p on p.id = o.id where o.id < 4 order by 1;\nselect o.id, p.id, p.status from orders o join orders p on p.id = o.id + 1 where o.id < 4 order by 1;\nselect o.id, p.id, p.status from orders o join orders p on p.id = o.id where o.id < 4 order by 1 desc',
+      true
+    )
+    await tab('orders (3)').waitFor()
+    await tab(/^orders$/).click({ button: 'right' })
+    await menu('比較：orders (2)')
+    await dlg.getByText('6 列不同', { exact: true }).waitFor()
+    await dlg.locator('.grid .c', { hasText: '只在「orders (2)」' }).first().waitFor()
+    await dlg.getByLabel('以欄位對應資料列').selectOption({ label: 'id' })
+    await dlg.locator('.grid .c', { hasText: '1 → 2' }).waitFor()
+    await dlg.getByRole('button', { name: '關閉' }).click()
+    await tab(/^orders$/).click({ button: 'right' })
+    await menu('比較：orders (3)')
+    await dlg.getByText('內容相同', { exact: true }).waitFor()
+    await dlg.getByRole('button', { name: '關閉' }).click()
+    // Numbers too large to be told apart still make a chart.
+    await run("select now() + g * interval '1 s' as ts, 10000000000000000 + (g % 2) * 4 as big from generate_series(1, 100) g")
+    await cell(0, 1).filter({ hasText: '1000000000000000' }).waitFor()
+    await p.getByRole('button', { name: '畫成圖表' }).click()
+    assert.doesNotMatch((await dlg.locator('svg.chart path').first().getAttribute('d'))!, /NaN/)
+    await dlg.getByRole('button', { name: '關閉' }).click()
+    await tab('之前').click({ button: 'right' })
+    await menu('關閉')
+    await tab('之前').waitFor({ state: 'detached' })
+  })
+  test('an object by its name', async () => {
+    const dlg = p.locator('.dlg')
+    await p.keyboard.press('Control+Shift+o')
+    await dlg.getByLabel('物件名稱').fill('shop.item')
+    await dlg.locator('.hit', { hasText: 'order_items' }).waitFor()
+    await shot(p, '06e-find')
+    await dlg.getByLabel('物件名稱').press('Enter')
+    await dlg.waitFor({ state: 'detached' })
+    await p.locator('.tab.on', { hasText: 'order_items' }).waitFor()
+    await p.keyboard.press('Control+Shift+o')
+    await dlg.getByLabel('物件名稱').fill('total')
+    await dlg.locator('.hit.on', { hasText: 'total' }).waitFor()
+    await dlg.getByLabel('物件名稱').press('Enter')
+    await p.locator('.tab.on', { hasText: 'total' }).waitFor()
+    for (const name of ['total', 'order_items']) {
+      await p.locator('.tab', { hasText: name }).locator('.x').click()
+      await p.locator('.tab', { hasText: name }).waitFor({ state: 'detached' })
+    }
+  })
+  test('plan', async () => {
+    await sql(
+      'select c.name, sum(i.qty) from customers c join orders o on o.customer_id = c.id join order_items i on i.order_id = o.id group by 1'
+    )
+    await p.getByRole('button', { name: '更多執行方式' }).click()
+    await menu('實際執行計畫')
+    await p.locator('.pn', { hasText: 'Seq Scan on customers' }).waitFor()
+    await shot(p, '07-plan')
+  })
+  test('structure, modify table, DDL', async () => {
+    await node('products').click({ button: 'right' })
+    await menu('結構與 DDL')
+    await p.locator('td', { hasText: 'numeric(10,2)' }).waitFor()
+    await shot(p, '08-structure')
+    await p.getByRole('button', { name: '修改' }).click()
+    await p.getByRole('button', { name: '新增欄位' }).click()
+    await p.locator('.dlg input[aria-label=名稱]').last().fill('stock')
+    await p.locator('.dlg input[aria-label=型別]').last().fill('integer')
+    await p.locator('.dlg input[aria-label=名稱]').nth(1).fill('name')
+    await p.getByRole('button', { name: '檢視 SQL' }).click()
+    const s = await p.locator('.dlg pre').innerText()
+    assert.match(s, /RENAME COLUMN "title" TO "name"/)
+    assert.match(s, /ADD COLUMN "stock" integer/)
+    await shot(p, '09-modify')
+    await p.locator('.dlg').getByRole('button', { name: '執行' }).click()
+    await p.locator('.doc td', { hasText: 'stock' }).waitFor()
+    await p.locator('.col[role=tabpanel]:visible').getByRole('button', { name: 'DDL', exact: true }).click()
+    await p.locator('.cm-content:visible', { hasText: 'CREATE TABLE' }).waitFor()
+  })
+  test('diagram', async () => {
+    await node('shop').click({ button: 'right' })
+    await menu('關聯圖')
+    await p.locator('.erd .tb').nth(3).waitFor()
+    assert.equal(await p.locator('.erd path.fk').count(), 3)
+    await p.waitForTimeout(200)
+    await shot(p, '10-diagram')
+    await p.getByRole('button', { name: 'SVG' }).click()
+    await p.waitForFunction(() => (window as any).saved.some((s: any) => s.name === 'shop.svg' && s.text.includes('<svg')))
+  })
+  test('export and import', async () => {
+    await node('orders').click({ button: 'right' })
+    await menu('匯出資料')
+    await p.locator('.dlg').getByRole('button', { name: '匯出' }).click()
+    await p.getByRole('button', { name: '另存新檔' }).click()
+    await p.waitForFunction(() =>
+      (window as any).saved.some((s: any) => s.name === 'orders.csv' && s.text.startsWith('id,customer_id,status,placed\n'))
+    )
+    await node('shop').click({ button: 'right' })
+    await menu('匯入檔案為新資料表')
+    await p
+      .locator('.dlg input[type=file]')
+      .setInputFiles({ name: 'new.csv', mimeType: 'text/csv', buffer: Buffer.from('Code;Qty;Note\nA;1;"x;y"\nB;2;\n') })
+    await p.locator('.dlg').getByRole('button', { name: '匯入 2 列' }).waitFor()
+    await shot(p, '11-import')
+    await p.locator('.dlg').getByRole('button', { name: '匯入 2 列' }).click()
+    await p.locator('.toast', { hasText: '已匯入 2 列' }).waitFor()
+    assert.deepEqual(await db.rows('select "Code", "Qty", "Note" from shop.new order by 1'), [
+      ['A', 1, 'x;y'],
+      ['B', 2, null]
+    ])
+  })
+  test('a value to and from a file', async () => {
+    ok(await db.run("create table shop.files(id int primary key, doc bytea, note text); insert into shop.files values (1, null, 'old')"))
+    const again = async () => {
+        await node('shop').click({ button: 'right' })
+        await menu('重新整理')
+      },
+      png = Buffer.from('89504e470d0a1a0a00ff10', 'hex'),
+      dlg = p.locator('.dlg'),
+      saved = () => p.evaluate(() => (window as any).saved.at(-1))
+    const edit = async (c: number) => {
+        await cell(0, c).click({ button: 'right' })
+        await menu('在編輯器中開啟值')
+      },
+      load = (name: string, buffer: Buffer) =>
+        dlg.locator('input[type=file]').setInputFiles({ name, mimeType: 'application/octet-stream', buffer })
+    await again()
+    await node('files').dblclick()
+    await cell(0, 2).filter({ hasText: 'old' }).waitFor()
+    await edit(1)
+    await load('a.png', png)
+    await dlg.locator('textarea').and(p.locator(':not([placeholder=NULL])')).waitFor()
+    assert.equal(await dlg.locator('textarea').inputValue(), `0x${png.toString('hex')}`)
+    await dlg.getByRole('button', { name: '存成檔案' }).click()
+    await p.waitForFunction(() => (window as any).saved.at(-1)?.name === 'doc.png')
+    assert.equal((await saved()).size, png.length)
+    await dlg.getByRole('button', { name: '套用' }).click()
+    // Text has to be text.
+    await edit(2)
+    await load('b.bin', png)
+    await p.locator('.toast', { hasText: '不是 UTF-8' }).waitFor()
+    assert.equal(await dlg.locator('textarea').inputValue(), 'old')
+    await load('c.txt', Buffer.from('王\n二'))
+    await p.waitForFunction(() => document.querySelector<HTMLTextAreaElement>('.dlg textarea')?.value === '王\n二')
+    await shot(p, '11c-value')
+    await dlg.getByRole('button', { name: '存成檔案' }).click()
+    await p.waitForFunction(() => (window as any).saved.at(-1)?.name === 'note.txt')
+    assert.equal((await saved()).text, '王\n二')
+    await dlg.getByRole('button', { name: '套用' }).click()
+    await p.getByRole('button', { name: /送出 1 個變更/ }).click()
+    await cell(0, 2).filter({ hasText: '王' }).waitFor()
+    for (let n = 0; n < 50 && !(await db.rows('select doc from shop.files'))[0]![0]; n++) await p.waitForTimeout(100)
+    assert.deepEqual(await db.rows('select doc, note from shop.files'), [[`0x${png.toString('hex')}`, '王\n二']])
+    // A picture gives way to what is loaded over it, and many megabytes go there and back.
+    const big = Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.alloc(5 * 1048576, 7)])
+    await edit(1)
+    await dlg.getByText('11 bytes').waitFor()
+    await dlg.locator('img').waitFor({ state: 'attached' })
+    await load('two', Buffer.from('0102', 'hex'))
+    await dlg.getByText('2 bytes').waitFor()
+    assert.equal(await dlg.locator('img').count(), 0)
+    await load('big', big)
+    await dlg.getByText('5,242,888 bytes').waitFor()
+    await dlg.getByText('這裡只顯示開頭').waitFor()
+    await dlg.getByRole('button', { name: '套用' }).click()
+    await p.getByRole('button', { name: /送出 1 個變更/ }).click()
+    await p.getByRole('button', { name: /送出/ }).waitFor({ state: 'detached' })
+    assert.deepEqual(
+      await db.rows(
+        "select length(doc), md5(doc) = md5('\\x89504e470d0a1a0a'::bytea || decode(repeat('07', 5242880), 'hex')) from shop.files"
+      ),
+      [[big.length, true]]
+    )
+    await edit(1)
+    await dlg.getByText('5,242,888 bytes').waitFor()
+    await dlg.getByRole('button', { name: '存成檔案' }).click()
+    await p.waitForFunction((n) => (window as any).saved.at(-1)?.size === n, big.length)
+    await dlg.getByRole('button', { name: '取消' }).click()
+    await p.locator('.tab.on .x').click()
+    await p.locator('.tab', { hasText: 'files' }).waitFor({ state: 'detached' })
+    ok(await db.run('drop table shop.files'))
+    await again()
+    await node('files').waitFor({ state: 'detached' })
+  })
+  test('dump: structure for an empty place, or rows for tables that are there', async () => {
+    await node('customers').click({ button: 'right' })
+    await p.getByRole('menuitem', { name: '匯出為 SQL（dump）…' }).click()
+    const dlg = p.locator('.dlg'),
+      box = (n: string) => dlg.getByLabel(n, { exact: true })
+    assert.deepEqual(
+      [await box('結構').isChecked(), await box('資料').isChecked(), await box('先清空既有資料列').isChecked()],
+      [true, true, false]
+    )
+    await dlg.getByText('不會刪除或改動既有的資料表').waitFor()
+    await box('先清空既有資料列').check()
+    assert.deepEqual([await box('結構').isChecked(), await box('資料').isChecked()], [false, true])
+    await dlg.getByText('資料表本身、權限與觸發程序都不動').waitFor()
+    await shot(p, '11b-dump')
+    await box('結構').check()
+    assert.equal(await box('先清空既有資料列').isChecked(), false)
+    await dlg.getByRole('button', { name: '匯出' }).click()
+    await p.locator('.dlg', { hasText: '已準備好' }).waitFor()
+    await p.keyboard.press('Escape')
+    await dlg.waitFor({ state: 'detached' })
+  })
+  test('search and history', async () => {
+    await node('shop').click({ button: 'right' })
+    await menu('全文搜尋')
+    await p.getByPlaceholder(/尋找文字/).fill('客戶 77')
+    await p.keyboard.press('Enter')
+    await p.locator('.sub:visible button', { hasText: 'customers' }).waitFor()
+    await p.locator('.side').getByRole('button', { name: '更多' }).click()
+    await menu('查詢歷史')
+    await p.locator('.log:visible .e', { hasText: 'pg_sleep' }).waitFor()
+  })
+  test('closing a tab with edits asks first; the file keeps tabs, not secrets', async () => {
+    const t = await p.evaluate(() => (window as any).docText as string),
+      d = JSON.parse(t)
+    assert.ok(d.tabs.length > 5)
+    assert.ok(!t.includes(PW))
+    await p.locator('.tab', { hasText: 'customers' }).first().click()
+    await cell(0, 1).dblclick()
+    await p.locator('.ed').fill('zzz')
+    await p.keyboard.press('Enter')
+    await p.locator('.tab.on .x').click()
+    await p.locator('.dlg', { hasText: '未送出' }).waitFor()
+    await p.keyboard.press('Escape')
+    await p.locator('.dlg').waitFor({ state: 'detached' })
+    await p.locator('.tab.on', { hasText: 'customers' }).waitFor()
+  })
+  test('narrow panel, dark, English; a .sql file; a broken file', async () => {
+    const q = await h.page('panel', { width: 340, height: 720, dark: true, locale: 'en-US' })
+    await q.locator('.node', { hasText: '本機商店' }).click()
+    await q.locator('.node .nm', { hasText: /^shop$/ }).click()
+    await q.locator('.node .nm', { hasText: /^Tables$/ }).click()
+    await q.locator('.node .nm', { hasText: /^orders$/ }).waitFor()
+    await shot(q, '12-panel-tree')
+    await q.locator('.node .nm', { hasText: /^orders$/ }).dblclick()
+    await q.locator('.grid .c', { hasText: 'new' }).first().waitFor()
+    await shot(q, '13-panel-data')
+    assert.equal(await q.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
+    const s = await h.page('sql', { doc: { text: '-- datasource: 本機商店\nselect 1 as one;' } })
+    await s.locator('.cm-content', { hasText: 'select 1' }).click()
+    await s.keyboard.press('Control+End')
+    await s.keyboard.type(' -- typed quickly')
+    await s.waitForFunction(() => (window as any).docText.endsWith('-- typed quickly'))
+    await s.evaluate(() => (window as any).outside('-- datasource: 本機商店\nselect 1 as one;'))
+    await s.locator('.cm-content', { hasText: 'typed' }).waitFor({ state: 'detached' })
+    await s.keyboard.press('Control+End')
+    await s.keyboard.press('Control+Enter')
+    await s.locator('.grid .c', { hasText: /^1$/ }).waitFor()
+    assert.equal(await s.evaluate(() => (window as any).docText), '-- datasource: 本機商店\nselect 1 as one;')
+    await shot(s, '14-sql-file')
+    // The first line picks the source as it is typed, and Windows line ends stay.
+    const w = await h.page('sql', { doc: { text: 'select 1;\r\nselect 2;\r\n' } }),
+      text = () => w.evaluate(() => (window as any).docText),
+      first = async (line: string) => {
+        await w.locator('.cm-content').click()
+        await w.keyboard.press('Control+Home')
+        await w.keyboard.press('Shift+End')
+        await w.keyboard.insertText(line)
+      }
+    await w.locator('.cm-content', { hasText: 'select 2' }).waitFor()
+    assert.equal(await text(), 'select 1;\r\nselect 2;\r\n')
+    await first('-- datasource: nobody')
+    await w.getByText('找不到名為「nobody」的資料來源').waitFor()
+    await first('-- datasource: 本機商店')
+    await w.waitForFunction(() => [...document.querySelectorAll('select')].some((e) => e.selectedOptions[0]?.text === '本機商店'))
+    assert.equal(await text(), '-- datasource: 本機商店\r\nselect 2;\r\n')
+    const b = await h.page('workbench', { doc: { text: '{ broken' } })
+    await b.getByText('無法讀取這個工作台檔案').waitFor()
+    assert.equal(await b.evaluate(() => (window as any).docText), '{ broken')
+  })
+  test('other databases: MongoDB and Redis in the same window', async () => {
+    const m = await h.page('workbench', { dark: true, doc: { text: '' } }),
+      n = (x: string) => m.locator('.node', { has: m.locator('.nm', { hasText: new RegExp(`^${x}$`) }) }).first(),
+      mongo = at('mongo', 27017),
+      redis = at('redis', 6379)
+    for (const [url, name] of [
+      [`mongodb://root:${PW}@${mongo.host}:${mongo.port}/ui`, 'docs'],
+      [`redis://:${PW}@${redis.host}:${redis.port}/5`, 'cache']
+    ] as const) {
+      await m.locator('.side .btn[title=新增資料來源]').click()
+      await m.getByPlaceholder(/postgres:\/\/user/).fill(url)
+      await m.locator('.dlg .form .in').nth(1).fill(name)
+      await m.getByRole('button', { name: '儲存' }).click()
+      await n(name).waitFor()
+    }
+    await n('docs').click({ button: 'right' })
+    await m.locator('.menu button', { hasText: '新增主控台' }).click()
+    await m.locator('.cm-content:visible').click()
+    await m.keyboard.insertText(
+      'db.people.drop(); db.people.insertMany([{ _id: 1, name: "Zoë", tags: ["a"] }, { _id: 2, name: "Ann", age: 30 }]); db.people.find()'
+    )
+    await m.keyboard.press('Control+Shift+Enter')
+    await m.locator('.dlg').getByRole('button', { name: '執行' }).click()
+    await m.locator('.grid:visible .c', { hasText: 'Zoë' }).waitFor()
+    await n('docs').click({ button: 'right' })
+    await m.locator('.menu button', { hasText: '重新整理' }).click()
+    await n('docs').click()
+    await n('ui').click()
+    await n('集合').click()
+    await n('people').dblclick()
+    await m.locator('.filter:visible label', { hasText: 'filter' }).waitFor()
+    await m.locator('.grid:visible .c', { hasText: 'Zoë' }).dblclick()
+    await m.locator('.ed').fill('Zed')
+    await m.keyboard.press('Enter')
+    await m.getByRole('button', { name: /送出 1 個變更/ }).click()
+    await m.locator('.toast', { hasText: '已送出' }).waitFor()
+    await m.locator('.grid:visible .c', { hasText: 'Zed' }).waitFor()
+    await shot(m, '15-mongo-dark')
+    await n('cache').click({ button: 'right' })
+    await m.locator('.menu button', { hasText: '新增主控台' }).click()
+    await m.locator('.cm-content:visible').click()
+    await m.keyboard.insertText('HSET user:1 name Zoë\nHGETALL user:1')
+    await m.keyboard.press('Control+Shift+Enter')
+    await m.locator('.grid:visible .c', { hasText: 'Zoë' }).waitFor()
+  })
+  test('compare two schemas and apply the difference', async () => {
+    ok(
+      await db.run(
+        'drop schema if exists shop2 cascade; create schema shop2; create table shop2.customers(id serial primary key, name text)'
+      )
+    )
+    await p.locator('.side').getByRole('button', { name: '更多' }).click()
+    await menu('比較結構')
+    const v = p.locator('.col[role=tabpanel]:visible > .col > .col:visible'),
+      pick = async (i: number, schema: string) => {
+        await v.getByLabel(['以', '變成與它相同：'][i]!, { exact: true }).selectOption({ label: '本機商店' })
+        await v.getByLabel('Schema').nth(i).selectOption(schema)
+      }
+    await pick(0, 'shop2')
+    await pick(1, 'shop')
+    await v.getByRole('button', { name: '比較', exact: true }).click()
+    await v.locator('tr', { hasText: 'order_items' }).filter({ hasText: '新增' }).waitFor()
+    await v.locator('tr', { hasText: 'customers' }).filter({ hasText: '+ email varchar(120)' }).waitFor()
+    await shot(p, '16-compare')
+    await v.getByRole('button', { name: '套用' }).click()
+    await p.locator('.dlg').getByRole('button', { name: '執行' }).click()
+    await v.getByText('0 個差異').waitFor()
+    ok(await db.run('drop schema shop2 cascade'))
+  })
+  test('a data source through an SSH host', async () => {
+    const ssh = at('ssh', 2222),
+      dlg = p.locator('.dlg')
+    await p.getByRole('button', { name: '新增資料來源' }).first().click()
+    await p.getByPlaceholder(/postgres:\/\/user/).fill(`postgres://postgres:${PW}@odbt-postgres:5432/postgres`)
+    await dlg.locator('.form .in').nth(1).fill('經由 SSH')
+    await dlg.getByRole('button', { name: 'SSL / SSH' }).click()
+    await dlg.getByLabel('SSH 連線').selectOption('own')
+    await dlg.getByLabel('SSH port').fill(String(ssh.port))
+    await dlg.getByRole('button', { name: '測試連線' }).click()
+    await dlg.locator('.bad-t', { hasText: '請填寫 SSH 主機' }).waitFor()
+    await dlg.getByLabel('SSH 主機', { exact: true }).fill(ssh.host)
+    await dlg.getByLabel('SSH 使用者').fill('tunnel')
+    await dlg.locator('select').last().selectOption('password')
+    await dlg.locator('input[type=password]').fill('wrong')
+    await dlg.getByRole('button', { name: '測試連線' }).click()
+    await dlg.locator('.bad-t', { hasText: '拒絕登入' }).waitFor()
+    await dlg.locator('input[type=password]').fill(PW)
+    await dlg.getByRole('button', { name: '測試連線' }).click()
+    await dlg.locator('.good-t', { hasText: 'PostgreSQL 17' }).waitFor()
+    await shot(p, '17-ssh')
+    await dlg.getByRole('button', { name: '儲存' }).click()
+    await node('經由 SSH').click()
+    await p.locator('.tree').getByText('public', { exact: true }).nth(1).waitFor()
+    await shot(p, '18-ssh-tree')
+    // From ~/.ssh/config: pick the host, and nothing else about SSH has to be typed but the password this server wants.
+    await p.getByRole('button', { name: '新增資料來源' }).first().click()
+    await p.getByPlaceholder(/postgres:\/\/user/).fill(`postgres://postgres:${PW}@odbt-postgres:5432/postgres`)
+    await dlg.locator('.form .in').nth(1).fill('挑選的主機')
+    const pick = dlg.getByLabel('SSH 連線')
+    await pick.locator('option', { hasText: 'bastion' }).first().waitFor({ state: 'attached' })
+    assert.deepEqual((await pick.locator('option').allInnerTexts()).slice(1, -1), [
+      `bastion · tunnel@${ssh.host}:${ssh.port}`,
+      'inner · tunnel@10.1.2.3（經由 bastion）',
+      'odd · tunnel@odd · 不支援 ProxyCommand'
+    ])
+    await shot(p, '19-ssh-pick')
+    await pick.selectOption('a:bastion')
+    await dlg.getByRole('button', { name: 'SSL / SSH' }).click()
+    await dlg.getByText(`tunnel@${ssh.host}:${ssh.port}`, { exact: true }).waitFor()
+    await dlg.locator('input[type=password]').last().fill(PW)
+    await dlg.getByRole('button', { name: '測試連線' }).click()
+    await dlg.locator('.good-t', { hasText: 'PostgreSQL 17' }).waitFor()
+    await shot(p, '20-ssh-config')
+    // A key on file that is another one stops it, until checking is turned off, for this host only.
+    const kind = 'ssh-ed25519',
+      other = Buffer.concat([Buffer.from([0, 0, 0, 11]), Buffer.from(kind), Buffer.from([0, 0, 0, 32]), Buffer.alloc(32, 7)]).toString(
+        'base64'
+      ),
+      lax = dlg.getByLabel('忽略主機金鑰檢查')
+    writeFileSync(join(home, '.ssh/known_hosts'), `[${ssh.host}]:${ssh.port} ${kind} ${other}\n`)
+    assert.equal(await lax.isChecked(), false)
+    await dlg.getByRole('button', { name: '測試連線' }).click()
+    await dlg.locator('.bad-t', { hasText: '與 ~/.ssh/known_hosts 不符' }).waitFor()
+    await lax.check()
+    await dlg.getByRole('button', { name: '測試連線' }).click()
+    await dlg.locator('.good-t', { hasText: 'PostgreSQL 17' }).waitFor()
+    await shot(p, '20b-ssh-any-key')
+    await dlg.getByLabel('SSH 連線').selectOption('a:inner')
+    assert.equal(await lax.isChecked(), true, 'as its config says')
+    await dlg.getByLabel('SSH 連線').selectOption('own')
+    assert.equal(await lax.isChecked(), false)
+    await dlg.getByLabel('SSH 連線').selectOption('a:bastion')
+    assert.equal(await lax.isChecked(), false, 'not carried over')
+    await lax.check()
+    await dlg.getByRole('button', { name: '儲存' }).click()
+    await node('挑選的主機').waitFor()
+    for (const [kind, tab] of [
+      ['jdbc', 'SSH'],
+      ['sqlite', '']
+    ] as const) {
+      await p.getByRole('button', { name: '新增資料來源' }).first().click()
+      await dlg.locator('select').first().selectOption(kind)
+      assert.deepEqual(
+        (await dlg.locator('.sub button').allInnerTexts()).filter((x) => /SS/.test(x)),
+        tab ? [tab] : [],
+        kind
+      )
+      await dlg.getByRole('button', { name: '取消' }).click()
+    }
+  })
+  test('console: checks, definition, usages, flame graph, geometry', async () => {
+    const pane = p.locator('[role=tabpanel]:visible'),
+      type = async (x: string) => {
+        await pane.locator('.cm-content').click()
+        await p.keyboard.press('Control+a')
+        await p.keyboard.insertText(x)
+      }
+    await node('本機商店').click()
+    await p.getByRole('button', { name: '新增主控台' }).first().click()
+    await pane.locator('.cm-content').waitFor()
+    await pane.getByLabel('Schema').selectOption('shop')
+    await type('select c.nme from customers c where c.id = null')
+    await pane.locator('.cm-lintRange-warning', { hasText: 'nme' }).waitFor()
+    await pane.locator('.cm-lintRange-error', { hasText: '= null' }).waitFor()
+    await pane.locator('.cm-lintRange-warning').hover()
+    await p.getByText('「customers」沒有「nme」這個欄位').waitFor()
+    await shot(p, '21-lint')
+    await type('select c.name from customers c')
+    await p.waitForTimeout(900)
+    assert.equal(await pane.locator('.cm-lintRange').count(), 0)
+    await p.keyboard.press('End')
+    await p.keyboard.press('ArrowLeft')
+    await p.keyboard.press('ArrowLeft')
+    await p.keyboard.press('F12')
+    await pane.getByText('會員資料').waitFor()
+    await p.locator('[role=tab][aria-selected=true] .x').click()
+    await pane.locator('.cm-content').waitFor()
+    await type('select * from customers')
+    await pane.getByRole('button', { name: '更多執行方式' }).click()
+    await p.getByRole('menuitem', { name: '尋找使用處…' }).click()
+    await p.locator('.dlg .link', { hasText: 'orders' }).first().waitFor()
+    await shot(p, '22-usages')
+    await p.keyboard.press('Escape')
+    await type('select * from orders o join customers c on c.id = o.customer_id order by c.name')
+    await pane.getByRole('button', { name: '更多執行方式' }).click()
+    await p.getByRole('menuitem', { name: '實際執行計畫' }).click()
+    await pane.getByRole('button', { name: '火焰圖' }).click()
+    await pane.locator('.flame button').nth(1).click()
+    await pane.locator('.plan .note').waitFor()
+    await shot(p, '23-flame')
+    await type(
+      "select 'POLYGON((0 0, 40 5, 35 30, 5 25, 0 0),(10 10, 20 10, 15 18, 10 10))' as g union all select 'LINESTRING(-10 -5, 50 35)' union all select 'POINT(25 15)'"
+    )
+    await p.keyboard.press('Control+Enter')
+    await pane.locator('.grid .c', { hasText: 'POLYGON' }).click({ button: 'right' })
+    await p.getByRole('menuitem', { name: '在圖上檢視這一欄' }).click()
+    await p.locator('.dlg svg.geo path').first().waitFor()
+    assert.equal(await p.locator('.dlg svg.geo path, .dlg svg.geo circle').count(), 3)
+    await shot(p, '24-geo')
+    await p.keyboard.press('Escape')
+  })
+  test('compare rows, users, a template, automatic refresh, switches', async () => {
+    const pane = p.locator('[role=tabpanel]:visible')
+    ok(
+      await db.run(
+        "drop schema if exists shop2 cascade; create schema shop2; create table shop2.customers2 as select * from shop.customers; alter table shop2.customers2 add primary key (id); update shop2.customers2 set name = 'changed' where id = 1; delete from shop2.customers2 where id = 2"
+      )
+    )
+    await p.locator('.side').getByRole('button', { name: '更多' }).click()
+    await p.getByRole('menuitem', { name: '比較結構' }).click()
+    await pane.getByRole('tab', { name: '資料', exact: true }).click()
+    const bar = pane.locator('> .col > .col:visible > .bar').first()
+    const pick = async (i: number, schema: string, table: string) => {
+      await bar.locator('select[aria-label="以"], select[aria-label="變成與它相同："]').nth(i).selectOption({ label: '本機商店' })
+      const s = bar.getByLabel('Schema').nth(i)
+      await s.locator('option', { hasText: schema }).first().waitFor({ state: 'attached' })
+      await s.selectOption(schema)
+      const x = bar.getByLabel('資料表').nth(i)
+      await x.locator(`option:text-is("${table}")`).waitFor({ state: 'attached' })
+      await x.selectOption(table)
+    }
+    await pick(0, 'shop2', 'customers2')
+    await pick(1, 'shop', 'customers')
+    await bar.getByRole('button', { name: '比較' }).click()
+    await pane.getByText('要新增 1').waitFor()
+    await pane.getByText('不同 1').waitFor()
+    await pane.locator('.grid .c.chg').waitFor()
+    await shot(p, '25-rows')
+    await pane.locator('> .col > .col:visible').getByRole('button', { name: '套用…' }).click()
+    await p.locator('.dlg').getByRole('button', { name: '套用' }).click()
+    await pane.getByText('兩邊資料相同').waitFor()
+    assert.deepEqual(
+      await db.rows('select count(*) from shop.customers a join shop2.customers2 b on a.id = b.id and a.name = b.name'),
+      await db.rows('select count(*) from shop.customers')
+    )
+    await node('本機商店').click({ button: 'right' })
+    await p.getByRole('menuitem', { name: '使用者與權限' }).click()
+    await pane.getByText('postgres', { exact: true }).waitFor()
+    await pane.getByRole('button', { name: '新增使用者…' }).click()
+    await p.locator('.dlg input').first().fill('ui_user')
+    await p.locator('.dlg input[type=password]').fill('secret-pw')
+    await p.locator('.dlg').getByRole('button', { name: '下一步' }).click()
+    await p.locator('.dlg pre', { hasText: 'CREATE ROLE "ui_user"' }).waitFor()
+    await p.locator('.dlg').getByRole('button', { name: '執行' }).click()
+    await pane.getByText('ui_user').first().click()
+    await pane.getByRole('button', { name: '授權…' }).click()
+    await p.locator('.dlg').getByLabel('Schema').selectOption('shop')
+    await p.locator('.dlg').getByLabel('資料表').locator('option', { hasText: 'orders' }).waitFor({ state: 'attached' })
+    await p.locator('.dlg').getByLabel('資料表').selectOption('orders')
+    await p.locator('.dlg').getByRole('button', { name: '下一步' }).click()
+    await p.locator('.dlg').getByRole('button', { name: '執行' }).click()
+    await p.waitForTimeout(400)
+    await pane.getByText('ui_user').first().click()
+    await pane.locator('pre', { hasText: 'SELECT ON shop.orders' }).waitFor()
+    await shot(p, '26-users')
+    ok(await db.run('drop owned by ui_user; drop role ui_user'))
+    await node('customers').dblclick()
+    await pane.locator('.grid .c').first().waitFor()
+    await pane.getByRole('button', { name: '更多' }).click()
+    await p.getByRole('menuitem', { name: '自動重新整理…' }).click()
+    await p.getByRole('menuitem', { name: '每 5 秒' }).click()
+    await pane.locator('.status', { hasText: '已暫停' }).waitFor()
+    await pane.getByRole('button', { name: '復原' }).click()
+    await pane.locator('.status', { hasText: '5s' }).waitFor()
+    ok(await db.run("update shop.customers set name = 'Fresh' where id = 3"))
+    await pane.locator('.grid .c', { hasText: 'Fresh' }).waitFor({ timeout: 8000 })
+    await pane.getByRole('button', { name: '更多' }).click()
+    await p.getByRole('menuitem', { name: '匯出…' }).click()
+    await p.locator('.dlg select').selectOption('template')
+    await p.locator('.dlg').getByLabel('每一列').fill('- ${name|json}')
+    await shot(p, '27-template')
+    await p.locator('.dlg').getByRole('button', { name: '匯出' }).click()
+    await p.locator('.dlg', { hasText: '已準備好' }).waitFor()
+    await p.keyboard.press('Escape')
+    await p.locator('.dlg').waitFor({ state: 'detached' })
+  })
+  test("a filter that came with someone else's file waits for a press", async () => {
+    const id = JSON.parse(await p.evaluate(() => (window as any).docText)).tabs.find((x: any) => x.ds).ds,
+      tab = {
+        id: 'x',
+        kind: 'data',
+        title: 'customers',
+        ds: 'unknown',
+        dsName: '本機商店',
+        ref: { schema: 'shop', name: 'customers', kind: 'table' },
+        where: 'length(name) > 0'
+      }
+    assert.ok(id)
+    const s = await h.page('workbench', { doc: { text: JSON.stringify({ version: 1, tabs: [tab], active: 'x' }) } })
+    await s.getByText('這個分頁帶有篩選條件').waitFor()
+    await s.waitForTimeout(400)
+    assert.equal(await s.locator('.grid').count(), 0)
+    // Nothing else on the tab may run it either.
+    await s.getByRole('tabpanel').getByRole('button', { name: '更多' }).click()
+    for (const name of ['計算總列數', '匯出…', '匯入檔案…'])
+      assert.equal(await s.getByText(name, { exact: true }).evaluate((e) => !!e.closest('button')?.disabled), true, name)
+    await s.keyboard.press('Escape')
+    assert.equal(await s.getByTitle(/^重新整理 \(/).isDisabled(), true)
+    await s.keyboard.press('Control+r')
+    await s.waitForTimeout(300)
+    assert.equal(await s.locator('.grid').count(), 0)
+    await s.getByRole('button', { name: '執行並載入' }).click()
+    await s.locator('.grid .c').first().waitFor()
+  })
+  test('a refresh never moves an edit to another row', async () => {
+    const pane = p.locator('[role=tabpanel]:visible'),
+      order = () => pane.locator('.grid .r').evaluateAll((l) => l.map((x) => x.querySelectorAll('.c')[0]?.textContent))
+    // PostgreSQL puts an updated row last, so the rows trade places.
+    ok(
+      await db.run(
+        "drop table if exists shop.held; create table shop.held(id int primary key, n text); insert into shop.held values (1, 'a'), (2, 'b')"
+      )
+    )
+    const swap = async () => ok(await db.run('update shop.held set n = n where id = (select id from shop.held limit 1)'))
+    await node('本機商店').click({ button: 'right' })
+    await p.getByRole('menuitem', { name: '重新整理' }).click()
+    await node('held').waitFor()
+    await node('held').dblclick()
+    await cell(1, 0).filter({ hasText: /^2$/ }).waitFor()
+    await pane.getByRole('button', { name: '更多' }).click()
+    await p.getByRole('menuitem', { name: '自動重新整理…' }).click()
+    await p.getByRole('menuitem', { name: '每 5 秒' }).click()
+    await cell(0, 1).dblclick()
+    await p.locator('.ed').fill('FOR-1')
+    await swap()
+    await p.waitForTimeout(6000)
+    assert.deepEqual(await order(), ['1', '2'], 'waits for the editor')
+    await p.keyboard.press('Enter')
+    await pane.getByRole('button', { name: '預覽' }).click()
+    assert.match(await p.locator('.dlg pre').innerText(), /'FOR-1' WHERE "id" = 1/)
+    await p.locator('.dlg').getByRole('button', { name: '取消' }).click()
+    await pane.getByRole('button', { name: '復原' }).click()
+    // A menu and a selection belong to a row too.
+    await p.waitForFunction(
+      () =>
+        [...document.querySelectorAll('[role=tabpanel] .grid')].find((g) => (g as HTMLElement).offsetParent)?.querySelector('.r .c')
+          ?.textContent === '2',
+      undefined,
+      { timeout: 8000 }
+    )
+    await cell(0, 1).click({ button: 'right' })
+    await swap()
+    await p.waitForTimeout(6000)
+    assert.deepEqual(await order(), ['2', '1'], 'waits for the menu')
+    await menu('刪除／還原這一列')
+    await pane.getByRole('button', { name: '預覽' }).click()
+    assert.match(await p.locator('.dlg pre').innerText(), /DELETE FROM "shop"."held" WHERE "id" = 2/)
+    await p.locator('.dlg').getByRole('button', { name: '取消' }).click()
+    await pane.getByRole('button', { name: '復原' }).click()
+    await cell(0, 1).click()
+    await p.waitForFunction(
+      () =>
+        [...document.querySelectorAll('[role=tabpanel] .grid')].find((g) => (g as HTMLElement).offsetParent)?.querySelector('.r .c')
+          ?.textContent === '1',
+      undefined,
+      { timeout: 8000 }
+    )
+    assert.equal(await pane.locator('.grid .c.s').count(), 0, 'the selection does not pass to another row')
+    // A slow answer to a refresh by hand meets an edit made meanwhile.
+    ok(await db.run('begin; lock table shop.held in access exclusive mode', { session: 'lock' }))
+    await pane.getByTitle(/^重新整理 \(/).click()
+    await cell(0, 1).dblclick()
+    await p.locator('.ed').fill('LATE')
+    await p.keyboard.press('Enter')
+    ok(await db.run('update shop.held set n = n where id = 1; commit', { session: 'lock' }))
+    await p.locator('.toast', { hasText: '保留目前的頁面' }).waitFor()
+    await cell(0, 1).filter({ hasText: 'LATE' }).waitFor()
+    await pane.getByRole('button', { name: /送出 1 個變更/ }).click()
+    await p.waitForTimeout(500)
+    assert.deepEqual(await db.rows('select id, n from shop.held order by id'), [
+      [1, 'LATE'],
+      [2, 'b']
+    ])
+    await pane.getByRole('button', { name: '更多' }).click()
+    await p.getByRole('menuitem', { name: '自動重新整理：' }).click()
+    await p.getByRole('menuitem', { name: '關閉' }).click()
+    ok(await db.run('drop table shop.held'))
+  })
+  test('the theme follows Orca while the window is open', async () => {
+    const pane = p.locator('[role=tabpanel]:visible'),
+      theme = async (dark: boolean) => {
+        await p.evaluate((d) => (window as any).setTheme(d), dark)
+        await p.waitForTimeout(350)
+      }
+    // Every visible text against what is painted behind it. Returns the ones that are hard to read.
+    const faint = () =>
+        p.evaluate(() => {
+          const x = document.createElement('canvas').getContext('2d', { willReadFrequently: true })!
+          x.canvas.width = x.canvas.height = 1
+          const rgba = (c: string) => {
+            x.clearRect(0, 0, 1, 1)
+            x.fillStyle = c
+            x.fillRect(0, 0, 1, 1)
+            const d = x.getImageData(0, 0, 1, 1).data
+            return [d[0]!, d[1]!, d[2]!, d[3]! / 255]
+          }
+          const over = (a: number[], b: number[]) => [0, 1, 2].map((i) => a[i]! * a[3]! + b[i]! * (1 - a[3]!)).concat(1),
+            lum = (c: number[]) =>
+              c
+                .slice(0, 3)
+                .map((v) => (v / 255 <= 0.04045 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4))
+                .reduce((s, v, i) => s + v * [0.2126, 0.7152, 0.0722][i]!, 0)
+          const out: string[] = []
+          for (const e of document.querySelectorAll<HTMLElement>('body *')) {
+            if (
+              ![...e.childNodes].some((n) => n.nodeType === 3 && n.textContent!.trim()) ||
+              e.closest('script, style, svg, option, :disabled') ||
+              !e.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
+            )
+              continue
+            const chain: number[][] = []
+            for (let n: HTMLElement | null = e; n; n = n.parentElement) chain.push(rgba(getComputedStyle(n).backgroundColor))
+            const back = chain.reverse().reduce((b, c) => over(c, b), [255, 255, 255, 1]),
+              a = lum(over(rgba(getComputedStyle(e).color), back)),
+              b = lum(back),
+              r = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)
+            if (r < 3) out.push(`${e.className || e.tagName} "${e.textContent!.trim().slice(0, 20)}" ${r.toFixed(1)}`)
+          }
+          return [...new Set(out)]
+        }),
+      paper = () => p.evaluate(() => getComputedStyle(document.body).backgroundColor)
+    await node('本機商店').click({ button: 'right' })
+    await p.getByRole('menuitem', { name: '新增主控台' }).click()
+    const cm = pane.locator('.cm-content')
+    await cm.click()
+    await p.keyboard.type("select id, name from shop.customers where name <> 'x' -- 註解")
+    await p.keyboard.press('Control+Enter')
+    await pane.locator('.grid .c').first().waitFor()
+    const light = await paper()
+    assert.deepEqual(await faint(), [], 'light')
+    await p.evaluate(() => {
+      ;(window as any).sameWindow = 1
+    })
+    await theme(true)
+    assert.notEqual(await paper(), light)
+    assert.deepEqual(await faint(), [], 'console, dark')
+    assert.equal(await p.evaluate(() => (window as any).sameWindow), 1)
+    assert.match(await cm.innerText(), /customers where name/)
+    await cm.click()
+    await p.keyboard.press('Control+f')
+    await p.locator('.cm-search').waitFor()
+    assert.deepEqual(await faint(), [], 'search, dark')
+    const field = () =>
+        p
+          .locator('.cm-search input')
+          .first()
+          .evaluate((e) => {
+            const s = getComputedStyle(e)
+            return [s.color, s.borderTopColor, getComputedStyle(document.querySelector('.cm-panels')!).backgroundColor]
+          }),
+      /* CodeMirror marks an editor with a class for its own light or dark colours. */ editorDark = () =>
+        p.locator('.cm-editor:visible').evaluate((e) => e.className),
+      inDark = [await field(), await editorDark()]
+    await shot(p, '28-dark-console')
+    await theme(false)
+    assert.equal(await paper(), light)
+    {
+      const now = [await field(), await editorDark()]
+      for (const i of [0, 1]) assert.notDeepEqual(now[i], inDark[i], `editor ${i}`)
+    }
+    assert.deepEqual(await faint(), [], 'search, light')
+    await p.keyboard.press('Escape')
+    await cm.click()
+    await p.keyboard.press('Control+End')
+    await p.keyboard.press('Enter')
+    await p.keyboard.type('sel')
+    await p.locator('.cm-tooltip-autocomplete').waitFor()
+    await theme(true)
+    assert.deepEqual(await faint(), [], 'completion, dark')
+    await shot(p, '29-dark-completion')
+    await p.keyboard.press('Escape')
+    // Every kind of tab that is open, in both themes.
+    const seen = new Set<string>()
+    for (const x of await p.locator('.tab').all()) {
+      await x.click()
+      await p.waitForTimeout(120)
+      const name = (await x.innerText()).trim()
+      if (seen.has(name)) continue
+      seen.add(name)
+      assert.deepEqual(await faint(), [], `${name}, dark`)
+      await theme(false)
+      assert.deepEqual(await faint(), [], `${name}, light`)
+      await theme(true)
+    }
+    assert.ok(seen.size > 4)
+    await p.getByRole('button', { name: '新增資料來源' }).first().click()
+    await p.locator('.dlg').waitFor()
+    assert.deepEqual(await faint(), [], 'dialog, dark')
+    await shot(p, '30-dark-dialog')
+    await theme(false)
+    assert.deepEqual(await faint(), [], 'dialog, light')
+    await p.keyboard.press('Escape')
+  })
+  test('nothing was logged as an error', () => {
+    assert.deepEqual(h.problems, [])
+    assert.deepEqual(h.logs, [])
+  })
+})

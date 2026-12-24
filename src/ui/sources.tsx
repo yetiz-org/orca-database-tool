@@ -1,0 +1,946 @@
+import { useEffect, useState } from 'preact/hooks'
+import { DIALECTS } from '../shared/dialects.ts'
+import { JDBC_PRESETS } from '../shared/jdbc-presets.ts'
+import { type DataSource, type DbKind, type Secrets, type SslMode } from '../shared/types.ts'
+import { isSecret, keyspacesHost, keyspacesRegion, parseUrl, signIn, toUrl } from '../shared/url.ts'
+import { ApiError, call, copyText, runJob, uuid } from './api.ts'
+import { t } from './i18n.ts'
+import { Btn, Dlg, Spin, openDialog } from './kit.tsx'
+import { failed, project, secretsKept, toast } from './store.ts'
+
+const KINDS: DbKind[] = [
+  'postgres',
+  'mysql',
+  'mariadb',
+  'sqlserver',
+  'oracle',
+  'sqlite',
+  'mongodb',
+  'redis',
+  'clickhouse',
+  'cassandra',
+  'keyspaces',
+  'cockroachdb',
+  'redshift',
+  'greenplum',
+  'dynamodb',
+  'couchbase',
+  'jdbc'
+]
+const REGIONS = [
+  'us-east-1',
+  'us-east-2',
+  'us-west-1',
+  'us-west-2',
+  'ca-central-1',
+  'ca-west-1',
+  'mx-central-1',
+  'sa-east-1',
+  'eu-central-1',
+  'eu-central-2',
+  'eu-north-1',
+  'eu-south-1',
+  'eu-south-2',
+  'eu-west-1',
+  'eu-west-2',
+  'eu-west-3',
+  'ap-east-1',
+  'ap-east-2',
+  'ap-northeast-1',
+  'ap-northeast-2',
+  'ap-northeast-3',
+  'ap-south-1',
+  'ap-south-2',
+  'ap-southeast-1',
+  'ap-southeast-2',
+  'ap-southeast-3',
+  'ap-southeast-4',
+  'ap-southeast-5',
+  'ap-southeast-6',
+  'ap-southeast-7',
+  'me-central-1',
+  'me-south-1',
+  'il-central-1',
+  'af-south-1',
+  'us-gov-east-1',
+  'us-gov-west-1',
+  'cn-north-1',
+  'cn-northwest-1'
+]
+const COLORS = ['', '#d64545', '#d98324', '#c2a21a', '#3f9b5f', '#3c7dd1', '#8a5cc7', '#8b8b95']
+/** Encrypted when the server can: MySQL 8 and SQL Server refuse or expose passwords otherwise. */
+const defaultSsl = (k: DbKind): SslMode =>
+  ['postgres', 'mysql', 'mariadb', 'greenplum'].includes(k)
+    ? 'prefer'
+    : ['sqlserver', 'redshift', 'cockroachdb'].includes(k)
+      ? 'require'
+      : k === 'keyspaces'
+        ? 'verify'
+        : 'disable'
+const fresh = (kind: DbKind): DataSource => {
+  const ssl = defaultSsl(kind)
+  return {
+    id: uuid(),
+    name: '',
+    kind,
+    ...(kind === 'sqlite' || kind === 'jdbc' || kind === 'dynamodb'
+      ? {}
+      : { host: kind === 'keyspaces' ? keyspacesHost('us-east-1') : 'localhost', port: DIALECTS[kind].port! }),
+    ...(kind === 'keyspaces' || kind === 'dynamodb' ? { aws: { auth: 'key' as const } } : {}),
+    ...(ssl === 'disable' ? {} : { ssl: { mode: ssl } }),
+    ...(kind === 'jdbc' ? { jdbc: { preset: 'h2', url: JDBC_PRESETS[0]!.url } } : {}),
+    ...(project.value ? { project: project.value } : {})
+  }
+}
+const optionsText = (o?: Record<string, string>) =>
+  Object.entries(o ?? {})
+    .map(([k, v]) => `${k}=${v}`)
+    .join('\n')
+const parseOptions = (s: string) =>
+  Object.fromEntries(
+    s
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l.includes('='))
+      .map((l) => {
+        const i = l.indexOf('=')
+        return [l.slice(0, i).trim(), l.slice(i + 1).trim()]
+      })
+  )
+const HINTS: Partial<Record<DbKind, string>> = {
+  sqlite: 'create=true',
+  oracle: 'sid=ORCL\nrole=SYSDBA',
+  mongodb: 'replicaSet=rs0\nauthSource=admin\nsrv=true',
+  mysql: 'allowPublicKeyRetrieval=true',
+  mariadb: '',
+  sqlserver: 'domain=CORP',
+  dynamodb: 'endpoint=http://localhost:8000\nsessionToken=…',
+  clickhouse: 'max_execution_time=60',
+  cassandra: 'consistency=LOCAL_QUORUM\ndatacenter=dc1',
+  keyspaces: 'sessionToken=…\nconsistency=LOCAL_ONE',
+  couchbase: 'query_context=default:bucket.scope',
+  postgres: 'options=-c statement_timeout=60000'
+}
+
+type SshPick = Awaited<ReturnType<import('../worker/service.ts').Methods['ssh.hosts']>>[number]
+export function sourceDialog(from?: DataSource, password?: string, isNew = !from): Promise<DataSource | undefined> {
+  return openDialog<DataSource>((close) => <Form from={from} password={password} isNew={isNew} close={close} />)
+}
+function Form({
+  from,
+  password,
+  isNew,
+  close
+}: {
+  from: DataSource | undefined
+  password: string | undefined
+  isNew: boolean
+  close: (s?: DataSource) => void
+}) {
+  const [s, setS] = useState<DataSource>(from ?? fresh('postgres')),
+    [sec, setSec] = useState<Secrets>(password ? { password } : {}),
+    [page, setPage] = useState<'general' | 'security' | 'advanced'>('general'),
+    [url, setUrl] = useState(''),
+    [opts, setOpts] = useState(optionsText(from?.options)),
+    [state, setState] = useState<{ busy?: string; ok?: string; error?: string; code?: string }>({}),
+    [missing, setMissing] = useState<string[]>([])
+  const d = DIALECTS[s.kind],
+    set = (p: Partial<DataSource>) => {
+      setS((o) => ({ ...o, ...p }))
+      setState({})
+    },
+    ssh = s.ssh ?? { enabled: false, host: '', port: 22, user: '', auth: 'key' as const },
+    ssl = s.ssl ?? { mode: 'disable' as const },
+    preset = JDBC_PRESETS.find((p) => p.id === s.jdbc?.preset)
+  useEffect(() => {
+    if (s.kind === 'jdbc' && s.jdbc?.preset) call('jdbc.missing', { preset: s.jdbc.preset }).then(setMissing, () => {})
+    else setMissing([])
+  }, [s.kind, s.jdbc?.preset])
+  const onAws = s.kind === 'dynamodb' || s.kind === 'keyspaces',
+    aws = signIn(s),
+    keyed = onAws && aws.auth === 'key',
+    [region, setRegion] = useState(keyspacesRegion(s.host ?? '') ?? 'us-east-1')
+  const [hosts, setHosts] = useState<SshPick[]>([]),
+    picked = hosts.find((h) => h.alias === ssh.alias)
+  useEffect(() => {
+    call('ssh.hosts').then(setHosts, failed)
+  }, [])
+  /** One choice for how to get there: straight, a host of ~/.ssh/config, or one typed in by hand. */
+  const pickSsh = (
+    <select
+      class="sel"
+      style={{ maxWidth: 'none' }}
+      aria-label={t('SSH 連線', 'SSH')}
+      value={!ssh.enabled ? '' : ssh.alias ? `a:${ssh.alias}` : 'own'}
+      onChange={(e) => {
+        const v = e.currentTarget.value,
+          { alias: _, ignoreHostKey: __, ...rest } = ssh,
+          lax = hosts.find((h) => `a:${h.alias}` === v)?.ignoreHostKey
+        // Ignoring the key is meant for one host, so it does not go along to the next.
+        set({
+          ssh:
+            v === ''
+              ? { ...ssh, enabled: false }
+              : v === 'own'
+                ? { ...rest, enabled: true }
+                : { ...rest, enabled: true, alias: v.slice(2), ...(lax ? { ignoreHostKey: true } : {}) }
+        })
+        if (v === 'own') setPage('security')
+      }}
+    >
+      <option value="">{t('直接連線，不經過 SSH', 'Connect directly, without SSH')}</option>
+      {(hosts.length > 0 || ssh.alias) && (
+        <optgroup label="~/.ssh/config">
+          {ssh.alias && !picked && <option value={`a:${ssh.alias}`}>{ssh.alias}</option>}
+          {hosts.map((h) => (
+            <option key={h.alias} value={`a:${h.alias}`} disabled={!!h.unsupported}>
+              {h.alias} · {h.user}@{h.host}
+              {h.port === 22 ? '' : `:${h.port}`}
+              {h.jump.length ? t(`（經由 ${h.jump.join(' → ')}）`, ` (via ${h.jump.join(' → ')})`) : ''}
+              {h.unsupported ? ` · ${t('不支援', 'not supported:')} ${h.unsupported}` : ''}
+            </option>
+          ))}
+        </optgroup>
+      )}
+      <option value="own">{t('自行填寫 SSH 主機…', 'Enter an SSH host…')}</option>
+    </select>
+  )
+  const built = (): DataSource => {
+    const options = parseOptions(opts),
+      x = { ...s, name: s.name.trim() || autoName(s) }
+    delete x.options
+    return { ...x, ...(Object.keys(options).length ? { options } : {}) }
+  }
+  /** What is about this entry, or about the way to the server, and so in no URL. */
+  const own = () => {
+    const { color, folder, readOnly, ssh, project: p } = s
+    return {
+      project: undefined,
+      ...(ssh ? { ssh } : {}),
+      ...(color ? { color } : {}),
+      ...(folder ? { folder } : {}),
+      ...(readOnly ? { readOnly } : {}),
+      ...(p ? { project: p } : {})
+    } as Partial<DataSource>
+  }
+  const link = url || (isNew ? '' : toUrl(built()))
+  const copy = async (secret: boolean) => {
+    try {
+      const r = secret
+        ? await call('ds.url', { source: built(), ...(sec.password !== undefined ? { password: sec.password } : {}) })
+        : { url: toUrl(built()), password: false }
+      if (!r.url) {
+        toast(t('請先填主機', 'Enter the host first'), 'warn')
+        return
+      }
+      if (copyText(r.url))
+        toast(
+          !secret
+            ? t('已複製，不含密碼', 'Copied, without the password')
+            : r.password
+              ? t('已複製，內含密碼，請留意貼到哪裡', 'Copied with the password; mind where you paste it')
+              : t('已複製，但沒有儲存密碼', 'Copied, but no password is saved'),
+          secret && !r.password ? 'warn' : 'info'
+        )
+    } catch (e) {
+      failed(e)
+    }
+  }
+  const act = async (what: 'test' | 'save') => {
+    setState({ busy: what === 'test' ? t('連線測試中', 'Testing') : t('儲存中', 'Saving') })
+    try {
+      if (what === 'test') {
+        const r = await call('ds.test', { source: built(), secrets: sec })
+        setState({ ok: `${r.version} · ${r.ms} ms` })
+        return
+      }
+      const r = await call('ds.save', { source: built(), secrets: sec })
+      if (!r.kept)
+        toast(
+          t(
+            '這台電腦沒有可用的系統鑰匙圈，密碼只會保留到 Orca 關閉為止',
+            'This computer has no OS key store, so the password is kept only until Orca closes'
+          ),
+          'warn'
+        )
+      close(r.source)
+    } catch (e) {
+      setState({ error: (e as Error).message, ...((e as ApiError).code ? { code: (e as ApiError).code! } : {}) })
+    }
+  }
+  const useUrl = (v: string) => {
+    setUrl(v)
+    const r = parseUrl(v)
+    if (!r) return
+    const base = fresh(r.source.kind),
+      mine = s.kind === 'jdbc' ? s.jdbc : undefined,
+      mode = (r.source.ssl ?? base.ssl)?.mode,
+      { mode: _, ...files } = s.ssl ?? { mode: 'disable' },
+      hidden = r.source.kind === s.kind ? Object.fromEntries(Object.entries(parseOptions(opts)).filter(([k, x]) => isSecret(k, x))) : {},
+      options = { ...hidden, ...r.source.options }
+    setS({
+      ...base,
+      ...r.source,
+      ...(mode ? { ssl: { ...(mode === 'disable' ? {} : files), mode } } : {}),
+      ...own(),
+      id: s.id,
+      name: s.name || r.source.name || '',
+      ...(r.source.kind === 'jdbc'
+        ? {
+            jdbc: {
+              ...mine,
+              preset:
+                mine?.jars && mine.preset
+                  ? mine.preset
+                  : (JDBC_PRESETS.find(
+                      (p) => p.id !== 'custom' && v.replace(/^jdbc:/, '').startsWith(p.url.replace(/^jdbc:/, '').split(':')[0]! + ':')
+                    )?.id ?? 'custom'),
+              url: r.source.jdbc!.url
+            }
+          }
+        : {})
+    })
+    setOpts(optionsText(options))
+    setRegion(keyspacesRegion(r.source.host ?? '') ?? 'us-east-1')
+    if (r.password) setSec({ ...sec, password: r.password })
+    setState({})
+  }
+  const download = async () => {
+    setState({ busy: t('下載驅動程式', 'Downloading driver') })
+    try {
+      await runJob(await call('jdbc.download', { preset: s.jdbc!.preset! }), (x) =>
+        setState({ busy: `${t('下載', 'Downloading')} ${x.progress ?? ''}` })
+      )
+      setMissing([])
+      setState({})
+    } catch (e) {
+      setState({ error: (e as Error).message })
+    }
+  }
+  const pass = (k: keyof Secrets) => (
+    <input
+      class="in"
+      type="password"
+      autocomplete="off"
+      value={sec[k] ?? ''}
+      placeholder={isNew ? '' : t('（未變更）', '(unchanged)')}
+      onInput={(e) => {
+        setSec({ ...sec, [k]: e.currentTarget.value })
+        setState({})
+      }}
+    />
+  )
+  const text = (k: 'host' | 'database' | 'user' | 'file' | 'folder', ph = '') => (
+    <input class="in" value={s[k] ?? ''} placeholder={ph} spellcheck={false} onInput={(e) => set({ [k]: e.currentTarget.value })} />
+  )
+  const net = s.kind !== 'sqlite' && s.kind !== 'jdbc',
+    sshable = s.kind !== 'sqlite' && s.kind !== 'dynamodb'
+  return (
+    <Dlg
+      title={isNew ? t('新增資料來源', 'New data source') : `${t('資料來源設定', 'Data source')} · ${from!.name}`}
+      width={600}
+      footer={
+        <>
+          <span class={`sp ${state.error ? 'bad-t' : state.ok ? 'good-t' : 'dim'}`}>
+            {state.busy ? (
+              <span class="chk">
+                <Spin />
+                {state.busy}
+              </span>
+            ) : state.error ? (
+              <span style={{ whiteSpace: 'pre-wrap' }}>{state.error}</span>
+            ) : (
+              state.ok
+            )}
+            {state.code === 'SSH_HOST_KEY' && (
+              <Btn
+                label={t('忘記舊的主機金鑰', 'Forget the old key')}
+                onClick={async () => {
+                  await call('ds.forgetHost', { host: /\S+:\d+/.exec(state.error ?? '')?.[0] ?? `${ssh.host}:${ssh.port || 22}` }).catch(
+                    failed
+                  )
+                  setState({})
+                }}
+              />
+            )}
+          </span>
+          <Btn kind="line" label={t('測試連線', 'Test')} disabled={!!state.busy || missing.length > 0} onClick={() => act('test')} />
+          <Btn kind="line" label={t('取消', 'Cancel')} onClick={() => close()} />
+          <Btn kind="go" label={t('儲存', 'Save')} disabled={!!state.busy} onClick={() => act('save')} />
+        </>
+      }
+    >
+      <div class="sub" style={{ marginBottom: 10 }}>
+        {(
+          [
+            ['general', t('一般', 'General')],
+            ...(net || sshable ? [['security', net && sshable ? 'SSL / SSH' : net ? 'SSL' : 'SSH']] : []),
+            ['advanced', t('進階', 'Advanced')]
+          ] as [typeof page, string][]
+        ).map(([k, l]) => (
+          <button type="button" key={k} class={page === k ? 'on' : ''} onClick={() => setPage(k)}>
+            {l}
+          </button>
+        ))}
+      </div>
+      {page === 'general' && (
+        <div class="form">
+          <label>{isNew ? t('貼上連線網址', 'From URL') : t('連線網址', 'URL')}</label>
+          <div>
+            <div class="row">
+              <input
+                class="in mono"
+                aria-label={t('連線網址', 'URL')}
+                value={link}
+                placeholder="postgres://user:pass@host/db · jdbc:…"
+                spellcheck={false}
+                onFocus={(e) => {
+                  if (!isNew) e.currentTarget.select()
+                }}
+                onInput={(e) => useUrl(e.currentTarget.value)}
+                onBlur={() => {
+                  if (!isNew) setUrl('')
+                }}
+              />
+              {!isNew && (
+                <>
+                  <Btn kind="line" icon="copy" label={t('複製', 'Copy')} onClick={() => copy(false)} />
+                  {s.kind !== 'sqlite' && s.kind !== 'jdbc' && (
+                    <Btn
+                      kind="line"
+                      label={t('含密碼', 'With password')}
+                      title={t('複製含密碼的連線網址', 'Copy the URL with its password')}
+                      onClick={() => copy(true)}
+                    />
+                  )}
+                </>
+              )}
+            </div>
+            {!isNew && (ssh.enabled || ssl.ca || ssl.cert) && (
+              <div class="dim">{t('網址不含 SSH 與憑證檔的設定', 'The URL leaves out SSH and certificate files')}</div>
+            )}
+          </div>
+          <label>{t('資料庫類型', 'Database')}</label>
+          <select
+            class="sel"
+            style={{ maxWidth: 'none' }}
+            value={s.kind}
+            onChange={(e) => {
+              const n = fresh(e.currentTarget.value as DbKind)
+              setS({
+                ...n,
+                ...own(),
+                id: s.id,
+                name: s.name,
+                ...(s.user ? { user: s.user } : {}),
+                ...(net && n.host && s.host && n.kind !== 'keyspaces' && s.kind !== 'keyspaces' ? { host: s.host } : {})
+              })
+              setState({})
+            }}
+          >
+            {KINDS.map((k) => (
+              <option key={k} value={k}>
+                {k === 'jdbc' ? t('其他資料庫（JDBC，需要 JDK）', 'Other (JDBC, needs a JDK)') : DIALECTS[k].label}
+              </option>
+            ))}
+          </select>
+          <label>{t('名稱', 'Name')}</label>
+          <input class="in" value={s.name} placeholder={autoName(s)} onInput={(e) => set({ name: e.currentTarget.value })} />
+          {s.kind === 'sqlite' && (
+            <>
+              <label>{t('檔案', 'File')}</label>
+              {text('file', '~/data/app.db')}
+            </>
+          )}
+          {s.kind === 'jdbc' && (
+            <>
+              <label>{t('驅動程式', 'Driver')}</label>
+              <select
+                class="sel"
+                style={{ maxWidth: 'none' }}
+                value={s.jdbc?.preset}
+                onChange={(e) => {
+                  const p = JDBC_PRESETS.find((x) => x.id === e.currentTarget.value)!
+                  set({ jdbc: { ...s.jdbc, preset: p.id, url: p.url } })
+                }}
+              >
+                {JDBC_PRESETS.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.label}
+                  </option>
+                ))}
+              </select>
+              {missing.length > 0 && (
+                <>
+                  <label />
+                  <div class="row">
+                    <Btn
+                      kind="line"
+                      icon="save"
+                      label={t(`從 Maven Central 下載驅動程式`, 'Download driver from Maven Central')}
+                      disabled={!!state.busy}
+                      onClick={download}
+                    />
+                  </div>
+                </>
+              )}
+              <label>JDBC URL</label>
+              <input
+                class="in mono"
+                value={s.jdbc?.url ?? ''}
+                spellcheck={false}
+                onInput={(e) => set({ jdbc: { ...s.jdbc, url: e.currentTarget.value } })}
+              />
+              {(preset?.id === 'custom' || s.jdbc?.jars) && (
+                <>
+                  <label>{t('驅動檔 (.jar)', 'Driver files (.jar)')}</label>
+                  <textarea
+                    class="in"
+                    rows={2}
+                    placeholder={'/path/driver.jar'}
+                    value={s.jdbc?.jars ?? ''}
+                    onInput={(e) => set({ jdbc: { ...s.jdbc!, jars: e.currentTarget.value } })}
+                  />
+                  <label>{t('驅動類別', 'Driver class')}</label>
+                  <input
+                    class="in mono"
+                    value={s.jdbc?.driverClass ?? ''}
+                    onInput={(e) => set({ jdbc: { ...s.jdbc!, driverClass: e.currentTarget.value } })}
+                  />
+                </>
+              )}
+              <label>{t('Java 路徑', 'Java path')}</label>
+              <input
+                class="in mono"
+                placeholder="java"
+                value={s.jdbc?.java ?? ''}
+                onInput={(e) => set({ jdbc: { ...s.jdbc!, java: e.currentTarget.value } })}
+              />
+            </>
+          )}
+          {s.kind === 'keyspaces' && (
+            <>
+              <label>{t('AWS 區域', 'AWS region')}</label>
+              <input
+                class="in mono"
+                aria-label={t('AWS 區域', 'AWS region')}
+                list="regions"
+                value={region}
+                spellcheck={false}
+                onInput={(e) => {
+                  const v = e.currentTarget.value.trim().toLowerCase()
+                  setRegion(v)
+                  if (/^[a-z]{2}(-[a-z]+)+-\d+$/.test(v)) set({ host: keyspacesHost(v) })
+                }}
+              />
+              <datalist id="regions">
+                {REGIONS.map((r) => (
+                  <option key={r} value={r} />
+                ))}
+              </datalist>
+            </>
+          )}
+          {net && s.kind !== 'dynamodb' && (
+            <>
+              <label>{t('主機', 'Host')}</label>
+              <div class="row">
+                {text('host', 'localhost')}
+                <input
+                  class="in"
+                  style={{ flex: 'none', width: 78 }}
+                  type="number"
+                  aria-label="Port"
+                  value={s.port}
+                  onInput={(e) => set({ port: Number(e.currentTarget.value) })}
+                />
+              </div>
+            </>
+          )}
+          {onAws && (
+            <>
+              <label>{t('登入方式', 'Sign in with')}</label>
+              <select
+                class="sel"
+                style={{ maxWidth: 'none' }}
+                aria-label={t('登入方式', 'Sign in with')}
+                value={aws.auth}
+                onChange={(e) => set({ aws: { ...aws, auth: e.currentTarget.value as 'key' } })}
+              >
+                <option value="key">{t('IAM 存取金鑰', 'IAM access key')}</option>
+                <option value="profile">
+                  {t('這台電腦的 AWS 設定（設定檔、SSO、環境變數）', 'AWS settings of this computer (profile, SSO, environment)')}
+                </option>
+                {s.kind === 'keyspaces' && (
+                  <option value="password">
+                    {t('IAM 為 Keyspaces 產生的帳號密碼', 'User name and password made by IAM for Keyspaces')}
+                  </option>
+                )}
+              </select>
+              {aws.auth === 'profile' && (
+                <>
+                  <label>{t('設定檔名稱', 'Profile')}</label>
+                  <input
+                    class="in mono"
+                    aria-label={t('設定檔名稱', 'Profile')}
+                    placeholder="default"
+                    value={aws.profile ?? ''}
+                    spellcheck={false}
+                    onInput={(e) => {
+                      const { profile: _, ...rest } = aws,
+                        v = e.currentTarget.value.trim()
+                      set({ aws: v ? { ...rest, profile: v } : rest })
+                    }}
+                  />
+                </>
+              )}
+            </>
+          )}
+          {s.kind !== 'sqlite' && !(onAws && aws.auth === 'profile') && (
+            <>
+              <label>{keyed ? 'Access key ID' : t('使用者', 'User')}</label>
+              {text('user')}
+              <label>{keyed ? 'Secret access key' : t('密碼', 'Password')}</label>
+              {pass('password')}
+            </>
+          )}
+          {net && (
+            <>
+              <label>
+                {
+                  {
+                    database: t('資料庫', 'Database'),
+                    service: 'Service',
+                    keyspace: 'Keyspace',
+                    index: t('資料庫編號', 'Database index'),
+                    region: 'Region',
+                    bucket: 'Bucket'
+                  }[d.databaseLabel ?? 'database']
+                }
+              </label>
+              {text('database', { postgres: 'postgres', oracle: 'FREEPDB1', redis: '0', dynamodb: 'us-east-1' }[s.kind as string] ?? '')}
+            </>
+          )}
+          {sshable && (
+            <>
+              <label>{t('SSH 連線', 'SSH')}</label>
+              {pickSsh}
+              {ssh.enabled && (
+                <div class="full note">
+                  {t(
+                    '主機要填從 SSH 主機看出去的位址，例如 localhost。',
+                    'Enter the database host as the SSH host sees it, such as localhost.'
+                  )}
+                </div>
+              )}
+            </>
+          )}
+          {!secretsKept.value && s.kind !== 'sqlite' && (
+            <div class="full note">
+              {t(
+                '這台電腦沒有可用的系統鑰匙圈，密碼不會寫入磁碟，重新啟動後需再輸入一次。',
+                'This computer has no OS key store. Passwords are never written to disk and must be entered again after a restart.'
+              )}
+            </div>
+          )}
+        </div>
+      )}
+      {page === 'security' && (
+        <div class="form">
+          {net && (
+            <>
+              <label>SSL / TLS</label>
+              <select
+                class="sel"
+                style={{ maxWidth: 'none' }}
+                value={ssl.mode}
+                onChange={(e) => set({ ssl: { ...ssl, mode: e.currentTarget.value as SslMode } })}
+              >
+                {s.kind !== 'keyspaces' && <option value="disable">{t('不使用', 'Off')}</option>}
+                {['postgres', 'mysql', 'mariadb', 'greenplum'].includes(s.kind) && (
+                  <option value="prefer">{t('優先使用', 'Prefer')}</option>
+                )}
+                <option value="require">{t('加密，不驗證伺服器', 'Encrypt, do not verify the server')}</option>
+                <option value="verify">{t('加密並驗證憑證', 'Encrypt and verify the certificate')}</option>
+              </select>
+              {ssl.mode !== 'disable' &&
+                (['ca', 'cert', 'key'] as const).map((k) => (
+                  <>
+                    <label>
+                      {
+                        {
+                          ca: t('CA 憑證檔', 'CA file'),
+                          cert: t('用戶端憑證檔', 'Client certificate'),
+                          key: t('用戶端金鑰檔', 'Client key')
+                        }[k]
+                      }
+                    </label>
+                    <input
+                      class="in mono"
+                      placeholder="/path/file.pem"
+                      value={ssl[k] ?? ''}
+                      onInput={(e) => set({ ssl: { ...ssl, [k]: e.currentTarget.value } })}
+                    />
+                  </>
+                ))}
+            </>
+          )}
+          {sshable && (
+            <>
+              <label>{t('SSH 連線', 'SSH')}</label>
+              {pickSsh}
+              {ssh.enabled && ssh.alias && (
+                <>
+                  {picked && (
+                    <div class="full note">
+                      <b class="mono">
+                        {picked.user}@{picked.host}:{picked.port}
+                      </b>
+                      {picked.jump.length > 0 && (
+                        <div>
+                          {t('先經過', 'Through')} {picked.jump.join(' → ')}
+                        </div>
+                      )}
+                      <div class="dim">
+                        {picked.keys.length
+                          ? `${t('私鑰', 'Key')} ${picked.keys.join(', ')}`
+                          : t('使用 ~/.ssh 的預設私鑰或 SSH agent', 'Uses the default keys in ~/.ssh, or the SSH agent')}
+                      </div>
+                    </div>
+                  )}
+                  <label>{t('私鑰密碼', 'Passphrase')}</label>
+                  <div>
+                    {pass('sshPassphrase')}
+                    <div class="dim">
+                      {t('私鑰有密碼且不在 SSH agent 裡時才要填', 'Only for a key that has one and is not in the SSH agent')}
+                    </div>
+                  </div>
+                  <label>{t('SSH 密碼', 'SSH password')}</label>
+                  <div>
+                    {pass('sshPassword')}
+                    <div class="dim">{t('主機要求用密碼登入時才要填', 'Only when the host asks for one')}</div>
+                  </div>
+                </>
+              )}
+              {ssh.enabled && !ssh.alias && (
+                <>
+                  <label>{t('SSH 主機', 'SSH host')}</label>
+                  <div class="row">
+                    <input
+                      class="in"
+                      aria-label={t('SSH 主機', 'SSH host')}
+                      placeholder="bastion.example.com"
+                      spellcheck={false}
+                      value={ssh.host}
+                      onInput={(e) => set({ ssh: { ...ssh, host: e.currentTarget.value } })}
+                    />
+                    <input
+                      class="in"
+                      style={{ flex: 'none', width: 78 }}
+                      type="number"
+                      aria-label="SSH port"
+                      value={ssh.port}
+                      onInput={(e) => set({ ssh: { ...ssh, port: Number(e.currentTarget.value) } })}
+                    />
+                  </div>
+                  <label>{t('SSH 使用者', 'SSH user')}</label>
+                  <input
+                    class="in"
+                    aria-label={t('SSH 使用者', 'SSH user')}
+                    spellcheck={false}
+                    value={ssh.user}
+                    onInput={(e) => set({ ssh: { ...ssh, user: e.currentTarget.value } })}
+                  />
+                  <div class="full note">
+                    {s.kind === 'jdbc'
+                      ? t(
+                          'JDBC URL 裡的主機要寫從 SSH 主機看出去的位址，並寫明連接埠。',
+                          'In the JDBC URL, write the host as the SSH host sees it, with its port.'
+                        )
+                      : t(
+                          '「一般」分頁的資料庫主機，要填從 SSH 主機看出去的位址，例如 localhost。',
+                          'On the General page, enter the database host as the SSH host sees it, such as localhost.'
+                        )}
+                  </div>
+                  <label>{t('驗證方式', 'Sign in with')}</label>
+                  <select
+                    class="sel"
+                    style={{ maxWidth: 'none' }}
+                    value={ssh.auth}
+                    onChange={(e) => set({ ssh: { ...ssh, auth: e.currentTarget.value as 'key' } })}
+                  >
+                    <option value="key">{t('私鑰', 'Private key')}</option>
+                    <option value="agent">SSH agent</option>
+                    <option value="password">{t('密碼', 'Password')}</option>
+                  </select>
+                  {ssh.auth === 'key' && (
+                    <>
+                      <label>{t('私鑰檔', 'Key file')}</label>
+                      <input
+                        class="in mono"
+                        placeholder="~/.ssh/id_ed25519"
+                        value={ssh.keyPath ?? ''}
+                        onInput={(e) => set({ ssh: { ...ssh, keyPath: e.currentTarget.value } })}
+                      />
+                      <label>{t('私鑰密碼', 'Passphrase')}</label>
+                      {pass('sshPassphrase')}
+                    </>
+                  )}
+                  {ssh.auth === 'password' && (
+                    <>
+                      <label>{t('SSH 密碼', 'SSH password')}</label>
+                      {pass('sshPassword')}
+                    </>
+                  )}
+                </>
+              )}
+              {ssh.enabled && (
+                <>
+                  <label />
+                  <div>
+                    <label class="chk">
+                      <input
+                        type="checkbox"
+                        checked={!!ssh.ignoreHostKey}
+                        onChange={(e) => {
+                          const { ignoreHostKey: _, ...rest } = ssh
+                          set({ ssh: e.currentTarget.checked ? { ...rest, ignoreHostKey: true } : rest })
+                        }}
+                      />
+                      {t('忽略主機金鑰檢查', 'Ignore host key checking')}
+                    </label>
+                    <div class={ssh.ignoreHostKey ? 'warn-t' : 'dim'}>
+                      {t(
+                        '不核對 SSH 主機（含跳板）的身分，也就分辨不出冒充的主機。適合金鑰常變動的測試機，正式環境請勿使用。',
+                        'Does not check who the SSH hosts are, jump hosts included, so an impostor goes unnoticed. For test machines whose key keeps changing, not for production.'
+                      )}
+                    </div>
+                  </div>
+                </>
+              )}
+            </>
+          )}
+        </div>
+      )}
+      {page === 'advanced' && (
+        <div class="form">
+          <label>{t('唯讀', 'Read-only')}</label>
+          <label class="chk">
+            <input type="checkbox" checked={!!s.readOnly} onChange={(e) => set({ readOnly: e.currentTarget.checked })} />
+            {t('只允許查詢，擋下所有寫入', 'Allow queries only and refuse every write')}
+          </label>
+          <label>{t('顏色', 'Colour')}</label>
+          <div class="row">
+            {COLORS.map((c) => (
+              <button
+                type="button"
+                key={c}
+                aria-label={c || t('無', 'none')}
+                aria-pressed={(s.color ?? '') === c}
+                onClick={() => set({ color: c })}
+                style={{
+                  width: 20,
+                  height: 20,
+                  borderRadius: 10,
+                  border: (s.color ?? '') === c ? '2px solid var(--ring)' : '1px solid var(--line)',
+                  background: c || 'transparent'
+                }}
+              />
+            ))}
+          </div>
+          <label>{t('資料夾', 'Folder')}</label>
+          {text('folder')}
+          {(s.project ?? project.value) && (
+            <>
+              <label>{t('屬於', 'Belongs to')}</label>
+              <select
+                class="sel"
+                style={{ maxWidth: 'none' }}
+                aria-label={t('屬於', 'Belongs to')}
+                value={s.project?.key ?? ''}
+                onChange={(e) => {
+                  const k = e.currentTarget.value,
+                    { project: _, ...rest } = s
+                  setS(k ? { ...rest, project: [project.value, from?.project].find((p) => p?.key === k)! } : rest)
+                }}
+              >
+                {[...new Map([project.value, from?.project, s.project].filter((p) => !!p).map((p) => [p.key, p.name]))].map(([k, n]) => (
+                  <option key={k} value={k}>
+                    {t('專案：', 'Project: ')}
+                    {n}
+                  </option>
+                ))}
+                <option value="">{t('所有專案共用', 'All projects')}</option>
+              </select>
+            </>
+          )}
+          <label>{t('驅動程式選項', 'Driver options')}</label>
+          <textarea
+            class="in"
+            rows={5}
+            placeholder={HINTS[s.kind] ?? 'name=value'}
+            value={opts}
+            onInput={(e) => setOpts(e.currentTarget.value)}
+          />
+        </div>
+      )}
+    </Dlg>
+  )
+}
+const autoName = (s: DataSource) =>
+  (s.kind === 'sqlite'
+    ? s.file?.split(/[\\/]/).pop()
+    : s.kind === 'jdbc'
+      ? JDBC_PRESETS.find((p) => p.id === s.jdbc?.preset)?.label
+      : [s.database, s.host && s.host !== 'localhost' ? s.host : ''].filter(Boolean).join('@')) || DIALECTS[s.kind].label
+
+export function detectDialog(): Promise<unknown> {
+  return openDialog((close) => <Detect close={() => close()} />)
+}
+function Detect({ close }: { close: () => void }) {
+  const [list, set] = useState<Awaited<ReturnType<import('../worker/service.ts').Methods['ds.detect']>>>(),
+    [error, setError] = useState('')
+  useEffect(() => {
+    call('ds.detect', project.value ? { project: project.value.key } : {}).then(set, (e) => setError(e.message))
+  }, [])
+  return (
+    <Dlg
+      title={t('從 .env 匯入資料來源', 'Import data sources from .env')}
+      width={560}
+      footer={<Btn kind="line" label={t('關閉', 'Close')} onClick={close} />}
+    >
+      {error ? (
+        <div class="note bad-t">{error}</div>
+      ) : !list ? (
+        <Spin />
+      ) : !list.length ? (
+        <p>{t('本機工作區的 .env 檔裡沒有找到資料庫連線網址。', 'No database URL was found in the .env files of local workspaces.')}</p>
+      ) : (
+        <div class="list">
+          <table class="t">
+            <tbody>
+              {list.map((x, i) => (
+                <tr key={i}>
+                  <td>{DIALECTS[x.source.kind!].label}</td>
+                  <td>
+                    {x.source.host ?? x.source.file}
+                    <div class="dim">{x.from}</div>
+                  </td>
+                  <td>
+                    <Btn
+                      kind="line"
+                      label={t('新增…', 'Add…')}
+                      onClick={() => {
+                        close()
+                        void sourceDialog({ ...fresh(x.source.kind!), ...x.source, id: uuid() } as DataSource, x.password, true)
+                      }}
+                    />
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Dlg>
+  )
+}
