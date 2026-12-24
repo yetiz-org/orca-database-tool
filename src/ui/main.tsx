@@ -6,7 +6,9 @@ import { Console } from './console.tsx'
 import { Data } from './data.tsx'
 import { Diagram } from './diagram.tsx'
 import { Explorer } from './explorer.tsx'
+import { loadOutput } from './formats.tsx'
 import { t } from './i18n.ts'
+import { call } from './api.ts'
 import { Btn, Dialogs, Icon, Menu, Spin, Toasts, confirmBox, drag, openMenu } from './kit.tsx'
 import {
   type Tab,
@@ -17,13 +19,17 @@ import {
   doc,
   failed,
   inView,
+  mode,
   narrow,
   openConsole,
   resolveDs,
+  openHere,
   setDoc,
   sources,
   sqlFile,
+  stuck,
   useCell,
+  useKept,
   view
 } from './store.ts'
 import { Ddl } from './structure.tsx'
@@ -40,11 +46,18 @@ const ICON: Record<Tab['kind'], string> = {
   accounts: 'key'
 }
 function View({ tab }: { tab: Tab }) {
+  const kept = useKept(tab.id)
+  if (!kept)
+    return (
+      <div class="empty">
+        <Spin />
+      </div>
+    )
   switch (tab.kind) {
     case 'console':
-      return <Console tab={tab} />
+      return <Console tab={tab} kept={kept} />
     case 'data':
-      return <Data tab={tab} />
+      return <Data tab={tab} kept={kept} />
     case 'ddl':
       return <Ddl tab={tab} />
     case 'diagram':
@@ -74,7 +87,8 @@ async function close(tabs: Tab[]): Promise<void> {
   for (const x of tabs) closeTab(x.id)
 }
 function Tabs() {
-  const d = useCell(doc)
+  const d = useCell(doc),
+    small = useCell(narrow)
   useCell(sources)
   // A tab is drawn once it was opened, and then kept, so its query and edits survive a switch.
   const [seen, setSeen] = useState(new Set<string>())
@@ -103,6 +117,13 @@ function Tabs() {
       {empty}
       {!sqlFile.value && tabs.length > 0 && (
         <div class="tabs" role="tablist">
+          {!small && mode === 'workbench' && (
+            <Btn
+              icon="wide"
+              title={d.bare ? t('顯示總管', 'Show the explorer') : t('隱藏總管', 'Hide the explorer')}
+              onClick={() => setDoc(({ bare, ...o }) => (bare ? o : { ...o, bare: true }))}
+            />
+          )}
           {tabs.map((x) => {
             const color = 'ds' in x ? resolveDs(x as { ds?: string })?.color : undefined
             return (
@@ -159,6 +180,8 @@ function Tabs() {
 }
 function App() {
   const small = useCell(narrow),
+    away = useCell(stuck),
+    bare = !!useCell(doc).bare,
     v = useCell(view),
     bad = useCell(badFile),
     sql = useCell(sqlFile),
@@ -186,10 +209,36 @@ function App() {
       </div>
     )
   // One tree for both widths: moving a view to another place in it would throw away its edits.
-  const tree = !small || v === 'tree' || !n,
-    tabs = !small || !tree
+  const tree = small ? v === 'tree' || !n : !bare || !n,
+    tabs = !small || !tree,
+    name = away?.title || t('主控台', 'console'),
+    forget = () => {
+      void call('workbench.forget').catch(failed)
+      stuck.set(null)
+    }
   return (
     <div class={`app ${small ? 'narrow' : ''}`}>
+      {away && (
+        <div class="note" style={{ margin: 8 }}>
+          <p style={{ marginTop: 0 }}>
+            {t(
+              `這個工作區在另一台機器，外掛不能替它建立檔案。請按分頁列的 +，選「資料庫工作台」一次：「${name}」會在那裡開啟，之後也都會開在中間。`,
+              `This workspace is on another machine, where a plugin cannot make a file. Press + in the tab bar and choose Database Workbench once: “${name}” opens there, and so does everything after it.`
+            )}
+          </p>
+          <div class="row">
+            <Btn
+              kind="line"
+              label={t('在側邊欄開啟', 'Open in the sidebar')}
+              onClick={() => {
+                forget()
+                openHere(away)
+              }}
+            />
+            <Btn label={t('取消', 'Cancel')} onClick={forget} />
+          </div>
+        </div>
+      )}
       {small && n > 0 && (
         <div class="sub">
           <button type="button" class={tree ? 'on' : ''} onClick={() => view.set('tree')}>
@@ -208,7 +257,7 @@ function App() {
       <div
         key="split"
         class="split"
-        style={{ display: small ? 'none' : 'block' }}
+        style={{ display: small || !tree ? 'none' : 'block' }}
         onPointerDown={(e) => {
           const w = width
           drag(e, (dx) => setWidth(Math.max(180, Math.min(innerWidth - 300, w + dx))))
@@ -224,7 +273,7 @@ function Root() {
   const [state, set] = useState<'loading' | 'ready' | string>('loading')
   const go = () => {
     set('loading')
-    boot().then(
+    Promise.all([boot(), loadOutput().catch(() => {})]).then(
       () => set('ready'),
       (e) => set(e.message || String(e))
     )

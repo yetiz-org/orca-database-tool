@@ -3,13 +3,14 @@ import { DIALECTS, isCql, prettyId, prettyRef, quoteId } from '../shared/dialect
 import { hasAccounts, recompile, toggleTrigger, toggles } from '../shared/admin.ts'
 import { createSchema, dropObject, mongoColl, renameObject, truncateTable } from '../shared/sqlgen.ts'
 import type { DataSource, ObjInfo, ObjKind, ObjRef, Project, TableInfo } from '../shared/types.ts'
-import { call, copyText } from './api.ts'
+import { call, copyText, host } from './api.ts'
 import { t } from './i18n.ts'
 import { Btn, Icon, type MenuItem, Spin, mod, openMenu, promptBox } from './kit.tsx'
 import { detectDialog, sourceDialog } from './manager.tsx'
 import { databasesDialog, fresh, listable, othersDialog } from './sources.tsx'
 import {
   allSources,
+  centre,
   connected,
   failed,
   project,
@@ -104,6 +105,7 @@ export function Explorer() {
     others = useCell(allSources).length - list.length,
     at = useCell(project),
     live = useCell(connected),
+    mid = useCell(centre),
     [open, setOpen] = useState(new Set<string>()),
     [data, setData] = useState(new Map<string, unknown>()),
     [loading, setLoading] = useState(new Set<string>()),
@@ -549,11 +551,7 @@ export function Explorer() {
           label: t('使用者與權限', 'Users and permissions'),
           icon: 'key',
           disabled: !hasAccounts(s!.kind),
-          run: () =>
-            openTab(
-              { id: uid(), kind: 'accounts', title: t('使用者與權限', 'Users'), ds: s!.id, dsName: s!.name },
-              (x) => x.kind === 'accounts' && x.ds === s!.id && !x.catalog
-            )
+          run: () => openTab({ id: uid(), kind: 'accounts', title: t('使用者與權限', 'Users'), ds: s!.id, dsName: s!.name })
         },
         null,
         { label: t('設定…', 'Properties…'), icon: 'gear', run: () => edit(s!) },
@@ -624,17 +622,14 @@ export function Explorer() {
       icon: 'key',
       disabled: !d || !hasAccounts(s!.kind),
       run: () =>
-        openTab(
-          {
-            id: uid(),
-            kind: 'accounts',
-            title: t('使用者與權限', 'Users'),
-            ds: s!.id,
-            dsName: s!.name,
-            ...(n.catalog ? { catalog: n.catalog } : {})
-          },
-          (x) => x.kind === 'accounts' && x.ds === s!.id && x.catalog === n.catalog
-        )
+        openTab({
+          id: uid(),
+          kind: 'accounts',
+          title: t('使用者與權限', 'Users'),
+          ds: s!.id,
+          dsName: s!.name,
+          ...(n.catalog ? { catalog: n.catalog } : {})
+        })
     }
     if (n.type === 'catalog')
       return [
@@ -1065,6 +1060,19 @@ export function Explorer() {
     return () => removeEventListener('keydown', f)
   }, [])
   const tools: MenuItem[] = [
+    ...(mode === 'panel'
+      ? [
+          {
+            label: t('分頁開在中間主視窗', 'Open tabs in the main area'),
+            icon: mid ? 'check' : '',
+            run: () => {
+              centre.set(!mid)
+              return host.storage.set('centre', !mid)
+            }
+          },
+          null
+        ]
+      : []),
     { label: t('尋找物件…', 'Find object…'), icon: 'search', key: `${mod}⇧O`, disabled: !pickedDs, run: seek },
     { label: t('從 .env 匯入…', 'Import from .env…'), icon: 'up', run: () => detectDialog() },
     ...(others ? [{ label: t('加入其他專案的連線…', 'Add from another project…'), icon: 'schema', run: () => othersDialog() }] : []),
@@ -1072,12 +1080,12 @@ export function Explorer() {
       label: t('比較結構', 'Compare structure'),
       icon: 'diff',
       disabled: !list.length,
-      run: () => openTab({ id: uid(), kind: 'compare', title: t('比較結構', 'Compare') }, (x) => x.kind === 'compare')
+      run: () => openTab({ id: uid(), kind: 'compare', title: t('比較結構', 'Compare') })
     },
     {
       label: t('查詢歷史', 'Query history'),
       icon: 'clock',
-      run: () => openTab({ id: uid(), kind: 'history', title: t('歷史', 'History') }, (x) => x.kind === 'history')
+      run: () => openTab({ id: uid(), kind: 'history', title: t('歷史', 'History') })
     }
   ]
   return (

@@ -400,6 +400,11 @@ textarea.in {
   background: var(--good);
   flex: none;
 }
+.fmt {
+  max-width: 130px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .tint {
   display: flex;
   flex: none;

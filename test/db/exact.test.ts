@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { test } from 'node:test'
+import { after, test } from 'node:test'
 import { Double, Long, MongoClient, ObjectId } from 'mongodb'
 import type { DataSource, ExportFormat, ObjRef } from '../../src/shared/types.ts'
 import { PW, at, connect, ok } from './env.ts'
@@ -224,6 +224,149 @@ test('CockroachDB does not replace a view or a function that is there', async ()
     }
   } finally {
     await h.run('drop database if exists odbt_xo cascade; drop schema if exists odbt_x cascade')
+    await h.service.stop()
+  }
+})
+
+const ro = join(mkdtempSync(join(tmpdir(), 'odbt-ro-')), 'a.db')
+writeFileSync(ro, '')
+after(() => rmSync(dirname(ro), { recursive: true }))
+const no = /^Startup SQL: .*read-only/
+const readOnlyFirst = (h: Awaited<ReturnType<typeof connect>>, source: DataSource) => (startup: string) =>
+  h.m['ds.test']({ source: { ...source, id: 'ro', readOnly: true, session: { startup } }, secrets: { password: PW } }).then(
+    () => '',
+    (e) => e.message as string
+  )
+for (const [src, good, bad] of [
+  [
+    { kind: 'sqlserver', ...at('mssql', 1433), user: 'sa', ssl: { mode: 'require' } },
+    ['set nocount on', 'use tempdb', 'set transaction isolation level read uncommitted', 'set deadlock_priority low'],
+    [
+      'set nocount on\ndelete from tempdb..odbt_ro',
+      'SET NOCOUNT ON DELETE FROM tempdb..odbt_ro',
+      'use tempdb delete from odbt_ro',
+      "set nocount on exec('delete from tempdb..odbt_ro')",
+      'set nocount on --\ndrop table tempdb..odbt_ro',
+      'set nocount on /* */ delete from tempdb..odbt_ro',
+      'set transaction isolation level read committed delete from tempdb..odbt_ro'
+    ]
+  ],
+  [
+    { kind: 'mysql', ...at('mysql', 3306), user: 'root', ssl: { mode: 'prefer' } },
+    ['set sql_safe_updates = 1', 'set names utf8mb4', "set session time_zone = '+00:00'"],
+    [
+      'set session transaction read write',
+      'set session transaction read  write',
+      'set session transaction read/**/write',
+      'set transaction_read_only = 0',
+      'set global max_connections = 151',
+      'set @@global.max_connections = 151',
+      "set password = 'x'",
+      'set role none'
+    ]
+  ],
+  [
+    { kind: 'postgres', ...at('postgres', 5432), user: 'postgres' },
+    ['set search_path to a, "b c"'],
+    [
+      'set default_transaction_read_only = off',
+      'set session characteristics as transaction read  write',
+      'set U&"default_transaction_read\\005Fonly" = off',
+      'set role postgres',
+      'set session authorization postgres'
+    ]
+  ],
+  [
+    { kind: 'sqlite', file: ro },
+    ['pragma cache_size = -4000'],
+    [
+      'pragma writable_schema = on',
+      'pragma trusted_schema = on',
+      'pragma journal_mode = wal',
+      'pragma user_version = 5',
+      'pragma query_only = 0'
+    ]
+  ]
+] as [Parameters<typeof connect>[0], string[], string[]][])
+  test(`${src.kind}: what a read-only source runs first only sets things of its session`, async () => {
+    const h = await connect(src),
+      first = readOnlyFirst(h, { ...src, name: 'ro' } as DataSource)
+    try {
+      if (src.kind === 'sqlserver')
+        ok(
+          await h.run(
+            "if object_id('tempdb..odbt_ro') is not null drop table tempdb..odbt_ro; create table tempdb..odbt_ro(i int); insert into tempdb..odbt_ro values (1)"
+          )
+        )
+      for (const sql of good) assert.equal(await first(sql), '', sql)
+      for (const sql of bad) assert.match(await first(sql), no, sql)
+      if (src.kind === 'sqlserver') {
+        assert.deepEqual(await h.rows('select i from tempdb..odbt_ro'), [[1]])
+        ok(await h.run('drop table tempdb..odbt_ro'))
+      }
+    } finally {
+      await h.service.stop()
+    }
+  })
+test('one session for everything, or one for each console', async () => {
+  const pg = { kind: 'postgres', ...at('postgres', 5432), user: 'postgres' } as const,
+    h = await connect(pg),
+    ref: ObjRef = { schema: 'odbt_s', name: 't', kind: 'table' },
+    pid = async (session: string) => {
+      const s = ok(await h.run('select pg_backend_pid()', { session }))
+      return (await h.m['result.page']({ id: s.statements[0]!.result!.id, offset: 0, limit: 1 })).rows[0]![0]
+    },
+    grid = async () => (await h.m['data.page']({ ds: h.ds, ref, offset: 0, limit: 10 })).rows,
+    state = () => h.m['session.state']({ ds: h.ds, session: 'b' }),
+    edit = (n: unknown) => h.m['data.changes']({ ds: h.ds, ref, changes: [{ type: 'update', key: { i: 1 }, values: { n: n as string } }] })
+  try {
+    ok(
+      await h.run(
+        'drop schema if exists odbt_s cascade; create schema odbt_s; create table odbt_s.t(i int primary key, n text not null); insert into odbt_s.t values (1, $$a$$)'
+      )
+    )
+    assert.notEqual(await pid('a'), await pid('b'))
+    const source = (await h.m.hello()).sources[0]!
+    await h.m['ds.save']({
+      source: { ...source, session: { shared: true, startup: "set application_name = 'mine'; set search_path to odbt_s" } }
+    })
+    assert.equal(await pid('a'), await pid('b'))
+    assert.deepEqual(await h.rows('select n from t'), [['a']], 'what runs first has run')
+    // Numbers of a serial column are given by the table too.
+    ok(await h.run("create table odbt_s.n(i serial, t text); insert into odbt_s.n(t) values ('x')"))
+    const e = await h.wait(
+      await h.m['export.start']({
+        ds: h.ds,
+        name: 'n.sql',
+        from: { type: 'table', ref: { schema: 'odbt_s', name: 'n', kind: 'table' } },
+        options: { format: 'sql-rows', skipAuto: true, ref: { schema: 'odbt_s', name: 'n', kind: 'table' } }
+      })
+    )
+    const { data } = await h.m['file.read']({ id: (e.value as any).file, offset: 0, length: 9999 })
+    assert.match(Buffer.from(data, 'base64').toString(), /INSERT INTO "odbt_s"\."n" \("t"\) VALUES \('x'\)/)
+    // An edit in the grid goes into the open transaction. One that fails takes only itself back.
+    await h.m['tx.mode']({ ds: h.ds, session: 'a', mode: 'manual' })
+    ok(await h.run("update odbt_s.t set n = 'b'", { session: 'a' }))
+    assert.deepEqual(await grid(), [[1, 'b']])
+    await edit('c')
+    await assert.rejects(edit(null), /Nothing was saved/)
+    assert.deepEqual(await grid(), [[1, 'c']])
+    assert.deepEqual([(await state()).inTx, (await state()).mode], [true, 'manual'])
+    // Only a change of the connection itself asks for the transaction.
+    const now = (await h.m.hello()).sources[0]!
+    await h.m['ds.save']({ source: { ...now, name: 'other name', folder: ' G ' } })
+    assert.equal((await h.m.hello()).sources[0]!.folder, 'G')
+    assert.equal((await state()).inTx, true)
+    await assert.rejects(h.m['ds.save']({ source: { ...now, port: 1 } }), (e: any) => e.code === 'IN_TX')
+    await h.m['tx.finish']({ ds: h.ds, session: 'b', how: 'rollback' })
+    assert.deepEqual(await grid(), [[1, 'a']])
+    const first = readOnlyFirst(h, now)
+    assert.equal(await first("set statement_timeout = '5s'; set session work_mem to 4096; set time zone 'UTC'"), '')
+    assert.match(await first('delete from odbt_s.t'), no)
+  } finally {
+    await h.run('rollback').catch(() => {})
+    await h.m['ds.disconnect']({ id: h.ds, force: true })
+    await h.run('drop schema if exists odbt_s cascade')
     await h.service.stop()
   }
 })

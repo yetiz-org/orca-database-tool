@@ -1,9 +1,10 @@
 import { useEffect, useLayoutEffect, useState } from 'preact/hooks'
-import { DIALECTS } from '../shared/dialects.ts'
+import { DIALECTS, ping } from '../shared/dialects.ts'
 import { JDBC_PRESETS } from '../shared/jdbc-presets.ts'
 import { type DataSource, type DbKind, type Secrets, type SslMode } from '../shared/types.ts'
 import { isSecret, keyspacesHost, keyspacesRegion, parseUrl, signIn, toUrl } from '../shared/url.ts'
 import { ApiError, call, copyText, runJob, uuid } from './api.ts'
+import { loseTx } from './groups.tsx'
 import { t } from './i18n.ts'
 import { Btn, Dlg, Hint, Picks, Spin, openDialog } from './kit.tsx'
 import { allSources, failed, here, project, projects, secretsKept, toast, useCell } from './store.ts'
@@ -168,6 +169,7 @@ export function Form({
       setS((o) => ({ ...o, ...p }))
       setState({})
     },
+    ses = (p: Partial<NonNullable<DataSource['session']>>) => set({ session: { ...s.session, ...p } }),
     ssh = s.ssh ?? { enabled: false, host: '', port: 22, user: '', auth: 'key' as const },
     ssl = s.ssl ?? { mode: 'disable' as const },
     preset = JDBC_PRESETS.find((p) => p.id === s.jdbc?.preset)
@@ -242,10 +244,11 @@ export function Form({
     }
   /** What is about this entry, or about the way to the server, and so in no URL. */
   const own = () => {
-    const { color, folder, readOnly, ssh, projects: p } = s
+    const { color, folder, readOnly, ssh, session, projects: p } = s
     return {
       projects: undefined,
       ...(ssh ? { ssh } : {}),
+      ...(session ? { session } : {}),
       ...(color ? { color } : {}),
       ...(folder ? { folder } : {}),
       ...(readOnly ? { readOnly } : {}),
@@ -298,7 +301,15 @@ export function Form({
   const save = async () => {
     setState({ busy: t('儲存中', 'Saving') })
     try {
-      const r = await call('ds.save', { source: built(), secrets: sec })
+      const p = { source: built(), secrets: sec }
+      const r = await call('ds.save', p).catch(async (e: ApiError) => {
+        if (e.code !== 'IN_TX') throw e
+        return (await loseTx([p.source])) ? call('ds.save', { ...p, force: true }) : undefined
+      })
+      if (!r) {
+        setState({})
+        return false
+      }
       if (!r.kept)
         toast(
           t(
@@ -920,6 +931,73 @@ export function Form({
                       known.filter((p) => keys.includes(p.key))
                     )
                   }
+                />
+              </>
+            )}
+            <label>Session</label>
+            <div class="row">
+              <select
+                class="sel"
+                style={{ maxWidth: 'none', flex: 1 }}
+                aria-label="Session"
+                value={s.session?.shared ? 'all' : ''}
+                onChange={(e) => ses({ shared: e.currentTarget.value === 'all' })}
+              >
+                <option value="">{t('每個主控台各開一個', 'One for each console')}</option>
+                <option value="all">{t('全部共用一個', 'One for everything')}</option>
+              </select>
+              <Hint
+                text={t(
+                  '共用時，主控台、資料表與總管走同一條連線：暫存表與未提交的交易彼此看得到，但一次只能跑一個查詢，其他的要排隊。匯出、複製與執行檔案仍另開連線；不同的資料庫（如 PostgreSQL）也各需要一條。',
+                  'Shared, consoles, tables and the explorer use one connection: they see the same temporary tables and open transaction, but run one query at a time. Exports, copies and files still have connections of their own, and so has each database where one connection cannot see several, as in PostgreSQL.'
+                )}
+              />
+            </div>
+            <label>{t('閒置中斷', 'Close when idle')}</label>
+            <div class="row">
+              <input
+                class="in"
+                type="number"
+                min={0}
+                max={1440}
+                style={{ width: 80, flex: 'none' }}
+                aria-label={t('閒置中斷', 'Close when idle')}
+                value={s.session?.idle ?? 10}
+                onInput={(e) => ses({ idle: Math.max(0, Math.min(1440, Math.floor(Number(e.currentTarget.value) || 0))) })}
+              />
+              <span class="dim">{t('分鐘；0 表示不中斷', 'minutes; 0 for never')}</span>
+            </div>
+            {ping(s.kind) && (
+              <>
+                <label>{t('保持連線', 'Keep alive')}</label>
+                <div class="row">
+                  <input
+                    class="in"
+                    type="number"
+                    min={0}
+                    max={3600}
+                    style={{ width: 80, flex: 'none' }}
+                    aria-label={t('保持連線', 'Keep alive')}
+                    value={s.session?.alive ?? 0}
+                    onChange={(e) => {
+                      const v = Math.floor(Number(e.currentTarget.value) || 0)
+                      ses({ alive: v > 0 ? Math.max(15, Math.min(3600, v)) : undefined })
+                    }}
+                  />
+                  <span class="dim">{t('秒問一次；0 表示不問', 'seconds between questions; 0 for none')}</span>
+                </div>
+              </>
+            )}
+            {DIALECTS[s.kind].sql && (
+              <>
+                <label>{t('連上後先執行', 'Run first')}</label>
+                <textarea
+                  class="in mono"
+                  rows={2}
+                  aria-label={t('連上後先執行', 'Run first')}
+                  placeholder="SET …"
+                  value={s.session?.startup ?? ''}
+                  onInput={(e) => ses({ startup: e.currentTarget.value })}
                 />
               </>
             )}

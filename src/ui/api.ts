@@ -13,12 +13,12 @@ interface FrameOrca {
   storage: { get(k: string): Promise<any>; set(k: string, v: any): Promise<void> }
   files?: { saveAs(o: { suggestedName?: string; mimeType?: string; data: string | ArrayBuffer }): Promise<{ status: string }> }
   document?: {
-    get(): Promise<{ readOnly: boolean }>
+    get(): Promise<{ readOnly: boolean; content: { text: string } }>
     session<T>(o: {
       decode: (c: { text: string }) => T
       encode: (v: T) => { kind: 'text'; text: string }
       merge?: (base: T, outside: T, mine: T) => T
-    }): Promise<{ value: T; readOnly: boolean; change(v: T): void; onReplace(h: (v: T) => void): void }>
+    }): Promise<{ value: T; readOnly: boolean; change(v: T): void; flush(): Promise<void>; onReplace(h: (v: T) => void): void }>
   }
 }
 declare const orca: FrameOrca

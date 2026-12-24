@@ -409,9 +409,8 @@ export function classify(sql: string, kind: DbKind): Classified {
   if (/^(UPDATE)$/.test(first) && !/\bWHERE\b/.test(up)) return { read: false, danger: 'update-all' }
   let read = false
   if (/^(SELECT|VALUES|TABLE|WITH)$/.test(first)) {
-    // T-SQL needs no separator, so a batch can hold a write after its SELECT.
     read =
-      !((first === 'WITH' || family === 'mssql') && writes.test(up)) &&
+      !(first === 'WITH' && writes.test(up)) &&
       !/\bINTO\b/.test(up) &&
       !/\bFOR (UPDATE|SHARE|NO KEY|KEY)\b/.test(up) &&
       !(family === 'pg' && /set_config|\bu&"/i.test(sql))
@@ -423,6 +422,15 @@ export function classify(sql: string, kind: DbKind): Classified {
       /^PRAGMA (\w+\.)?(TABLE_|INDEX_|FOREIGN_KEY_LIST|DATABASE_LIST|COMPILE_OPTIONS|USER_VERSION$|SCHEMA_VERSION$|INTEGRITY_CHECK|QUICK_CHECK|JOURNAL_MODE$|FOREIGN_KEYS$)/.test(
         up
       )
+  // T-SQL needs no separator, so a batch can hold a write after anything that reads.
+  if (
+    family === 'mssql' &&
+    (writes.test(up) ||
+      /\b(INTO|DENY|BACKUP|RESTORE|KILL|SHUTDOWN|DBCC|RECONFIGURE|WRITETEXT|UPDATETEXT|(ENABLE|DISABLE) TRIGGER|ADD (SENSITIVITY|SIGNATURE|COUNTER))\b/.test(
+        up
+      ))
+  )
+    read = false
   return { read }
 }
 

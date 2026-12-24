@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import { createReadStream, existsSync } from 'node:fs'
-import { mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
-import { baseType, DIALECTS, isCql, isMy, isPg, kindOfType, literal, qualify, quoteId } from '../shared/dialects.ts'
+import { isDeepStrictEqual } from 'node:util'
+import { baseType, DIALECTS, isCql, isMy, isPg, kindOfType, literal, numbered, qualify, quoteId } from '../shared/dialects.ts'
 import { classify, codeOnly, familyOf, hasComment, stripLeading } from '../shared/split.ts'
 import { changeSql, createSchema, createTable, mongoColl, selectPage, truncateTable, wholeCopy } from '../shared/sqlgen.ts'
 import {
@@ -31,7 +32,7 @@ import { accountGrants, listAccounts } from './accounts.ts'
 import { type DataDiff, DataDiffer, type DiffStatus, diffChanges, stillSame } from './datadiff.ts'
 import { DbError, type Connection, type Driver, query, within, tryQuery } from './drivers/base.ts'
 import { downloadJars, missingJars } from './drivers/jdbc.ts'
-import { Results, trimPage } from './results.ts'
+import { Kept, Results, trimPage } from './results.ts'
 import { Sessions, guard, hasTx, openConnection } from './sessions.ts'
 import { sshHosts } from './ssh-config.ts'
 import {
@@ -101,6 +102,9 @@ export class Service {
   private readonly memory = new Map<string, Secrets>()
   private readonly jobs = new Map<string, Job>()
   private readonly results = new Results()
+  private readonly kept = new Kept()
+  /** Tabs for the main area of a workspace, until a workbench there takes them. */
+  private waiting: { ws: string; tabs: unknown[] } | undefined
   readonly files = new Files()
   readonly sessions: Sessions
   private readonly imports = new Map<
@@ -211,16 +215,19 @@ export class Service {
         ...this.sessions.stats()
       }
     },
-    'ds.save': async (p: { source: DataSource; secrets?: Secrets }) => {
+    'ds.save': async (p: { source: DataSource; secrets?: Secrets; force?: boolean }) => {
       const { source: s, secrets } = hideOptions(clean(p.source), p.secrets, await this.secretsOf(p.source.id)),
         i = this.sources.findIndex((x) => x.id === s.id)
+      // A name, a group and the like say nothing about the connection, which then stays.
+      const same = i >= 0 && !Object.keys(secrets).length && isDeepStrictEqual(wire(this.sources[i]!), wire(s))
+      if (!same && !p.force && this.sessions.inTx(s.id)) throw new DbError('A transaction is still open', { code: 'IN_TX' })
       const next = [...this.sources]
       if (i < 0) next.push(s)
       else next[i] = s
       this.sources = next
       await this.saveSources()
       const kept = await this.keepSecrets(s.id, secrets)
-      this.sessions.closeWhere((d) => d === s.id)
+      if (!same) this.sessions.closeWhere((d) => d === s.id)
       this.host.post('sources', {})
       return { source: s, kept }
     },
@@ -472,6 +479,8 @@ export class Service {
         throw new DbError('Unknown isolation level')
       s.mode = p.mode
       s.isolation = p.isolation
+      // The others that share it have to know.
+      this.host.post('connections', this.sessions.stats())
     },
     'tx.finish': async (p: { ds: string; catalog?: string; session: string; how: 'commit' | 'rollback' }) => {
       await this.sessions.get(p.ds, p.catalog, `c:${p.session}`).finish(p.how)
@@ -482,6 +491,7 @@ export class Service {
     },
     'session.close': async (p: { session: string }) => {
       this.sessions.closeWhere((_d, _c, x) => x === `c:${p.session}`)
+      this.kept.delete(p.session)
     },
     'result.page': async (p: { id: string; offset: number; limit: number }) => {
       const r = this.results.get(p.id),
@@ -598,6 +608,7 @@ export class Service {
       from:
         | { type: 'table'; ref: ObjRef; where?: string; orderBy?: string }
         | { type: 'result'; id: string; rows?: number[] }
+        | { type: 'rows'; columns: Column[]; rows: Cell[][] }
         | { type: 'sql'; sql: string; catalog?: string; schema?: string }
         | { type: 'dump'; catalog?: string; schema: string; tables?: string[]; ddl: boolean; data: boolean; empty: boolean }
       options: Omit<ExportOptions, 'kind'>
@@ -615,7 +626,10 @@ export class Service {
             if (j.cancelled) throw new DbError('Cancelled')
           })
           try {
-            if (f.type === 'result') {
+            if (f.type === 'rows') {
+              sink.columns(f.columns)
+              await sink.rows(f.rows)
+            } else if (f.type === 'result') {
               const r = this.results.get(f.id),
                 rows = f.rows ? f.rows.map((i) => r.rows[i]!).filter(Boolean) : r.rows
               sink.columns(r.columns)
@@ -686,7 +700,9 @@ export class Service {
                   sink.identity = !!table?.columns.some((c) => c.auto)
                   sink.table = table
                   const writable = p.options.format.startsWith('sql-')
-                    ? (table?.columns.filter((c) => c.generated).map((c) => c.name) ?? [])
+                    ? (table?.columns
+                        .filter((c) => c.generated || (numbered(c) && p.options.skipAuto && /^sql-(insert|rows)$/.test(p.options.format)))
+                        .map((c) => c.name) ?? [])
                     : []
                   const exact = { written: p.options.format.startsWith('sql-') }
                   if (!writable.length) await o.conn.run(sql, sink, exact)
@@ -1141,27 +1157,119 @@ export class Service {
       this.history = []
       await this.host.storage.delete('history')
     },
-    /** Opens the wide view in the focused workspace, when its files are on this computer. */
-    'workbench.open': async (p: { text?: string }) => {
-      const w = (await this.host.workspaces()).find((x) => x.focused)
+    /** Opens the wide view in the focused workspace, with `tab` in it. */
+    'workbench.open': async (p: { tab?: unknown }) => {
+      const w = await this.focused()
       if (!w) return { opened: false, reason: 'no-workspace' }
-      if (!w.local || !existsSync(w.path)) return { opened: false, reason: 'remote' }
-      const dir = join(w.path, '.orca/database'),
-        file = join(dir, 'workbench.orcadb'),
-        // Its place up to 0.2.0.
-        old = join(w.path, '.orca-db')
-      await mkdir(dirname(dir), { recursive: true })
-      if (existsSync(old) && !existsSync(dir)) await rename(old, dir)
-      await mkdir(dir, { recursive: true })
-      // The folder ignores itself, so it never shows up in the project's changes.
-      if (!existsSync(join(dir, '.gitignore'))) await writeFile(join(dir, '.gitignore'), '*\n')
-      if (!existsSync(file)) await writeFile(file, p.text ?? '')
-      await this.host.openFile(w.id, '.orca/database/workbench.orcadb')
-      return { opened: true }
-    }
+      if (w.local) await this.workbenchOf(w)
+      if (p.tab) {
+        if (this.waiting?.ws !== w.id) this.waiting = { ws: w.id, tabs: [] }
+        this.waiting.tabs.push(p.tab)
+        this.host.post('show', {})
+        if (await this.taken(300)) return { opened: true }
+      }
+      if (w.local) {
+        await this.host.openFile(w.id, `${WORKBENCH}/workbench.orcadb`)
+        return { opened: true }
+      }
+      // Nobody can write there from here. One that was made with + is the only one it can be.
+      const homes = await this.homes()
+      if (!Object.values(homes).includes(w.id)) return { opened: false, reason: 'remote' }
+      await this.host.openFile(w.id, 'untitled.orcadb')
+      if (!p.tab || (await this.taken(5000))) return { opened: true }
+      await this.host.storage.set('workbenches', Object.fromEntries(Object.entries(homes).filter(([, x]) => x !== w.id)))
+      return { opened: false, reason: 'remote' }
+    },
+    /** A workbench that is in sight asks for what is meant for it. Orca shows one of another workspace as in sight too, so it goes by where the file was first seen. */
+    'workbench.take': async (p: { id: string }): Promise<unknown[]> => {
+      let homes = await this.homes()
+      if (!homes[p.id]) {
+        const w = await this.focused()
+        // One of another workspace can be loaded again while this one is in front. Here it can be told: the file is not there.
+        if (!w || (w.local && !(await untitled(w.path)))) return []
+        homes = Object.fromEntries([...Object.entries(homes).slice(-199), [p.id, w.id]])
+        await this.host.storage.set('workbenches', homes)
+        if (w.local) await ignoreUntitled(w.path).catch(() => {})
+      }
+      if (!this.waiting || this.waiting.ws !== homes[p.id]) return []
+      const { tabs } = this.waiting
+      this.waiting = undefined
+      this.host.post('shown', {})
+      return tabs
+    },
+    'workbench.file': async (p: { id: string }): Promise<string | null> => (await this.ownFile(p.id))?.text ?? null,
+    'workbench.write': async (p: { id: string; text: string }): Promise<boolean> => {
+      const f = await this.ownFile(p.id)
+      if (!f) return false
+      // In one step: Orca reads it as soon as it changes.
+      await writeFile(f.path + '~', p.text)
+      await rename(f.path + '~', f.path)
+      return true
+    },
+    'workbench.forget': async () => {
+      this.waiting = undefined
+    },
+    /** What a tab has that is not in its file, by its parts. `n` rises: a slower message must not undo a later one. */
+    'kept.set': async (p: { id: string; part: string; value: unknown; n: number }) => {
+      this.kept.set(p.id, p.part, p.value, p.n)
+    },
+    'kept.get': async (p: { id: string }) => this.kept.get(p.id)
   }
 
   // ---- helpers -----------------------------------------------------------
+  private async focused() {
+    const w = (await this.host.workspaces()).find((x) => x.focused)
+    return w && { ...w, local: w.local && existsSync(w.path) }
+  }
+  /** The file made by `workbenchOf`, if that is the one with this name. */
+  private async ownFile(id: string): Promise<{ path: string; text: string } | undefined> {
+    const home = (await this.homes())[id],
+      w = home && (await this.host.workspaces()).find((x) => x.id === home && x.local)
+    if (!w) return
+    const path = join(w.path, WORKBENCH, 'workbench.orcadb'),
+      text = await readFile(path, 'utf8').catch(() => '')
+    try {
+      return JSON.parse(text).id === id ? { path, text } : undefined
+    } catch {
+      return
+    }
+  }
+  /** Makes the workbench file of a workspace on this computer, and notes which one it is. */
+  private async workbenchOf(w: { id: string; path: string }): Promise<void> {
+    const dir = join(w.path, WORKBENCH),
+      file = join(dir, 'workbench.orcadb')
+    await mkdir(dirname(dir), { recursive: true })
+    // Its places up to 0.4.0 and 0.2.0.
+    for (const old of ['.orca/database', '.orca-db'].map((x) => join(w.path, x)))
+      if (existsSync(join(old, 'workbench.orcadb')) && !existsSync(dir))
+        // In a container a folder of its image cannot be renamed.
+        await rename(old, dir).catch(async () => {
+          await cp(old, dir, { recursive: true })
+          await rm(old, { recursive: true })
+        })
+    await mkdir(dir, { recursive: true })
+    // The folder ignores itself, so it never shows up in the project's changes.
+    if (!existsSync(join(dir, '.gitignore'))) await writeFile(join(dir, '.gitignore'), '*\n')
+    let made: { id?: string }
+    try {
+      made = JSON.parse((existsSync(file) && (await readFile(file, 'utf8'))) || '{}')
+    } catch {
+      // The editor says what is wrong with it.
+      return
+    }
+    // One without a name is new, or of an earlier version.
+    if (!made.id) await writeFile(file, JSON.stringify({ version: 1, tabs: [], ...made, id: (made.id = randomUUID()) }, null, 2) + '\n')
+    const homes = await this.homes()
+    if (homes[made.id] !== w.id) await this.host.storage.set('workbenches', { ...homes, [made.id]: w.id })
+  }
+  /** The workspace of each workbench file, by the name in it. */
+  private async homes(): Promise<Record<string, string>> {
+    return ((await this.host.storage.get('workbenches')) as Record<string, string> | null) ?? {}
+  }
+  private async taken(ms: number): Promise<boolean> {
+    for (let t = 0; this.waiting && t < ms; t += 25) await new Promise((ok) => setTimeout(ok, 25))
+    return !this.waiting
+  }
   private readonly diffs = new Map<string, DataDiff>()
   private diffOf(id: string): DataDiff {
     const d = this.diffs.get(id)
@@ -1569,7 +1677,8 @@ export class Service {
   ): Promise<string[]> {
     const s = this.source(p.ds)
     if (s.readOnly && !p.dryRun) throw new DbError('This data source is read-only', { code: 'READ_ONLY' })
-    return this.sessions.get(p.ds, p.ref.catalog, 'data').use(async (c, d) => {
+    const session = this.sessions.get(p.ds, p.ref.catalog, 'data')
+    return session.use(async (c, d) => {
       if (d.applyChanges)
         return d.applyChanges(c, p.ref, p.changes, !!p.dryRun).catch((e) => {
           throw e instanceof DbError && e.saved !== undefined
@@ -1603,7 +1712,12 @@ export class Service {
           )
       }
       const tx = hasTx(s) && !!c.begin
-      if (tx) await c.begin!()
+      if (tx) await session.ensureTx(c)
+      // A console that shares the session has a transaction open: these go into it, and only they can be taken back here.
+      const joined = tx && session.inTx,
+        ms = s.kind === 'sqlserver'
+      if (joined) await c.run(ms ? 'SAVE TRANSACTION odbt_edit' : 'SAVEPOINT odbt_edit', quiet)
+      else if (tx) await c.begin!()
       let done = 0
       // SQL Server takes a value for an identity column only when told so, one table at a time.
       const ids = s.kind === 'sqlserver' ? new Set(info?.columns.filter((x) => x.auto).map((x) => x.name)) : undefined,
@@ -1648,9 +1762,10 @@ export class Service {
           .map((x) => x.name)
         if (numbered.length) await followRows(c, s.kind, p.ref, numbered)
         if (after) await c.run(after, quiet)
-        if (tx) await c.commit!()
+        if (tx && !joined) await c.commit!()
       } catch (e: any) {
-        if (tx) await c.rollback!().catch(() => {})
+        if (joined) await c.run(ms ? 'ROLLBACK TRANSACTION odbt_edit' : 'ROLLBACK TO SAVEPOINT odbt_edit', quiet).catch(() => {})
+        else if (tx) await c.rollback!().catch(() => {})
         if (after) await c.run(after, quiet).catch(() => {})
         await numbers(false).catch(() => {})
         throw new DbError(e.message + (tx || !done ? '\nNothing was saved.' : `\nThe first ${done} change(s) were saved.`), {
@@ -1856,10 +1971,50 @@ function exportSelect(s: DataSource, table: TableInfo | undefined, f: { ref: Obj
     .replace(/ ORDER BY \(SELECT NULL\)(\$1)?$/, '')
     .replace(/\$1$/, '')
 }
+/** In the workspace; out of Git. */
+const WORKBENCH = '.orca/database-tool'
+const untitled = async (root: string) => (await readdir(root).catch(() => [])).some((x) => /^untitled.*\.orcadb$/.test(x))
+/** Orca puts what + makes at the root of the workspace. Git's own list on this computer keeps it out of the changes. */
+async function ignoreUntitled(root: string): Promise<void> {
+  let git = join(root, '.git')
+  if ((await stat(git)).isFile()) {
+    // A worktree: the list is with the repository it belongs to.
+    git = resolve(root, (await readFile(git, 'utf8')).replace(/^gitdir:\s*/, '').trim())
+    if (existsSync(join(git, 'commondir'))) git = resolve(git, (await readFile(join(git, 'commondir'), 'utf8')).trim())
+  }
+  const file = join(git, 'info/exclude'),
+    line = '/untitled*.orcadb',
+    text = existsSync(file) ? await readFile(file, 'utf8') : ''
+  if (text.split(/\r?\n/).includes(line)) return
+  await mkdir(dirname(file), { recursive: true })
+  await writeFile(file, `${text}${text && !text.endsWith('\n') ? '\n' : ''}${line}\n`)
+}
+/** What a connection is made with. */
+const wire = ({ name: _, color: __, folder: ___, projects: ____, databases: _____, ...s }: DataSource) => s
 /** Keeps only known fields, so nothing secret typed elsewhere ends up in plain storage. */
 function clean(s: DataSource): DataSource {
   if (!DIALECTS[s.kind]) throw new DbError(`Unknown database kind ${s.kind}`)
-  const { id, name, kind, host, port, database, user, file, ssl, ssh, aws, options, jdbc, color, folder, projects, databases, readOnly } = s
+  const {
+    id,
+    name,
+    kind,
+    host,
+    port,
+    database,
+    user,
+    file,
+    ssl,
+    ssh,
+    aws,
+    options,
+    jdbc,
+    session,
+    color,
+    folder,
+    projects,
+    databases,
+    readOnly
+  } = s
   if (!name?.trim()) throw new DbError('Enter a name')
   if (
     jdbc?.url &&
@@ -1882,8 +2037,9 @@ function clean(s: DataSource): DataSource {
       aws: aws && (kind === 'keyspaces' || kind === 'dynamodb') ? { auth: aws.auth, profile: aws.profile } : undefined,
       options,
       jdbc,
+      session: session && Object.values(session).some((x) => x !== undefined && x !== '' && x !== false) ? session : undefined,
       color,
-      folder,
+      folder: folder?.trim() || undefined,
       projects: projects?.length ? projects.map(({ key, name }) => ({ key, name })) : undefined,
       databases: databases?.length ? databases : undefined,
       readOnly

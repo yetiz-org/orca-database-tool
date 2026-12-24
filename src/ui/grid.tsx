@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { formatRows } from '../shared/formats.ts'
-import type { Cell, Column, DbKind, ExportFormat, ObjRef } from '../shared/types.ts'
+import type { Cell, Column, DbKind, ObjRef } from '../shared/types.ts'
 import { copyText } from './api.ts'
+import { type Output, copyItems, output } from './formats.tsx'
 import { t } from './i18n.ts'
 import { Icon, type MenuItem, drag, mac, mod, openMenu } from './kit.tsx'
 import { failed, toast } from './store.ts'
@@ -36,7 +37,9 @@ interface GridProps {
   /** Full text of a shortened cell. */
   full?: (r: number, c: number) => Promise<Cell>
   /** Where copied SQL should point. */
-  sql?: { kind: DbKind; ref: ObjRef; key: string[] }
+  sql?: { kind: DbKind; ref: ObjRef; key: string[]; generated?: string[]; auto?: string[] }
+  /** Gives the selected rows for an export. */
+  taken?: { current: ((format: Output['format']) => Promise<{ columns: Column[]; rows: Cell[][] }>) | undefined }
   find?: string
 }
 
@@ -51,6 +54,7 @@ export function Grid(p: GridProps) {
   const [widths, setWidths] = useState<Record<string, number>>({})
   const [sel, setSel] = useState<Range | null>(null)
   const [edit, setEdit] = useState<{ r: number; c: number; text: string } | null>(null)
+  const ended = useRef<typeof edit>(null)
   const select = (s: Range | null) => {
     setSel(s)
     p.onSelect?.(s)
@@ -139,8 +143,14 @@ export function Grid(p: GridProps) {
     reveal(r, c)
   }
 
-  const gather = async (s: Range, whole: boolean): Promise<{ columns: Column[]; rows: Cell[][] }> => {
-    const cs = layout.filter((x) => whole || (x.i >= s.c0 && x.i <= s.c1)),
+  /** The selected cells as they are written: SQL that makes or finds a row takes all of it. */
+  const gather = async (s: Range, format: Output['format']): Promise<{ columns: Column[]; rows: Cell[][] }> => {
+    const sql = /^sql-(insert|rows|update)$/.test(format),
+      skip = new Set([
+        ...(sql ? (p.sql?.generated ?? []) : []),
+        ...(sql && format !== 'sql-update' && output.value.skipAuto ? (p.sql?.auto ?? []) : [])
+      ]),
+      cs = layout.filter((x) => (sql ? !skip.has(x.col.name) : x.i >= s.c0 && x.i <= s.c1)),
       rows: Cell[][] = []
     for (let r = s.r0; r <= s.r1; r++) {
       const row = p.row(r)
@@ -149,52 +159,32 @@ export function Grid(p: GridProps) {
     }
     return { columns: cs.map((x) => x.col), rows }
   }
-  const copy = async (format: ExportFormat | 'text' | 'where', range: Range | null = sel) => {
+  const copy = async (format: Output['format'], range: Range | null = sel, one = false) => {
     if (!range) return
     try {
-      let text: string
       // Shortened cells need a fetch, and the browser forgets the click by then; so take what is there first.
-      const wholeRows = format === 'sql-insert' || format === 'sql-update'
-      const g = await gather(range, wholeRows)
-      if (format === 'text')
+      const o = output.value,
+        // Excel is a file and nothing to paste.
+        f = format === 'xlsx' ? 'text' : format,
+        g = await gather(range, one && range.r0 === range.r1 && range.c0 === range.c1 ? 'text' : f),
         text =
-          g.rows.length === 1 && g.columns.length === 1
-            ? g.rows[0]![0] === null
-              ? ''
-              : String(g.rows[0]![0])
-            : formatRows({ format: 'tsv', columns: g.columns, header: false }, g.rows)
-      else if (format === 'where') {
-        const { literal, prettyId } = await import('../shared/dialects.ts')
-        const k = p.sql?.kind ?? 'postgres'
-        text = g.columns
-          .map((c, i) => {
-            const v = [...new Set(g.rows.map((r) => r[i]!))]
-            const l = v.filter((x) => x !== null).map((x) => literal(k, x, c.type, c.kind))
-            const q = prettyId(k, c.name)
-            return [
-              l.length === 1 ? `${q} = ${l[0]}` : l.length ? `${q} IN (${l.join(', ')})` : '',
-              (v as Cell[]).includes(null) ? `${q} IS NULL` : ''
-            ]
-              .filter(Boolean)
-              .join(' OR ')
-          })
-          .map((x, _i, a) => (a.length > 1 ? `(${x})` : x))
-          .join(' AND ')
-      } else
-        text = formatRows(
-          {
-            format: format as Exclude<ExportFormat, 'xlsx'>,
-            columns: g.columns,
-            sql: p.sql ?? { kind: 'postgres', ref: { name: 'result', kind: 'table' } }
-          },
-          g.rows
-        )
+          g.rows.length === 1 && g.columns.length === 1 && (one || f === 'text')
+            ? String(g.rows[0]![0] ?? '')
+            : formatRows(
+                {
+                  ...(f === 'text' ? { format: 'tsv', header: false } : { ...o, format: f, ...(f === 'csv' ? {} : { delimiter: '\t' }) }),
+                  columns: g.columns,
+                  sql: p.sql ?? { kind: 'postgres', ref: { name: 'result', kind: 'table' } }
+                },
+                g.rows
+              )
       if (copyText(text)) toast(t(`已複製 ${g.rows.length} 列`, `Copied ${g.rows.length} row(s)`))
       else toast(t('無法複製，請再按一次', 'Could not copy; try again'), 'warn')
     } catch (e) {
       failed(e)
     }
   }
+  if (p.taken) p.taken.current = (format) => gather(sel!, format)
   const begin = (r: number, c: number, text?: string) => {
     if (!p.editable?.(r, c)) {
       p.onOpen?.(r, c)
@@ -206,7 +196,9 @@ export function Grid(p: GridProps) {
     else start(have)
   }
   const finish = (save: boolean, dr = 0, dc = 0) => {
-    if (!edit) return
+    // Giving the focus back takes it from the editor, which ends it once more.
+    if (!edit || ended.current === edit) return
+    ended.current = edit
     const { r, c, text } = edit,
       old = p.row(r)?.[c]
     setEdit(null)
@@ -221,13 +213,8 @@ export function Grid(p: GridProps) {
   const items = (at: Range | null = sel): MenuItem[] => [
     ...(p.menu && at ? p.menu(at) : []),
     null,
-    { label: t('複製', 'Copy'), icon: 'copy', key: `${mod}C`, run: () => copy('text', at) },
-    { label: t('複製為 CSV（含標題）', 'Copy as CSV with header'), run: () => copy('csv', at) },
-    { label: t('複製為 JSON', 'Copy as JSON'), run: () => copy('json', at) },
-    { label: t('複製為 Markdown', 'Copy as Markdown'), run: () => copy('markdown', at) },
-    { label: t('複製為 INSERT', 'Copy as INSERT'), run: () => copy('sql-insert', at) },
-    { label: t('複製為 UPDATE', 'Copy as UPDATE'), run: () => copy('sql-update', at), disabled: !p.sql?.key.length },
-    { label: t('複製為 WHERE 條件', 'Copy as WHERE condition'), run: () => copy('where', at) }
+    { label: t('複製', 'Copy'), icon: 'copy', key: `${mod}C`, run: () => copy(output.value.format, at, true) },
+    { label: t('複製為', 'Copy as'), icon: 'copy', items: copyItems(!!p.sql?.key.length, (f) => copy(f, at), output.value.format) }
   ]
   /** The menu acts on the cell under the pointer, inside a selection or not; `at` says so before it has rendered. */
   const menuFor = (r: number, c: number) => items(inSel(r, c) ? { ...sel!, r, c } : { r0: r, r1: r, c0: c, c1: c, r, c })
@@ -265,6 +252,8 @@ export function Grid(p: GridProps) {
         go(m ? p.count - 1 : s.r, layout.length - 1)
         break
       case 'Enter':
+        // With Ctrl it means more than this cell.
+        if (m) return
       case 'F2':
         if (sel) begin(s.r, s.c)
         break
@@ -292,7 +281,7 @@ export function Grid(p: GridProps) {
       }
       default:
         if (m && e.key.toLowerCase() === 'a') select({ r0: 0, r1: p.count - 1, c0: layout[0]!.i, c1: layout.at(-1)!.i, r: s.r, c: s.c })
-        else if (m && e.key.toLowerCase() === 'c') void copy('text')
+        else if (m && e.key.toLowerCase() === 'c') void copy(output.value.format, sel, true)
         else if (sel && !m && !e.altKey && e.key.length === 1 && p.editable?.(s.r, s.c)) begin(s.r, s.c, e.key)
         else return
     }
@@ -449,6 +438,7 @@ export function Grid(p: GridProps) {
             onInput={(e) => setEdit({ ...edit, text: e.currentTarget.value })}
             onBlur={() => finish(true)}
             onKeyDown={(e) => {
+              if (!e.isComposing && e.key === 'Enter' && (mac ? e.metaKey : e.ctrlKey)) return finish(true)
               e.stopPropagation()
               if (e.isComposing) return
               if (e.key === 'Enter' && !e.shiftKey && !e.altKey) {

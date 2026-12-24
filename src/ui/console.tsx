@@ -12,25 +12,28 @@ import { nRows, t } from './i18n.ts'
 import { Btn, Dlg, Icon, Spin, confirmBox, drag, mod, openDialog, openMenu, promptBox } from './kit.tsx'
 import {
   type Tab,
-  dirty,
+  connected,
   failed,
   headerSource,
+  keep,
   narrow,
   openDdl,
   outside,
   patchTab,
   readOnlyDoc,
   resolveDs,
+  setDirty,
   sources,
   sqlFile,
   toast,
   useCell
 } from './store.ts'
 import { chartDialog } from './chart.tsx'
+import { FormatPick } from './formats.tsx'
 import { geoDialog, isGeo } from './geo.tsx'
 import { type Side, resultsDialog } from './results.tsx'
 import { usagesDialog } from './tools.tsx'
-import { exportDialog } from './transfer.tsx'
+import { exportDialog, exportSelection } from './transfer.tsx'
 import { valueDialog } from './value.tsx'
 
 type ConsoleTab = Extract<Tab, { kind: 'console' }>
@@ -89,7 +92,7 @@ function useCompletion(
 }
 
 const LIMITS = [100, 500, 1000, 5000, 10000, 100000]
-export function Console({ tab }: { tab: ConsoleTab }) {
+export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, any> }) {
   useCell(sources)
   const ds = resolveDs(tab),
     d = ds && DIALECTS[ds.kind],
@@ -98,16 +101,16 @@ export function Console({ tab }: { tab: ConsoleTab }) {
     rev = useCell(outside)
   const [schemas, setSchemas] = useState<{ name: string; current: boolean }[]>([]),
     [catalogs, setCatalogs] = useState<{ name: string; current: boolean }[]>([])
-  const [outs, setOuts] = useState<Out[]>([]),
-    [active, setActive] = useState('log'),
-    [log, setLog] = useState<LogEntry[]>([]),
+  const [outs, setOuts] = useState<Out[]>(kept['outs'] ?? []),
+    [active, setActive] = useState<string>(kept['active'] ?? 'log'),
+    [log, setLog] = useState<LogEntry[]>(() => (kept['log'] ?? []).map((x: LogEntry) => ({ ...x, at: new Date(x.at) }))),
     [run, setRun] = useState<{ job?: string; text: string } | null>(null)
   const [tx, setTx] = useState<{ mode: 'auto' | 'manual'; isolation: string; open: boolean }>({ mode: 'auto', isolation: '', open: false }),
-    [limit, setLimit] = useState(500),
+    [limit, setLimit] = useState<number>(kept['limit'] ?? 500),
     [top, setTop] = useState(narrow.value ? 38 : 45)
   const box = useRef<HTMLDivElement>(null),
-    counter = useRef(0),
-    live = useRef<string[]>([])
+    counter = useRef<number>(kept['counter'] ?? 0),
+    live = useRef<string[]>((kept['outs'] ?? []).flatMap((o: Out) => (o.type === 'result' ? [o.id] : [])))
   const schema = tab.schema ?? schemas.find((s) => s.current)?.name ?? d?.defaultSchema,
     ns = useCompletion(ds, tab.catalog, schema, schemas.length > 0)
   const at = ds ? { ds: ds.id, session: tab.id, ...(tab.catalog ? { catalog: tab.catalog } : {}) } : undefined
@@ -135,9 +138,18 @@ export function Console({ tab }: { tab: ConsoleTab }) {
       on = false
     }
   }, [ds?.id, ds?.databases?.join('\0'), tab.catalog])
+  const pulse = useCell(connected),
+    shared = !!ds?.session?.shared
   useEffect(() => {
-    if (tx.open) dirty.set(tab.id, t('有未提交的交易', 'has an open transaction'))
-    else dirty.delete(tab.id)
+    if (!shared || !at || run) return
+    call('session.state', at).then(
+      (s) => setTx((x) => (x.mode === s.mode && x.open === s.inTx ? x : { ...x, mode: s.mode, open: s.inTx })),
+      () => {}
+    )
+  }, [shared, pulse, run])
+  useEffect(() => {
+    // A shared session goes on without this tab, and so does its transaction.
+    setDirty(tab.id, tx.open && !shared ? t('有未提交的交易', 'has an open transaction') : undefined)
   }, [tx.open])
   useEffect(
     () => () => {
@@ -146,6 +158,13 @@ export function Console({ tab }: { tab: ConsoleTab }) {
     []
   )
 
+  useEffect(() => keep(tab.id, 'outs', outs), [outs])
+  useEffect(() => keep(tab.id, 'active', active), [active])
+  useEffect(() => keep(tab.id, 'limit', limit), [limit])
+  useEffect(() => {
+    keep(tab.id, 'log', log.slice(-100))
+    keep(tab.id, 'counter', counter.current)
+  }, [log])
   const absorb = (seen: { n: number }, s: JobState, titles: string[], offsets: number[] | undefined, isLast: boolean) => {
     // The newest entry can still grow, so it waits until the next one starts.
     const ready = isLast ? s.statements.length : Math.max(0, s.statements.length - 1)
@@ -176,6 +195,31 @@ export function Console({ tab }: { tab: ConsoleTab }) {
       }
     }
   }
+  const watch = async (job: string, seen: { n: number }, offsets?: number[]) => {
+    keep(tab.id, 'job', { job, n: seen.n })
+    const s = await follow(job, (x) => {
+      setRun({ job, text: x.total > 1 ? `${x.current + 1} / ${x.total}` : t('執行中', 'Running') })
+      absorb(seen, x, [], offsets, x.done)
+      keep(tab.id, 'job', x.done ? null : { job, n: seen.n })
+    })
+    if (s.error) {
+      note(s.error)
+      setActive('log')
+    }
+    setTx((x) => ({ ...x, open: !!s.inTransaction }))
+  }
+  // What was running when the page was closed ran on.
+  useEffect(() => {
+    const j = kept['job'] as { job: string; n: number } | null | undefined
+    if (!j) return
+    setRun({ job: j.job, text: '' })
+    watch(j.job, { n: j.n })
+      .catch((e) => note((e as Error).message))
+      .finally(() => {
+        setRun(null)
+        keep(tab.id, 'job', null)
+      })
+  }, [])
   const execute = async (list: { text: string; start: number; repeat?: number }[], base: number, keepGoing = false) => {
     if (!ds || !at || run) return
     if (!list.length) {
@@ -226,15 +270,7 @@ export function Console({ tab }: { tab: ConsoleTab }) {
         keepGoing
       })
       setRun({ job, text: '' })
-      const s = await follow(job, (x) => {
-        setRun({ job, text: x.total > 1 ? `${x.current + 1} / ${x.total}` : t('執行中', 'Running') })
-        absorb(seen, x, [], list.some((y) => y.repeat) ? undefined : list.map((y) => base + y.start), x.done)
-      })
-      if (s.error) {
-        note(s.error)
-        setActive('log')
-      }
-      setTx((x) => ({ ...x, open: !!s.inTransaction }))
+      await watch(job, seen, list.some((y) => y.repeat) ? undefined : list.map((y) => base + y.start))
       if (list.some((x) => /^\s*(create|alter|drop|rename)\b/i.test(x.text))) models.clear()
     } catch (e) {
       note((e as Error).message)
@@ -858,6 +894,7 @@ function ResultView({ o, ds }: { o: Extract<Out, { type: 'result' }>; ds: DataSo
     },
     [o.set.id]
   )
+  const taken: NonNullable<Parameters<typeof Grid>[0]['taken']> = useRef(undefined)
   const at = (r: number) => index?.[r] ?? r
   const sort = async (column: string, add: boolean) => {
     const old = order.find((x) => x.column === column),
@@ -907,6 +944,7 @@ function ResultView({ o, ds }: { o: Extract<Out, { type: 'result' }>; ds: DataSo
         onOpen={open}
         full={full}
         find={find}
+        taken={taken}
         sql={{ kind: ds.kind, ref: { name: tableOf(o.sql) ?? 'result', kind: 'table' }, key: [] }}
         menu={(s) => [
           { label: t('檢視完整內容', 'View value'), icon: 'view', key: 'Enter', run: () => open(s.r, s.c) },
@@ -942,6 +980,7 @@ function ResultView({ o, ds }: { o: Extract<Out, { type: 'result' }>; ds: DataSo
           value={find}
           onInput={(e) => setFind(e.currentTarget.value)}
         />
+        <FormatPick canUpdate={false} onExport={sel ? () => exportSelection(ds, tableOf(o.sql) ?? 'result', taken) : undefined} />
         <Btn
           icon="seq"
           title={t('畫成圖表', 'Draw a chart')}

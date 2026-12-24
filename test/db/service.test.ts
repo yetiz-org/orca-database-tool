@@ -191,15 +191,39 @@ test('workbench file, .env detection, remote workspace', async () => {
       workspaces: [{ id: 'w', path: dir, name: 'proj', local: true, focused: true, project: { key: 'local|p', name: 'proj' } }]
     })
     assert.deepEqual(await h.m['workbench.open']({}), { opened: true })
-    assert.equal(readFileSync(join(dir, '.orca/database/.gitignore'), 'utf8'), '*\n')
-    assert.deepEqual(h.host.opened, ['.orca/database/workbench.orcadb'])
-    // The one of 0.2.0 moves there.
-    rmSync(join(dir, '.orca'), { recursive: true })
-    mkdirSync(join(dir, '.orca-db'))
-    writeFileSync(join(dir, '.orca-db/workbench.orcadb'), 'mine')
-    await h.m['workbench.open']({})
-    assert.equal(readFileSync(join(dir, '.orca/database/workbench.orcadb'), 'utf8'), 'mine')
-    assert.equal(existsSync(join(dir, '.orca-db')), false)
+    assert.equal(readFileSync(join(dir, '.orca/database-tool/.gitignore'), 'utf8'), '*\n')
+    assert.deepEqual(h.host.opened, ['.orca/database-tool/workbench.orcadb'])
+    const file = () => JSON.parse(readFileSync(join(dir, '.orca/database-tool/workbench.orcadb'), 'utf8'))
+    // Those of earlier versions move there.
+    for (const old of ['.orca-db', '.orca/database']) {
+      rmSync(join(dir, '.orca'), { recursive: true })
+      mkdirSync(join(dir, old), { recursive: true })
+      writeFileSync(join(dir, old, 'workbench.orcadb'), JSON.stringify({ version: 1, tabs: [{ id: old }] }))
+      await h.m['workbench.open']({})
+      assert.deepEqual(file().tabs, [{ id: old }])
+      assert.equal(existsSync(join(dir, old)), false)
+    }
+    // What is meant for the main area waits there for a workbench of that workspace.
+    assert.deepEqual(await h.m['workbench.open']({ tab: { id: '1' } }), { opened: true })
+    assert.deepEqual(await h.m['workbench.take']({ id: 'of another workspace' }), [])
+    assert.deepEqual(await h.m['workbench.take']({ id: file().id }), [{ id: '1' }])
+    assert.deepEqual(await h.m['workbench.take']({ id: file().id }), [])
+    // The plugin writes that file itself, and no other.
+    const { id } = file(),
+      text = JSON.stringify({ version: 1, tabs: [], id })
+    assert.equal(await h.m['workbench.write']({ id, text }), true)
+    assert.equal(await h.m['workbench.file']({ id }), text)
+    assert.equal(await h.m['workbench.write']({ id: 'of another workspace', text: '' }), false)
+    writeFileSync(join(dir, '.orca/database-tool/workbench.orcadb'), '{"id":"else"}')
+    assert.equal(await h.m['workbench.write']({ id, text }), false)
+    assert.deepEqual(file(), { id: 'else' })
+    // Orca puts what + makes at the root: Git on this computer does not list it, also in a worktree.
+    writeFileSync(join(dir, 'untitled.orcadb'), '')
+    mkdirSync(join(dir, 'repo/worktrees/x'), { recursive: true })
+    writeFileSync(join(dir, 'repo/worktrees/x/commondir'), '../..\n')
+    writeFileSync(join(dir, '.git'), `gitdir: ${join(dir, 'repo/worktrees/x')}\n`)
+    for (let i = 0; i < 2; i++) await h.m['workbench.take']({ id: `n${i}` })
+    assert.equal(readFileSync(join(dir, 'repo/info/exclude'), 'utf8'), '/untitled*.orcadb\n')
     assert.deepEqual(
       (await h.m['ds.detect']()).map((d) => [d.source.host, d.password, d.from]),
       [['h', 'p', 'proj/.env · DATABASE_URL']]
@@ -208,6 +232,28 @@ test('workbench file, .env detection, remote workspace', async () => {
       workspaces: [{ id: 'w', path: '/nope', name: 'x', local: false, focused: true, project: { key: 'r|p', name: 'x' } }]
     })
     assert.deepEqual(await r.m['workbench.open']({}), { opened: false, reason: 'remote' })
+    // Once a workbench was open there, it is opened again by the name Orca gave it.
+    assert.deepEqual(await r.m['workbench.open']({ tab: { id: '2' } }), { opened: false, reason: 'remote' })
+    assert.deepEqual(await r.m['workbench.take']({ id: 'r' }), [{ id: '2' }])
+    const again = r.m['workbench.open']({ tab: { id: '3' } })
+    await new Promise((ok) => setTimeout(ok, 500))
+    assert.deepEqual(
+      [r.host.opened, await r.m['workbench.take']({ id: 'r' }), await again],
+      [['untitled.orcadb'], [{ id: '3' }], { opened: true }]
+    )
+    // What a tab holds beyond its file: the later value stays, and closing the tab ends it.
+    await r.m['kept.set']({ id: '3', part: 'a', value: 2, n: 2 })
+    await r.m['kept.set']({ id: '3', part: 'a', value: 1, n: 1 })
+    assert.deepEqual(await r.m['kept.get']({ id: '3' }), { a: 2 })
+    await r.m['session.close']({ session: '3' })
+    assert.deepEqual(await r.m['kept.get']({ id: '3' }), {})
+    // The oldest go when it is too much, except edits.
+    await r.m['kept.set']({ id: 'e', part: 'edits', value: { added: [] }, n: 1 })
+    for (let i = 0; i < 40; i++) await r.m['kept.set']({ id: `k${i}`, part: 'outs', value: 'x'.repeat(1 << 20), n: 1 })
+    assert.deepEqual(
+      [await r.m['kept.get']({ id: 'e' }), await r.m['kept.get']({ id: 'k0' }), Object.keys(await r.m['kept.get']({ id: 'k39' }))],
+      [{ edits: { added: [] } }, {}, ['outs']]
+    )
     await r.service.stop()
     await h.service.stop()
   } finally {

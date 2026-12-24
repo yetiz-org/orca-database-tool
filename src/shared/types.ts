@@ -60,6 +60,16 @@ export interface DataSource {
   /** Amazon Keyspaces: an access key (the default), a user name and password made for this service alone, or whatever the AWS settings of this computer say. */
   aws?: { auth: 'key' | 'password' | 'profile'; profile?: string }
   jdbc?: { preset?: string; url: string; driverClass?: string; jars?: string; java?: string }
+  session?: {
+    /** One connection for all consoles, tables and the explorer; without it each console has its own. */
+    shared?: boolean
+    /** Minutes without use after which it is closed; 0 for never. */
+    idle?: number
+    /** Seconds between questions that keep it from being closed on the way. */
+    alive?: number
+    /** SQL that runs first on every new connection. */
+    startup?: string
+  }
   color?: string
   folder?: string
   /** The projects it belongs to; without any it is there in every project. */
@@ -265,4 +275,19 @@ export interface PageResult {
 }
 
 export type ExportFormat =
-  'csv' | 'tsv' | 'json' | 'ndjson' | 'sql-insert' | 'sql-update' | 'markdown' | 'html' | 'xml' | 'xlsx' | 'template'
+  | 'csv'
+  | 'tsv'
+  | 'json'
+  | 'ndjson'
+  | 'sql-insert'
+  | 'sql-rows'
+  | 'sql-update'
+  | 'sql-where'
+  | 'list'
+  | 'pandas'
+  | 'markdown'
+  | 'table'
+  | 'html'
+  | 'xml'
+  | 'xlsx'
+  | 'template'

@@ -46,6 +46,10 @@ interface Doc {
   version: 1
   tabs: Tab[]
   active?: string
+  /** Tells workbenches apart: a page cannot learn which file or workspace it is in. */
+  id?: string
+  /** The tree beside them is put away. */
+  bare?: boolean
 }
 export const mode = (document.body.dataset['mode'] ?? 'panel') as 'panel' | 'workbench' | 'sql'
 
@@ -92,12 +96,42 @@ export function setDoc(f: (d: Doc) => Doc): void {
   doc.update(f)
   persist(doc.value)
 }
-export function openTab(tab: Tab, same?: (x: Tab) => boolean): void {
+/** Whether the sidebar opens tabs in the main area. */
+export const centre = new Cell_(true)
+/** A tab that has no place there yet: Orca lets no plugin make a file on another machine. */
+export const stuck = new Cell_<Tab | null>(null)
+export function openTab(tab: Tab): void {
+  if (mode !== 'panel' || !centre.value) return openHere(tab)
+  call('workbench.open', { tab }).then(
+    (r) => (r.opened ? stuck.set(null) : r.reason === 'remote' ? stuck.set(tab) : openHere(tab)),
+    (e) => {
+      failed(e)
+      openHere(tab)
+    }
+  )
+}
+/** A console is always a new one; anything else is shown once. */
+const what = (x: Tab): string =>
+  JSON.stringify(
+    x.kind === 'data'
+      ? [x.kind, x.ds, ref(x.ref), x.where ?? '']
+      : x.kind === 'ddl'
+        ? [x.kind, x.ds, ref(x.ref)]
+        : x.kind === 'console'
+          ? x.id
+          : [x.kind, ...('ds' in x ? [x.ds, x.catalog] : []), ...('schema' in x ? [x.schema] : []), ...('table' in x ? [x.table] : [])]
+  )
+const ref = (r: ObjRef) => [r.catalog, r.schema, r.name, r.kind]
+export function openHere(tab: Tab): void {
   if (sqlFile.value && tab.kind === 'console') return
   opened.add(tab.id)
   if (mode === 'panel' && project.value) tab = { ...tab, project: project.value.key }
+  if (tab.kind === 'console' && !tab.title) {
+    const n = doc.value.tabs.filter((x) => x.kind === 'console' && inView(x)).length + 1
+    tab = { ...tab, title: `${tab.dsName ?? t('主控台', 'console')} ${n}` }
+  }
   setDoc((d) => {
-    const have = same && d.tabs.find((x) => inView(x) && same(x))
+    const have = d.tabs.find((x) => inView(x) && what(x) === what(tab))
     return have ? { ...d, active: have.id } : { ...d, tabs: [...d.tabs, tab], active: tab.id }
   })
   view.set('tabs')
@@ -112,34 +146,52 @@ export function closeTab(id: string): void {
       tabs = d.tabs.filter((x) => x.id !== id),
       rest = seen.filter((x) => x.id !== id)
     const next = d.active === id ? rest[Math.min(i, rest.length - 1)]?.id : d.active
-    return { version: 1, tabs, ...(next ? { active: next } : {}) }
+    const { active: _, ...more } = d
+    return { ...more, tabs, ...(next ? { active: next } : {}) }
   })
-  dirty.delete(id)
+  setDirty(id)
   void call('session.close', { session: id }).catch(() => {})
   if (!doc.value.tabs.some(inView)) view.set('tree')
 }
+/** Orca closes the page of an editor tab that is out of sight. What is not in the file waits in the worker until it is back. */
+export function keep(id: string, part: string, value: unknown): void {
+  if (mode === 'workbench') void call('kept.set', { id, part, value, n: performance.timeOrigin + performance.now() }).catch(() => {})
+}
+/** Undefined until the worker has answered. */
+export function useKept(id: string): Record<string, any> | undefined {
+  const [v, set] = useState<Record<string, any> | undefined>(mode === 'workbench' ? undefined : {})
+  useEffect(() => {
+    if (v) return
+    call('kept.get', { id }).then(
+      (x) => {
+        if (Object.keys(x).length) opened.add(id)
+        set(x)
+      },
+      () => set({})
+    )
+  }, [])
+  return v
+}
 /** Tabs holding edits that were not submitted, or an open transaction. */
 export const dirty = new Map<string, string>()
+export function setDirty(id: string, why?: string): void {
+  if (why) dirty.set(id, why)
+  else if (!dirty.delete(id)) return
+  // Orca asks before it closes a file that is not saved, and knows of nothing else.
+  if (mode === 'workbench') persist(doc.value)
+}
 
-const sameRef = (a: ObjRef, b: ObjRef) => a.name === b.name && a.schema === b.schema && a.catalog === b.catalog && a.kind === b.kind
 export function openData(ds: DataSource, ref: ObjRef, o: { where?: string } = {}): void {
-  openTab(
-    { id: uid(), kind: 'data', title: ref.name, ds: ds.id, dsName: ds.name, ref, ...o },
-    (x) => x.kind === 'data' && x.ds === ds.id && sameRef(x.ref, ref) && (x.where ?? '') === (o.where ?? '')
-  )
+  openTab({ id: uid(), kind: 'data', title: ref.name, ds: ds.id, dsName: ds.name, ref, ...o })
 }
 export function openDdl(ds: DataSource, ref: ObjRef): void {
-  openTab(
-    { id: uid(), kind: 'ddl', title: ref.name, ds: ds.id, dsName: ds.name, ref },
-    (x) => x.kind === 'ddl' && x.ds === ds.id && sameRef(x.ref, ref)
-  )
+  openTab({ id: uid(), kind: 'ddl', title: ref.name, ds: ds.id, dsName: ds.name, ref })
 }
 export function openConsole(ds: DataSource | undefined, o: { catalog?: string; schema?: string; sql?: string; title?: string } = {}): void {
-  const n = doc.value.tabs.filter((x) => x.kind === 'console' && inView(x)).length + 1
   openTab({
     id: uid(),
     kind: 'console',
-    title: o.title ?? `${ds?.name ?? t('主控台', 'console')} ${n}`,
+    title: o.title ?? '',
     sql: o.sql ?? '',
     ...(ds ? { ds: ds.id, dsName: ds.name } : {}),
     ...(o.catalog ? { catalog: o.catalog } : {}),
@@ -154,7 +206,9 @@ function parseDoc(text: string): Doc {
   return {
     version: 1,
     tabs: d.tabs.filter((x) => x && typeof x.id === 'string' && typeof x.kind === 'string'),
-    ...(d.active ? { active: d.active } : {})
+    ...(d.active ? { active: d.active } : {}),
+    ...(typeof d.id === 'string' ? { id: d.id } : {}),
+    ...(d.bare === true ? { bare: true } : {})
   }
 }
 export const badFile = new Cell_('')
@@ -210,6 +264,90 @@ async function readSources(): Promise<void> {
     )
   epoch.set(h.epoch)
 }
+async function bootWorkbench(file: NonNullable<typeof host.document>, first: string): Promise<void> {
+  const show = (text: string) => {
+    try {
+      const d = parseDoc(text)
+      doc.set({ ...d, ...((d.id ?? doc.value.id) ? { id: d.id ?? doc.value.id! } : {}) })
+      badFile.set('')
+    } catch (e) {
+      badFile.set((e as Error).message)
+    }
+  }
+  show(first)
+  const own = async () => (doc.value.id ? await call('workbench.file', { id: doc.value.id }) : null)
+  /** What is on disk, when it is the file the plugin made. */
+  let disk = await own().catch(() => null)
+  const s = await file.session<string>({
+    decode: (c) => c.text,
+    encode: (text) => ({ kind: 'text', text }),
+    ...(disk === null ? {} : { merge: (_, now, mine) => ((disk = now), mine) })
+  })
+  let want = disk,
+    last = disk,
+    busy = false
+  const wrote = new Set<string>()
+  // Orca asks before it closes a tab with changes it has not saved. It has some only while there are edits to submit: the rest is written here.
+  const write = async (text: string) => {
+    want = text
+    if (busy) return
+    busy = true
+    try {
+      // Edited again meanwhile, it has to stay unsaved.
+      while (!dirty.size) {
+        if (s.value !== disk) {
+          last = disk = await own()
+          if (dirty.size) return
+          if (disk !== null) s.change(disk)
+          await s.flush()
+        }
+        if (want === last) return
+        wrote.add((last = want!))
+        if (!(await call('workbench.write', { id: doc.value.id!, text: last }))) {
+          // It was deleted or moved: Orca has the only copy.
+          disk = null
+          s.change(want!)
+          return
+        }
+        // Orca reads the file each time, and typing would have it do so at every key.
+        await new Promise((ok) => setTimeout(ok, 300))
+      }
+    } finally {
+      busy = false
+    }
+  }
+  s.onReplace((x) => {
+    if (disk !== null) disk = x
+    if (wrote.has(x)) {
+      if (x === last) wrote.clear()
+      return
+    }
+    last = x
+    show(x)
+    outside.update((n) => n + 1)
+  })
+  // A file that could not be read is never written over.
+  persist = (d) => {
+    if (s.readOnly || badFile.value) return
+    const text = JSON.stringify(dirty.size ? { ...d, unsent: true } : d, null, 2) + '\n'
+    if (disk === null || dirty.size) s.change(text)
+    else void write(text).catch(failed)
+  }
+  if (!doc.value.tabs.length) view.set('tree')
+  // It goes into the file with the first tab; a new file stays untouched until then.
+  doc.update((d) => ({ ...d, id: d.id ?? uuid() }))
+  const take = async () => {
+    if (document.hidden) return
+    const tabs = await call('workbench.take', { id: doc.value.id! })
+    if (!tabs.length) return
+    for (const x of tabs as Tab[]) openHere(x)
+    // It was opened from the sidebar, which has the same tree.
+    setDoc((d) => ({ ...d, bare: true }))
+  }
+  host.plugin.on('show', () => void take().catch(failed))
+  document.addEventListener('visibilitychange', () => void take().catch(failed))
+  await take().catch(failed)
+}
 export async function boot(): Promise<void> {
   if (host.document) {
     // Orca names the file type of binary documents only, so each editor has a page of its own.
@@ -256,25 +394,7 @@ export async function boot(): Promise<void> {
         }
       }
     } else {
-      const s = await host.document.session<string>({ decode: (c) => c.text, encode: (text) => ({ kind: 'text', text }) })
-      const show = (text: string) => {
-        try {
-          doc.set(parseDoc(text))
-          badFile.set('')
-        } catch (e) {
-          badFile.set((e as Error).message)
-        }
-      }
-      show(s.value)
-      s.onReplace((x) => {
-        show(x)
-        outside.update((n) => n + 1)
-      })
-      // A file that could not be read is never written over.
-      persist = (d) => {
-        if (!s.readOnly && !badFile.value) s.change(JSON.stringify(d, null, 2) + '\n')
-      }
-      if (!doc.value.tabs.length) view.set('tree')
+      await bootWorkbench(host.document, first.content.text)
     }
   } else {
     const saved = await host.storage.get('panel').catch(() => null)
@@ -283,6 +403,8 @@ export async function boot(): Promise<void> {
       doc.set({ ...d, tabs: d.tabs.map((x) => (x.project ? { ...x, project: bareKey(x.project) } : x)) })
       for (const x of doc.value.tabs) opened.add(x.id)
     }
+    centre.set((await host.storage.get('centre').catch(() => null)) !== false)
+    host.plugin.on('shown', () => stuck.set(null))
     let timer: ReturnType<typeof setTimeout> | undefined
     persist = (d) => {
       clearTimeout(timer)

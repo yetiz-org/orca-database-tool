@@ -30,6 +30,15 @@ export async function connectAll(l: DataSource[]): Promise<void> {
   const bad = r.flatMap((x, i) => (x.status === 'rejected' ? [`${off[i]!.name}: ${String(x.reason?.message).split('\n')[0]}`] : []))
   if (bad.length) toast(`${t('沒有連上：', 'Not connected:')}\n${bad.join('\n')}`, 'error')
 }
+export function loseTx(l: DataSource[]): Promise<boolean> {
+  const names = l.map((s) => s.name).join(', ')
+  return confirmBox({
+    title: t(`中斷 ${names}？`, `Disconnect ${names}?`),
+    text: t('還有未提交的交易，中斷後會全部復原。', 'A transaction is still open; its changes will be lost.'),
+    ok: t('中斷並復原', 'Disconnect'),
+    danger: true
+  })
+}
 /** Those that are disconnected now. */
 export async function disconnectAll(l: DataSource[]): Promise<DataSource[]> {
   const busy: DataSource[] = []
@@ -41,16 +50,7 @@ export async function disconnectAll(l: DataSource[]): Promise<DataSource[]> {
       busy.push(s)
     }
   if (!busy.length) return l
-  const names = busy.map((s) => s.name).join(', ')
-  if (
-    !(await confirmBox({
-      title: t(`中斷 ${names}？`, `Disconnect ${names}?`),
-      text: t('還有未提交的交易，中斷後會全部復原。', 'A transaction is still open; its changes will be lost.'),
-      ok: t('中斷並復原', 'Disconnect'),
-      danger: true
-    }))
-  )
-    return l.filter((s) => !busy.includes(s))
+  if (!(await loseTx(busy))) return l.filter((s) => !busy.includes(s))
   for (const s of busy) await call('ds.disconnect', { id: s.id, force: true })
   return l
 }
@@ -68,7 +68,7 @@ export async function removeSources(l: DataSource[]): Promise<void> {
     }))
   )
     return
-  for (const s of l) {
+  for (const s of await disconnectAll(l)) {
     for (const x of doc.value.tabs) if ('ds' in x && x.ds === s.id && x.kind !== 'console') closeTab(x.id)
     await call('ds.delete', { id: s.id })
   }

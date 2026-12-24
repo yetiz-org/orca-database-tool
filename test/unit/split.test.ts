@@ -87,6 +87,17 @@ test('read-only: writes never pass as reads', () => {
     ['vacuum', 'postgres'],
     ['', 'postgres']
   ]
+  for (const s of [
+    'use tempdb delete from t',
+    'use tempdb select * into b from a',
+    'select 1 shutdown',
+    'select 1 deny select on t to u',
+    'select 1; declare @n int; disable  trigger g on t',
+    'use a enable trigger all on t',
+    'select 1 add sensitivity classification to t.a with (label = 1)',
+    'select 1 add signature to p by certificate c'
+  ])
+    assert.equal(classify(s, 'sqlserver').read, false, s)
   for (const [s, k] of writes) if (k !== ('x' as DbKind)) assert.equal(classify(s, k).read, false, s)
 })
 test('dangerous statements are flagged', () => {

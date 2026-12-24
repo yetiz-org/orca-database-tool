@@ -1,27 +1,13 @@
 import { useEffect, useMemo, useState } from 'preact/hooks'
 import { DIALECTS, kindOfType } from '../shared/dialects.ts'
 import { type Parsed, guessDelimiter, guessTypes, parseDelimited, parseJsonRows, typeFor } from '../shared/formats.ts'
-import type { Cell, DataSource, ExportFormat, ObjRef, TableInfo } from '../shared/types.ts'
+import type { Cell, Column, DataSource, ExportFormat, ObjRef, TableInfo } from '../shared/types.ts'
 import { call, host, runJob } from './api.ts'
 import { nRows, t } from './i18n.ts'
+import { FORMATS, Fields, type Output, output, setOutput } from './formats.tsx'
 import { Btn, Dlg, Hint, Spin, confirmBox, openDialog } from './kit.tsx'
 import { failed, sources, toast, useCell } from './store.ts'
 
-const EXT: Record<ExportFormat, [string, string, string]> = {
-  csv: ['CSV', 'csv', 'text/csv'],
-  tsv: ['TSV', 'tsv', 'text/tab-separated-values'],
-  xlsx: ['Excel (.xlsx)', 'xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
-  json: ['JSON', 'json', 'application/json'],
-  ndjson: ['JSON Lines', 'jsonl', 'application/x-ndjson'],
-  'sql-insert': ['SQL INSERT', 'sql', 'application/sql'],
-  'sql-update': ['SQL UPDATE', 'sql', 'application/sql'],
-  markdown: ['Markdown', 'md', 'text/markdown'],
-  html: ['HTML', 'html', 'text/html'],
-  xml: ['XML', 'xml', 'application/xml'],
-  template: [t('自訂範本', 'Your own template'), 'txt', 'text/plain']
-}
-const STARTER = { ext: 'txt', head: '', row: '${#}. …', between: '\\n', foot: '\\n' }
-type Saved = typeof STARTER
 type From = Parameters<typeof startExport>[0]['from']
 export const startExport = (p: Parameters<import('../worker/service.ts').Methods['export.start']>[0]) => call('export.start', p)
 export async function readBack(f: { file: string; size: number }): Promise<ArrayBuffer> {
@@ -38,25 +24,44 @@ export async function readBack(f: { file: string; size: number }): Promise<Array
 /** Orca's save dialog takes at most 64 MiB. */
 const SAVE_MAX = 60 * 1048576
 
-export function exportDialog(o: {
+export function exportDialog(o: ExportProps): Promise<unknown> {
+  return openDialog((close) => <Export o={o} close={() => close()} />)
+}
+type ExportProps = {
   ds: DataSource
-  from: From
+  from: From | ((format: ExportFormat) => Promise<From>)
   name: string
   ref?: ObjRef
   key?: string[]
-  formats?: ExportFormat[]
   title?: string
-}): Promise<unknown> {
-  return openDialog((close) => <Export o={o} close={() => close()} />)
 }
-type ExportProps = { ds: DataSource; from: From; name: string; ref?: ObjRef; key?: string[]; title?: string }
+/** The rows picked in a grid, taken once the format is known. */
+export const exportSelection = (
+  ds: DataSource,
+  name: string,
+  taken: { current: ((f: Output['format']) => Promise<{ columns: Column[]; rows: Cell[][] }>) | undefined },
+  ref?: ObjRef,
+  key?: string[]
+) =>
+  exportDialog({
+    ds,
+    name,
+    title: t('匯出選取的列', 'Export the selection'),
+    from: async (f) => ({ type: 'rows', ...(await taken.current!(f)) }),
+    ...(ref ? { ref } : {}),
+    ...(key ? { key } : {})
+  })
 /** Options come as one object: `ref` and `key` are taken as component props. */
 function Export({ o: { ds, from: from0, name, ref, key, title }, close }: { o: ExportProps; close: () => void }) {
-  const isDump = from0.type === 'dump'
-  const [format, setFormat] = useState<ExportFormat>(isDump ? 'sql-insert' : 'csv'),
-    [header, setHeader] = useState(true),
-    [nul, setNul] = useState(''),
-    [target, setTarget] = useState(ref?.name ?? 'table')
+  const isDump = typeof from0 !== 'function' && from0.type === 'dump',
+    [o, set] = useState(output.value)
+  const format: ExportFormat = isDump
+      ? 'sql-insert'
+      : o.format === 'text' || (o.format === 'sql-update' && !key?.length)
+        ? 'csv'
+        : o.format,
+    [, , ext, mimeType] = FORMATS.find((x) => x[0] === format)!
+  const [target, setTarget] = useState(ref?.name ?? 'table')
   const [dump, setDump] = useState({ ddl: true, data: true, empty: false }),
     [state, setState] = useState<{
       job?: string
@@ -65,28 +70,22 @@ function Export({ o: { ds, from: from0, name, ref, key, title }, close }: { o: E
       busy?: boolean
       error?: string
     }>({})
-  const [tpl, setTpl] = useState<Saved>(STARTER)
-  useEffect(() => {
-    host.storage.get('template').then(
-      (x) => {
-        if (x && typeof x === 'object') setTpl({ ...STARTER, ...(x as Saved) })
-      },
-      () => {}
-    )
-  }, [])
-  const from: From = from0.type === 'dump' ? { ...from0, ...dump } : from0
   const go = async () => {
     try {
-      if (format === 'template') void host.storage.set('template', tpl).catch(() => {})
+      // Its options are for next time; what copying gives is chosen at the grid.
+      if (!isDump) setOutput({ ...o, format: output.value.format })
+      const from = typeof from0 === 'function' ? await from0(format) : from0.type === 'dump' ? { ...from0, ...dump } : from0
       const job = await startExport({
         ds: ds.id,
-        name: `${name}.${format === 'template' ? tpl.ext.replace(/\W/g, '') || 'txt' : EXT[format][1]}`,
+        name: `${name}.${format === 'template' ? o.template.ext.replace(/\W/g, '') || 'txt' : ext}`,
         from,
         options: {
           format,
-          ...(format === 'template' ? { template: tpl } : {}),
-          header,
-          nullText: nul,
+          ...(format === 'template' ? { template: o.template } : {}),
+          ...(format === 'csv' ? { delimiter: o.delimiter } : {}),
+          header: o.header,
+          nullText: o.nullText,
+          skipAuto: o.skipAuto,
           ref: ref ?? { name: target || 'table', kind: 'table' },
           ...(key?.length ? { key } : {})
         }
@@ -105,7 +104,7 @@ function Export({ o: { ds, from: from0, name, ref, key, title }, close }: { o: E
   }, [state.file])
   const save = async () => {
     try {
-      const r = await host.files!.saveAs({ suggestedName: state.file!.name, mimeType: EXT[format][2], data: data! })
+      const r = await host.files!.saveAs({ suggestedName: state.file!.name, mimeType, data: data! })
       if (r.status === 'saved') {
         toast(t('已儲存', 'Saved'))
         await call('file.drop', { id: state.file!.file })
@@ -215,70 +214,15 @@ function Export({ o: { ds, from: from0, name, ref, key, title }, close }: { o: E
                 class="sel"
                 style={{ maxWidth: 'none' }}
                 value={format}
-                onChange={(e) => setFormat(e.currentTarget.value as ExportFormat)}
+                onChange={(e) => set({ ...o, format: e.currentTarget.value as ExportFormat })}
               >
-                {(Object.keys(EXT) as ExportFormat[])
-                  .filter((f) => f !== 'sql-update' || key?.length)
-                  .map((f) => (
-                    <option value={f} key={f}>
-                      {EXT[f][0]}
-                    </option>
-                  ))}
+                {FORMATS.filter(([f]) => f !== 'sql-update' || key?.length).map(([f, l]) => (
+                  <option value={f} key={f}>
+                    {l}
+                  </option>
+                ))}
               </select>
-              {(format === 'csv' || format === 'tsv') && (
-                <>
-                  <label>{t('標題列', 'Header row')}</label>
-                  <label class="chk">
-                    <input type="checkbox" checked={header} onChange={(e) => setHeader(e.currentTarget.checked)} />
-                    {t('包含欄位名稱', 'Include column names')}
-                  </label>
-                  <label>{t('NULL 寫成', 'NULL as')}</label>
-                  <input class="in" value={nul} placeholder={t('空白', 'empty')} onInput={(e) => setNul(e.currentTarget.value)} />
-                </>
-              )}
-              {format === 'template' && (
-                <>
-                  {(
-                    [
-                      ['head', t('開頭', 'Start')],
-                      ['row', t('每一列', 'Each row')],
-                      ['between', t('列之間', 'Between rows')],
-                      ['foot', t('結尾', 'End')],
-                      ['ext', t('副檔名', 'File extension')]
-                    ] as const
-                  ).map(([k, l]) => (
-                    <>
-                      <label class="chk">
-                        {l}
-                        {k === 'row' && (
-                          <Hint
-                            text={t(
-                              '用 ${欄位名稱} 放入值，${#} 是列號。可加格式：${name|json}、${name|sql}、${name|csv}、${name|html}。換行寫 \\n，Tab 寫 \\t。',
-                              'Use ${column} for a value and ${#} for the row number. Formats: ${name|json}, ${name|sql}, ${name|csv}, ${name|html}. Write \\n for a new line and \\t for a tab.'
-                            )}
-                          />
-                        )}
-                      </label>
-                      {k === 'row' ? (
-                        <textarea
-                          class="in"
-                          aria-label={l}
-                          rows={3}
-                          value={tpl.row}
-                          onInput={(e) => setTpl({ ...tpl, row: e.currentTarget.value })}
-                        />
-                      ) : (
-                        <input
-                          class="in mono"
-                          aria-label={l}
-                          value={tpl[k]}
-                          onInput={(e) => setTpl({ ...tpl, [k]: e.currentTarget.value })}
-                        />
-                      )}
-                    </>
-                  ))}
-                </>
-              )}
+              <Fields o={o} set={(p) => set({ ...o, ...p })} only={format} />
               {sqlOut && !ref && (
                 <>
                   <label>{t('資料表名稱', 'Table name')}</label>

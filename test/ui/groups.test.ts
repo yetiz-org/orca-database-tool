@@ -45,6 +45,7 @@ describe('groups, whole projects and the page of all connections', { concurrency
     ])
     for (const s of await stored()) await h.host.secrets.set(`${s.id}.password`, PW)
     await h.reload()
+    await h.host.storage.set('centre', false)
     p = await h.page('panel', { width: 1100 })
     await h.show(p, 'w1')
     await p.locator('.proj', { hasText: 'shop' }).waitFor()

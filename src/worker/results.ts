@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { Cell, Column } from '../shared/types.ts'
 
 const MAX_BYTES = 256 * 1024 * 1024
+const KEPT_MAX = 32 * 1024 * 1024
 /** Longest cell text sent to a grid; the full value is fetched on demand. */
 const CELL_LIMIT = 2000
 const PAGE_BYTES = 700_000
@@ -72,4 +73,31 @@ export function trimPage(rows: Cell[][], offset = 0): { rows: Cell[][]; cut: str
     out.push(line)
   }
   return { rows: out, cut, full: true }
+}
+
+/** What tabs hold beyond their file, while their pages are closed. The oldest go when it is too much, but never edits that were not submitted. */
+export class Kept {
+  private readonly tabs = new Map<string, Map<string, { text: string; n: number }>>()
+  private size = 0
+  set(id: string, part: string, value: unknown, n: number): void {
+    const parts = this.tabs.get(id) ?? new Map<string, { text: string; n: number }>(),
+      old = parts.get(part),
+      text = JSON.stringify(value) ?? 'null'
+    if (old && old.n > n) return
+    this.size += text.length - (old?.text.length ?? 0)
+    parts.set(part, { text, n })
+    this.tabs.delete(id)
+    this.tabs.set(id, parts)
+    for (const k of this.tabs.keys()) {
+      if (this.size <= KEPT_MAX) break
+      if (k !== id && (this.tabs.get(k)!.get('edits')?.text ?? 'null') === 'null') this.delete(k)
+    }
+  }
+  get(id: string): Record<string, any> {
+    return Object.fromEntries([...(this.tabs.get(id) ?? [])].map(([k, x]) => [k, JSON.parse(x.text)]))
+  }
+  delete(id: string): void {
+    for (const x of this.tabs.get(id)?.values() ?? []) this.size -= x.text.length
+    this.tabs.delete(id)
+  }
 }

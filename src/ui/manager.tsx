@@ -118,9 +118,10 @@ function Manager({
   const forms = seen.filter((d) => d.isNew || all.some((s) => s.id === d.source.id)),
     shown = forms.find((d) => d.source.id === cur),
     unsaved = (id: string) => !!drafts.get(id)?.dirty && forms.some((d) => d.source.id === id)
-  ask.leave = async () => {
+  // Cancel says what it does to the form in sight; Esc may be a slip.
+  const discard = async (all: boolean) => {
     const lost = forms
-      .filter((d) => d.source.id !== cur && unsaved(d.source.id))
+      .filter((d) => (all || d.source.id !== cur) && unsaved(d.source.id))
       .map((d) => drafts.get(d.source.id)!.name || t('新的連線', 'New'))
     return (
       !lost.length ||
@@ -132,8 +133,9 @@ function Manager({
       }))
     )
   }
+  ask.leave = () => discard(true)
   const leave = async () => {
-    if (await ask.leave()) close()
+    if (await discard(false)) close()
   }
   const show = (d: Added & { isNew: boolean }) => {
     setSeen((l) => (l.some((x) => x.source.id === d.source.id) ? l : [...l, d]))

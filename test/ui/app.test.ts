@@ -546,6 +546,7 @@ describe('the built plugin in a browser', { concurrency: false }, () => {
     await p.locator('.tab.on', { hasText: 'customers' }).waitFor()
   })
   test('narrow panel, dark, English; a .sql file; a broken file', async () => {
+    await h.host.storage.set('centre', false)
     const q = await h.page('panel', { width: 340, height: 720, dark: true, locale: 'en-US' })
     await q.locator('.node', { hasText: '本機商店' }).click()
     await q.locator('.node .nm', { hasText: /^shop$/ }).click()
@@ -856,7 +857,7 @@ describe('the built plugin in a browser', { concurrency: false }, () => {
     await pane.locator('.grid .c', { hasText: 'Fresh' }).waitFor({ timeout: 8000 })
     await pane.getByRole('button', { name: '更多' }).click()
     await p.getByRole('menuitem', { name: '匯出…' }).click()
-    await p.locator('.dlg select').selectOption('template')
+    await p.locator('.dlg select').first().selectOption('template')
     await p.locator('.dlg').getByLabel('每一列').fill('- ${name|json}')
     await shot(p, '27-template')
     await p.locator('.dlg').getByRole('button', { name: '匯出' }).click()

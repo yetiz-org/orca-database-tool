@@ -1,14 +1,16 @@
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
-import { DIALECTS } from '../shared/dialects.ts'
-import { classify } from '../shared/split.ts'
+import { DIALECTS, ping } from '../shared/dialects.ts'
+import { classify, splitStatements } from '../shared/split.ts'
 import { MASK, type DataSource, type Secrets, type TxMode } from '../shared/types.ts'
 import { DbError, type ConnectConfig, type Connection, type Driver, within } from './drivers/base.ts'
 import { loadDriver } from './drivers/index.ts'
+import { quiet } from './transfer.ts'
 import { type HostKeys, type Tunnel, expand, openTunnel } from './tunnel.ts'
 
 const CONNECT_TIMEOUT = 15000
-const IDLE_MS = 10 * 60_000
+/** Minutes. */
+const IDLE = 10
 
 function fullOptions(source: DataSource, secrets: Secrets): Record<string, string> {
   const own = secrets.options ? (JSON.parse(secrets.options) as Record<string, string>) : {}
@@ -92,8 +94,9 @@ export async function openConnection(source: DataSource, secrets: Secrets, catal
           }
         : {})
     }
+    const made = async (c: ConnectConfig): Promise<Opened> => ({ conn: await prepared(source, await driver.connect(c)), driver, release })
     try {
-      return { conn: await driver.connect(config), driver, release }
+      return await made(config)
     } catch (e: any) {
       if (
         mode !== 'prefer' ||
@@ -103,7 +106,7 @@ export async function openConnection(source: DataSource, secrets: Secrets, catal
       )
         throw e
       const { tls: _, ...plain } = config
-      return { conn: await driver.connect(plain), driver, release }
+      return await made(plain)
     }
   } catch (e) {
     const why = refused()
@@ -112,6 +115,27 @@ export async function openConnection(source: DataSource, secrets: Secrets, catal
   }
 }
 
+/** One setting of the session, and nothing after it: SQL Server needs no semicolon before the next statement. */
+const VALUE = String.raw`(?:'(?:[^'\\]|'')*'|"[^"\\]*"|[-+]?[\w.]+)`,
+  SETTING = new RegExp(
+    String.raw`^\s*(?:set\s+(?:(?:session|local)\s+)?[\w.]+(?:\s*=\s*|\s+to\s+|\s+)${VALUE}(?:\s*,\s*${VALUE})*|set\s+time\s+zone\s+${VALUE}|set\s+transaction\s+isolation\s+level\s+(?:read\s+(?:un)?committed|repeatable\s+read|serializable|snapshot)|alter\s+session\s+set(?:\s+\w+\s*=\s*${VALUE})+|pragma\s+(?:busy_timeout|cache_size|case_sensitive_like|foreign_keys|mmap_size|temp_store)\s*=\s*${VALUE}|use\s+${VALUE})\s*;?\s*$`,
+    'i'
+  ),
+  /** Those that reach beyond the session, change who asks, or end being read-only. */
+  BEYOND = /read_?only|query_only|^\s*set\s+((session|local)\s+)?(global|persist|password|role\b|(session_)?authorization)/i
+/** What the settings want to run first. A read-only source may set things for its session, and nothing more. */
+async function prepared(source: DataSource, conn: Connection): Promise<Connection> {
+  try {
+    for (const { text } of splitStatements(source.session?.startup ?? '', source.kind)) {
+      if (!SETTING.test(text) || BEYOND.test(text)) guard(source, text)
+      await conn.run(text, quiet)
+    }
+    return conn
+  } catch (e: any) {
+    await conn.close().catch(() => {})
+    throw new DbError(`Startup SQL: ${e.message}`, e.code ? { code: e.code } : {})
+  }
+}
 /** One tunnel per data source and target, closed when its last connection is. */
 class Tunnels {
   private readonly map = new Map<string, { tunnel: Promise<Tunnel>; users: number }>()
@@ -258,9 +282,28 @@ class Session {
         this.lastUsed = Date.now()
         this.abort = undefined
         this.stopping = 0
+        this.stayAlive()
       })
     this.tail = run.catch(() => {})
     return run
+  }
+  private beat: NodeJS.Timeout | undefined
+  /** Asks now and then while nothing else does. That is no use of it, so it still ends when it is idle for long. */
+  private stayAlive(): void {
+    clearTimeout(this.beat)
+    const s = this.source.session?.alive,
+      sql = ping(this.source.kind)
+    if (!s || !sql || !this.connected) return
+    this.beat = setTimeout(() => {
+      if (this.pending || !this.connected) return
+      const at = this.lastUsed
+      this.use((c) => c.run(sql, quiet))
+        .catch(() => {})
+        .finally(() => {
+          this.lastUsed = at
+        })
+    }, s * 1000)
+    this.beat.unref?.()
   }
   /** The database's own schema may have been changed by a statement. */
   forgetSchema(): void {
@@ -324,6 +367,7 @@ class Session {
   }
   close(): Promise<void> {
     this.closed = true
+    clearTimeout(this.beat)
     return this.drop()
   }
 }
@@ -342,9 +386,12 @@ export class Sessions {
     this.timer = setInterval(() => this.sweep(), 60_000)
     this.timer.unref?.()
   }
-  /** `purpose` keeps consoles, the explorer and grids off each other's connection. */
+  /** `purpose` keeps consoles, the explorer and grids off each other's connection, unless the source wants one for all. */
+  private key(ds: string, catalog: string | undefined, purpose: string): string {
+    return JSON.stringify([ds, catalog ?? '', this.sourceOf(ds).session?.shared ? 'all' : purpose])
+  }
   get(ds: string, catalog: string | undefined, purpose: string): Session {
-    const key = JSON.stringify([ds, catalog ?? '', purpose])
+    const key = this.key(ds, catalog, purpose)
     let s = this.map.get(key)
     if (!s) {
       const source = this.sourceOf(ds)
@@ -361,7 +408,7 @@ export class Sessions {
     return s
   }
   peek(ds: string, catalog: string | undefined, purpose: string): Session | undefined {
-    return this.map.get(JSON.stringify([ds, catalog ?? '', purpose]))
+    return this.map.get(this.key(ds, catalog, purpose))
   }
   closeWhere(test: (ds: string, catalog: string, purpose: string) => boolean): void {
     for (const [k, s] of this.map) {
@@ -374,11 +421,13 @@ export class Sessions {
     this.changed()
   }
   private sweep(): void {
-    for (const [k, s] of this.map)
-      if (!s.inTx && !s.pending && Date.now() - s.lastUsed > IDLE_MS && s.mode === 'auto') {
+    for (const [k, s] of this.map) {
+      const idle = s.source.session?.idle ?? IDLE
+      if (idle && !s.inTx && !s.pending && Date.now() - s.lastUsed > idle * 60_000 && s.mode === 'auto') {
         this.map.delete(k)
         void s.close()
       }
+    }
   }
   stats(): { connected: string[]; transactions: number } {
     const connected = new Set<string>()

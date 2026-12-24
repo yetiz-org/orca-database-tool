@@ -39,6 +39,8 @@ describe('each project has its own connections', { concurrency: false }, () => {
       }
     ])
     await h.reload()
+    // Its tabs stay beside the tree here; the main area has tests of its own.
+    await h.host.storage.set('centre', false)
     p = await h.page('panel', { width: 1000 })
     await p.evaluate(() => {
       addEventListener(
@@ -487,7 +489,7 @@ describe('each project has its own connections', { concurrency: false }, () => {
     const field = p.getByLabel('連線網址'),
       dlg = p.locator('.dlg')
     await dlg.getByRole('button', { name: '進階' }).click()
-    await dlg.locator('textarea').fill('sessionToken=NEWTOKEN\nconsistency=one')
+    await dlg.locator('textarea').last().fill('sessionToken=NEWTOKEN\nconsistency=one')
     await dlg.getByRole('button', { name: '一般' }).click()
     const url = 'cassandra://AKIAIOSFODNN7EXAMPLE@cassandra.eu-west-1.amazonaws.com:9142/?consistency=one'
     assert.equal(await field.inputValue(), url)

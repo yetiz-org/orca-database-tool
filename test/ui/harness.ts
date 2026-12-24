@@ -65,11 +65,12 @@ window.saved = []; window.docText = ${JSON.stringify(o.doc?.text ?? '')};
     on: (e, f) => { if (e === 'workspace.changed') (window.watch ??= []).push(f); return { dispose() {} } },
     storage: { get: (k) => post('/storage', { get: k }), set: (k, v) => post('/storage', { set: k, value: v }) },
     files: { saveAs: async (x) => { if (!navigator.userActivation.isActive) throw Object.assign(new Error('needs a press'), { code: 'not_permitted' }); window.saved.push({ name: x.suggestedName, size: x.data.byteLength ?? x.data.length, text: typeof x.data === 'string' ? x.data : new TextDecoder().decode(x.data).slice(0, 5000) }); return { status: 'saved' } } },
-    ${o.doc ? `document: { get: async () => ({ version: 1, readOnly: false, content: { kind: 'text', text: window.docText } }), session: async (s) => ({ value: s.decode({ kind: 'text', text: window.docText }), readOnly: false, change: (v) => { window.docText = s.encode(v).text }, onReplace: (f) => { replace.push(f); window.outside = (t) => { window.docText = t; for (const g of replace) g(s.decode({ kind: 'text', text: t })) } } }) },` : ''}
+    ${o.doc ? `document: { get: async () => ({ version: 1, readOnly: false, content: { kind: 'text', text: window.docText } }), session: async (s) => ({ value: s.decode({ kind: 'text', text: window.docText }), readOnly: false, change(v) { window.docText = s.encode(v).text; this.value = v }, flush: async () => {}, onReplace: (f) => { replace.push(f); window.outside = (t) => { window.docText = t; for (const g of replace) g(s.decode({ kind: 'text', text: t })) } } }) },` : ''}
   });
 })();`
 
-export async function open() {
+/** `paths`: folders of workspaces that are really there. */
+export async function open(paths: Record<string, string> = {}) {
   const host = fakeHost(),
     handlers = new Map<string, (i: unknown) => Promise<unknown>>(),
     commands = new Map<string, () => unknown>(),
@@ -93,7 +94,7 @@ export async function open() {
     name: `${project} ${branch}`,
     project,
     projectId,
-    path: `/nowhere/${id}`,
+    path: paths[id!] ?? `/nowhere/${id}`,
     branch,
     hostId: 'local'
   }))

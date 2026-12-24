@@ -25,9 +25,9 @@ Installed from git, the plugin is `yetiz-org.database-tools`; loaded from a fold
 
 | Where | What it does |
 |---|---|
-| **Database** in the right sidebar | The explorer; tables and consoles also open here in a narrow layout. The buttons at its top connect or disconnect what is selected (a connection, a group, or the project by its name above the list) and open the settings |
-| The wide-view button of the explorer, or the command **Database: Open Workbench** | A wide workbench that keeps its open tabs and SQL, but no passwords. Its file is `.orca/database/workbench.orcadb` in the workspace; that folder has a `.gitignore` of its own and never shows up in Git. For workspaces on this computer |
-| **+ → Database Workbench** in the tab bar | The same in a new `.orcadb` file, also on another computer. Orca always creates it at the root of the workspace, so add `*.orcadb` to your `.gitignore` |
+| **Database** in the right sidebar | The explorer. Tables and consoles open in the main area, in the workbench of the workspace; untick **⋯ → Open tabs in the main area** to have them in the sidebar. The buttons at its top connect or disconnect what is selected (a connection, a group, or the project by its name above the list) and open the settings |
+| The wide-view button of the explorer, or the command **Database: Open Workbench** | A wide workbench that keeps its open tabs and SQL, but no passwords. Its file is `.orca/database-tool/workbench.orcadb` in the workspace; that folder has a `.gitignore` of its own and never shows up in Git (a file of an earlier version moves there). For workspaces on this computer |
+| **+ → Database Workbench** in the tab bar | The same in a new `.orcadb` file. Orca always creates it at the root of the workspace. On this computer the plugin adds `/untitled*.orcadb` to `.git/info/exclude`, which is yours alone; on another computer, add it to an ignore file yourself. In a workspace on another computer, do this once: plugins cannot create files there, and the sidebar then opens its tabs in this file |
 | **Run SQL** view of a `.sql` file | Runs the file; a first line of `-- datasource: name` remembers the data source |
 | **DB** in the status bar | Shows the number of connections and uncommitted transactions; click it to open the workbench |
 
@@ -36,11 +36,11 @@ Installed from git, the plugin is `yetiz-org.database-tools`; loaded from a fold
 - **Explorer**: schemas, tables, views, functions, procedures, sequences, triggers and types; the context menu generates SQL, copies the DDL of an object or of a whole schema or opens it in a console, creates schemas and databases, renames, truncates, drops, finds usages, disables or enables triggers and constraints, recompiles, runs functions and procedures, and refreshes materialized views
 - **Console**: syntax highlighting, completion from the actual schema, checks before running (missing tables or columns, updates or deletes without a condition, and more), `F12` or `Ctrl+click` to go to a definition, multiple result tabs, parameters, manual transactions and isolation levels, cancel, execution plans (tree and flame graph), formatting, saving the text as a `.sql` file, history, SQL snippets (type `sel`, `upd`, `cte` and so on, then pick one), and the structure of a table or column on hover
 - **Results**: bar or line charts, pin a result and compare it with another, sum and average of a selection
-- **Table data**: edit, add, delete and undo, preview the SQL before submitting, WHERE / ORDER BY, follow foreign keys both ways, transpose, automatic refresh, a map view for spatial data, copy in several formats, save a single value to a file or load it from one (up to 16 MB)
+- **Table data**: edit, add, delete and undo, preview the SQL before submitting, WHERE / ORDER BY, follow foreign keys both ways, transpose, automatic refresh, a map view for spatial data, copy and export in the format you choose (see below), save a single value to a file or load it from one (up to 16 MB)
 - **Structure**: view DDL, create and alter tables, diagrams (SVG, Mermaid), compare two schemas and generate the SQL to synchronize them
 - **Compare data**: compare two tables row by row, also across databases, and choose which inserts, updates and deletes to apply
 - **Users and permissions**: list users, roles and permissions; create, drop, change passwords, grant and revoke
-- **Moving data**: export to CSV, TSV, Excel, JSON, SQL, Markdown, HTML, XML or your own template; import CSV, TSV and JSON; SQL dump; run an SQL file; copy a table or a whole schema to another connection (see below); full-text search
+- **Moving data**: export to CSV, TSV, Excel, JSON, SQL, Python (pandas), Markdown, HTML, XML, a text table or your own template; import CSV, TSV and JSON; SQL dump; run an SQL file; copy a table or a whole schema to another connection (see below); full-text search
 
 ### Connections per project
 
@@ -57,7 +57,26 @@ A group is a level above connections, for example all those that end in `_PRD`. 
 
 - With a group or the project selected, the plug button connects or disconnects everything in it; **Connect all** and **Disconnect all** are in the context menu too. A connection that fails is named and does not stop the others. If a transaction is still open, you are asked before it is lost.
 - The gear opens the settings with a list of the connections of all projects beside them, by project and group. Pick another connection to see its settings; what you typed for the previous one is kept and marked with `*`. **Apply** and **Save** save all that is marked.
-- Drag connections or groups in that list to reorder them, or to put them into another group or project. `Ctrl` (`⌘`) and `Shift` select several. Dragging to another project takes a connection out of the project it was dragged from; tick both under **Belongs to** to have it in both. Moves apply at once, without **Save**.
+- Drag connections or groups in that list to reorder them, or to put them into another group or project. `Ctrl` (`⌘`) and `Shift` select several. Dropping one on the name of a project takes it out of its group. Dragging to another project takes a connection out of the project it was dragged from; tick both under **Belongs to** to have it in both. Moves apply at once, without **Save**.
+
+### Edit rows and submit
+
+Edits are collected and marked until you submit them: all of them go in one transaction where the database has transactions, and if one fails, none is saved. `Ctrl+Enter` (`⌘+Enter`) submits, also while you type in a cell; the rows are then read again. Closing the tab, or the workbench in Orca, asks first while edits are not submitted. They are still there when you come back from another editor tab, and when you open the workbench again after **Do not save**, until you undo or submit them; not after Orca restarts.
+
+### Choose a format
+
+The button with the name of a format, above a table or a result, sets what `Ctrl+C` gives and what an export starts with: text with tabs, CSV, TSV, INSERT (many rows or one row each), UPDATE, a WHERE condition, a list of values, JSON, JSON Lines, XML, Python (pandas), Markdown, a text table, HTML or your own template. A single cell is copied as its bare value. **Copy as** in the context menu uses another format once. The same button has **Format options…** (separator, header, NULL, leaving out auto-numbered columns, the template) and **Export the selection…**, which can also write Excel files.
+
+### Sessions of a connection
+
+The **Advanced** tab of the settings has:
+
+- **Session**: one for each console (the default), or one for everything. With one, consoles, tables and the explorer see the same temporary tables and open transaction, and run one query at a time; rows you submit join a transaction that a console has open. Exports, copies and SQL files still use connections of their own, and so does each database of a server such as PostgreSQL, where a connection sees only one.
+- **Close when idle**: after 10 minutes by default; 0 for never. An open transaction is never closed this way.
+- **Keep alive**: asks the server something small at this interval, for networks that drop quiet connections. Off by default.
+- **Run first**: SQL such as `SET …` for every new connection. A read-only connection accepts only settings of its own session here.
+
+Changing the name, color, group or projects of a connection leaves it connected. Other changes disconnect it, and ask first if a transaction is open.
 
 ### Choose the databases of a connection
 

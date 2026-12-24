@@ -124,6 +124,8 @@ export interface ExportOptions {
   ref?: ObjRef
   kind: DbKind
   key?: string[]
+  /** Leaves out what the table numbers itself. */
+  skipAuto?: boolean
   template?: Template
 }
 
@@ -162,7 +164,7 @@ export function fileSink(
   }
   // The table may be a plain one where the file is read.
   const own = (how: 'ON' | 'OFF') => {
-    if (!self.identity || o.format !== 'sql-insert' || o.kind !== 'sqlserver' || !o.ref) return ''
+    if (!self.identity || !/^sql-(insert|rows)$/.test(o.format) || o.kind !== 'sqlserver' || !o.ref) return ''
     const at = qualify('sqlserver', o.ref)
     return `IF OBJECTPROPERTY(OBJECT_ID(${literal('sqlserver', at)}), 'TableHasIdentity') = 1 SET IDENTITY_INSERT ${at} ${how};\n`
   }

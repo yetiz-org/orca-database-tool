@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
-import { DIALECTS, literal, prettyId } from '../shared/dialects.ts'
+import { DIALECTS, literal, numbered, prettyId } from '../shared/dialects.ts'
 import type { Cell, Column, PageResult, RowChange, TableInfo } from '../shared/types.ts'
 import { call, copyText, uuid } from './api.ts'
+import { FormatPick } from './formats.tsx'
 import { geoDialog, isGeo } from './geo.tsx'
 import { Grid, type Range, summarize } from './grid.tsx'
 import { t } from './i18n.ts'
 import { Btn, Icon, type MenuItem, Spin, confirmBox, mac, mod, openMenu, promptBox } from './kit.tsx'
-import { type Tab, dirty, failed, openConsole, openData, opened, patchTab, resolveDs, sources, toast, useCell } from './store.ts'
-import { exportDialog, importDialog } from './transfer.tsx'
+import { type Tab, failed, keep, openConsole, openData, opened, patchTab, resolveDs, setDirty, sources, toast, useCell } from './store.ts'
+import { exportDialog, exportSelection, importDialog } from './transfer.tsx'
 import { valueDialog } from './value.tsx'
 
 type DataTab = Extract<Tab, { kind: 'data' }>
@@ -18,6 +19,8 @@ interface Edits {
   added: Record<string, Val>[]
 }
 const none = (): Edits => ({ changed: new Map(), deleted: new Set(), added: [] })
+const freeze = (e: Edits) => ({ changed: [...e.changed], deleted: [...e.deleted], added: e.added })
+const thaw = (x: ReturnType<typeof freeze>): Edits => ({ changed: new Map(x.changed), deleted: new Set(x.deleted), added: x.added })
 const count = (e: Edits) => e.added.length + e.deleted.size + [...e.changed.keys()].filter((r) => !e.deleted.has(r)).length
 const REASON: Record<string, () => string> = {
   view: () => t('檢視表不能直接編輯', 'Views cannot be edited here'),
@@ -27,32 +30,42 @@ const REASON: Record<string, () => string> = {
   redis: () => t('請用主控台修改 Redis 資料', 'Use the console to change Redis data')
 }
 
-export function Data({ tab }: { tab: DataTab }) {
+export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> }) {
   useCell(sources)
   const ds = resolveDs(tab),
-    [page, setPage] = useState<PageResult>(),
-    [offset, setOffset] = useState(0),
-    [limit, setLimit] = useState(200),
+    [page, setPage] = useState<PageResult | undefined>(kept['edits'] ? kept['page'] : undefined),
+    [offset, setOffset] = useState<number>(kept['at']?.offset ?? 0),
+    [limit, setLimit] = useState<number>(kept['at']?.limit ?? 200),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(''),
     [total, setTotal] = useState<number | null>()
   const [where, setWhere] = useState(tab.where ?? ''),
     [order, setOrder] = useState(tab.orderBy ?? ''),
-    [edits, setEdits] = useState<Edits>(none),
+    [edits, setEdits] = useState<Edits>(() => (kept['edits'] ? thaw(kept['edits']) : none())),
     [sel, setSel] = useState<Range | null>(null),
     [hidden, setHidden] = useState(new Set<string>()),
     [find, setFind] = useState(''),
     [flip, setFlip] = useState(false),
+    taken: NonNullable<Parameters<typeof Grid>[0]['taken']> = useRef(undefined),
     undo = useRef<Edits[]>([]),
     run = useRef(0)
   /** As of now, for work that ends after the render it began in. */
   const live = useRef({ edits, sel, page, reading: 0, sending: false })
   Object.assign(live.current, { edits, sel, page })
-  const n = count(edits)
+  const n = count(edits),
+    waits = useRef(!!kept['edits'])
   useEffect(() => {
-    if (n) dirty.set(tab.id, t(`有 ${n} 個未送出的變更`, `has ${n} unsaved change(s)`))
-    else dirty.delete(tab.id)
+    setDirty(tab.id, n ? t(`有 ${n} 個未送出的變更`, `has ${n} unsaved change(s)`) : undefined)
   }, [n])
+  // The page goes along: edits name a row by its place in it.
+  useEffect(() => {
+    if (n) keep(tab.id, 'page', page)
+  }, [!!n, page])
+  useEffect(() => {
+    // None left is news too, when there were some.
+    if (n || waits.current) keep(tab.id, 'edits', n ? freeze(edits) : null)
+    waits.current = n > 0
+  }, [edits])
 
   const load = async (o: { offset?: number; limit?: number; where?: string; orderBy?: string; fresh?: boolean; quiet?: boolean } = {}) => {
     if (!ds) return
@@ -103,6 +116,7 @@ export function Data({ tab }: { tab: DataTab }) {
       })
       setOffset(q.offset)
       setLimit(q.limit)
+      keep(tab.id, 'at', { offset: q.offset, limit: q.limit })
       setEdits(none())
       undo.current = []
       if (q.where !== (tab.where ?? '') || q.orderBy !== (tab.orderBy ?? ''))
@@ -114,9 +128,11 @@ export function Data({ tab }: { tab: DataTab }) {
     }
   }
   // A filter is SQL. One that came with a file runs only when asked to, as opening a repository must not query a database its own way.
+  const first = useRef(true)
   const [held, setHeld] = useState(!opened.has(tab.id) && !!(tab.where || tab.orderBy))
   useEffect(() => {
-    if (!held) void load()
+    if (!held && !(first.current && kept['edits'])) void load()
+    first.current = false
   }, [ds?.id, held])
   /** Leaving a page drops its edits, so that is asked first. */
   const go = async (o: Parameters<typeof load>[0]) => {
@@ -239,7 +255,7 @@ export function Data({ tab }: { tab: DataTab }) {
       }, 100)
     }
   }
-  const changes = (): RowChange[] => [
+  const changes = (edits: Edits): RowChange[] => [
     ...[...edits.deleted].map((r): RowChange => ({ type: 'delete', key: keyOf(r) })),
     ...[...edits.changed]
       .filter(([r]) => !edits.deleted.has(r))
@@ -247,8 +263,11 @@ export function Data({ tab }: { tab: DataTab }) {
     ...edits.added.map((values): RowChange => ({ type: 'insert', values }))
   ]
   const submit = async (preview: boolean) => {
-    if (!ds || !n) return
-    const p = { ds: ds.id, ref: tab.ref, changes: changes(), types: Object.fromEntries(cols.map((c) => [c.name, c.type])) }
+    // As of now: the cell being typed in was finished by the same key.
+    const { edits, page } = live.current,
+      n = count(edits)
+    if (!ds || !n || !page || live.current.sending) return
+    const p = { ds: ds.id, ref: tab.ref, changes: changes(edits), types: Object.fromEntries(cols.map((c) => [c.name, c.type])) }
     try {
       if (preview || edits.deleted.size) {
         const sql = await call('data.changes', { ...p, dryRun: true })
@@ -267,12 +286,30 @@ export function Data({ tab }: { tab: DataTab }) {
       setBusy(true)
       live.current.sending = true
       await call('data.changes', p)
-      // They are saved, whatever becomes of the next page.
+      // They are saved, whatever becomes of the next page, and are seen until it is there.
+      setPage({
+        ...page,
+        rows: page.rows.map((r, y) => {
+          const ch = edits.changed.get(y)
+          return ch ? r.map((v, x) => cell(ch[page.columns[x]!.name], v)) : r
+        })
+      })
       live.current.edits = none()
       setEdits(live.current.edits)
       undo.current = []
       live.current.sending = false
-      toast(t(`已送出 ${n} 個變更`, `Submitted ${n} change(s)`))
+      const open =
+        ds.session?.shared &&
+        (
+          await call('session.state', { ds: ds.id, ...(tab.ref.catalog ? { catalog: tab.ref.catalog } : {}), session: tab.id }).catch(
+            () => null
+          )
+        )?.inTx
+      toast(
+        open
+          ? t(`${n} 個變更已寫入目前的交易，在主控台提交後才生效`, `${n} change(s) are in the open transaction; commit it in a console`)
+          : t(`已送出 ${n} 個變更`, `Submitted ${n} change(s)`)
+      )
       setTotal(undefined)
       await load()
     } catch (e) {
@@ -551,6 +588,10 @@ export function Data({ tab }: { tab: DataTab }) {
         )}
         <span class="sp" />
         {busy && <Spin />}
+        <FormatPick
+          canUpdate={!!page?.key.length}
+          onExport={sel && !flip ? () => exportSelection(ds, tab.ref.name, taken, tab.ref, page?.key) : undefined}
+        />
         <Btn icon="flip" title={t('行列互換', 'Transpose')} on={flip} onClick={() => setFlip(!flip)} />
         {hidden.size > 0 && (
           <Btn label={t(`顯示 ${hidden.size} 個隱藏欄位`, `Show ${hidden.size} hidden`)} onClick={() => setHidden(new Set())} />
@@ -709,7 +750,14 @@ export function Data({ tab }: { tab: DataTab }) {
           full={full}
           find={find}
           onOpen={(r, c) => void full(r, c).then((v) => valueDialog(cols[c]!, v, false), failed)}
-          sql={{ kind: ds.kind, ref: tab.ref, key: page.key }}
+          taken={taken}
+          sql={{
+            kind: ds.kind,
+            ref: tab.ref,
+            key: page.key,
+            generated: [...auto],
+            auto: page.table?.columns.filter(numbered).map((c) => c.name) ?? []
+          }}
           rowNumber={(r) => (r >= base ? '+' : String(offset + r + 1))}
           rowClass={(r) => (r >= base ? 'new' : edits.deleted.has(r) ? 'del' : '')}
           cellClass={(r, c) => (r < base && edits.changed.get(r)?.[cols[c]!.name] !== undefined ? 'chg' : '')}

@@ -485,6 +485,19 @@ function text(kind: DbKind, s: string): string {
       : q
 }
 
+/** The least a server can be asked. The others answer each request on its own and keep no connection. */
+export const ping = (kind: DbKind): string | undefined =>
+  kind === 'oracle'
+    ? 'SELECT 1 FROM dual'
+    : kind === 'redis'
+      ? 'PING'
+      : kind === 'mongodb'
+        ? 'db.version()'
+        : isCql(kind)
+          ? 'SELECT now() FROM system.local'
+          : ['sqlite', 'clickhouse', 'dynamodb', 'couchbase'].includes(kind)
+            ? undefined
+            : 'SELECT 1'
 /** One page of a query; `orderBy` is required by some databases for OFFSET, so a neutral one is supplied. */
 export function paginate(kind: DbKind, select: string, orderBy: string, offset: number, limit: number): string {
   const order = orderBy ? ` ORDER BY ${orderBy}` : ''
@@ -506,6 +519,8 @@ export function paginate(kind: DbKind, select: string, orderBy: string, offset: 
 }
 
 /** The type that decides how values are read and written. */
+/** Whether the table numbers the column itself. */
+export const numbered = (c: { auto?: boolean; default?: string | null }): boolean => !!c.auto || /^nextval\(/.test(c.default ?? '')
 export const baseType = (c: { type: string; base?: string }): string => c.base ?? c.type
 export function kindOfType(type: string): ValueKind {
   const t = type.toLowerCase()

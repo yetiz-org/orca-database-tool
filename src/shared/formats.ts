@@ -1,5 +1,5 @@
 import type { Cell, Column, DbKind, ExportFormat, ObjRef, TableInfo } from './types.ts'
-import { isCql, isHex, literal, qualify, quoteId, without } from './dialects.ts'
+import { isCql, isHex, literal, prettyId, qualify, quoteId, without } from './dialects.ts'
 import { changeSql } from './sqlgen.ts'
 
 interface FormatOptions {
@@ -57,6 +57,18 @@ function jsonValue(c: Cell, col: Column): unknown {
   return c
 }
 
+/** For a format that has to see every row before it can write the first. */
+function whole(write: (rows: Cell[][]) => string): RowFormatter {
+  const rows: Cell[][] = []
+  return {
+    start: () => '',
+    row: (r) => {
+      if (rows.push(r) > 200_000) throw new Error('This format holds all rows in memory and takes at most 200,000')
+      return ''
+    },
+    end: () => write(rows)
+  }
+}
 export function createFormatter(o: FormatOptions): RowFormatter {
   const cols = o.columns
   if (o.format === 'csv' || o.format === 'tsv') {
@@ -163,6 +175,50 @@ export function createFormatter(o: FormatOptions): RowFormatter {
       }
     }
   }
+  if (o.format === 'table') {
+    const wide = (x: string) => [...x].reduce((n, ch) => n + (ch > '\u2e7f' ? 2 : 1), 0),
+      pad = (x: string, n: number, right: boolean) => (right ? ' '.repeat(n - wide(x)) + x : x + ' '.repeat(n - wide(x)))
+    return whole((rows) => {
+      const lines = [
+          cols.map((c) => c.name),
+          ...rows.map((r) => r.map((c) => (c === null ? 'NULL' : String(c).replace(/\s*[\r\n]+\s*/g, ' '))))
+        ],
+        n = cols.map((_, i) => lines.reduce((m, l) => Math.max(m, wide(l[i]!)), 0)),
+        line = (l: string[], head = false) =>
+          l
+            .map((x, i) => pad(x, n[i]!, !head && cols[i]!.kind === 'number'))
+            .join(' | ')
+            .trimEnd() + '\n'
+      return (
+        line(lines[0]!, true) +
+        n.map((x) => '-'.repeat(x)).join('-+-') +
+        '\n' +
+        lines
+          .slice(1)
+          .map((l) => line(l))
+          .join('')
+      )
+    })
+  }
+  if (o.format === 'pandas') {
+    const names = uniqueNames(cols),
+      py = (c: Cell, col: Column) => {
+        const v = jsonValue(c, col)
+        return v === null
+          ? 'None'
+          : v === true
+            ? 'True'
+            : v === false
+              ? 'False'
+              : typeof v === 'number'
+                ? String(v)
+                : JSON.stringify(typeof v === 'string' ? v : c)
+      }
+    return whole(
+      (rows) =>
+        `import pandas as pd\n\ndf = pd.DataFrame({\n${cols.map((c, i) => `    ${JSON.stringify(names[i])}: [${rows.map((r) => py(r[i]!, c)).join(', ')}],\n`).join('')}})\n`
+    )
+  }
   const s = o.sql
   if (!s) throw new Error('SQL formats need a target table')
   const types = Object.fromEntries(cols.map((c) => [c.name, c.type])),
@@ -170,6 +226,21 @@ export function createFormatter(o: FormatOptions): RowFormatter {
       s.file && s.kind === 'sqlserver' && typeof c === 'string' && c.includes('$(') && cols[i]!.kind !== 'binary'
         ? noVariable(c)
         : literal(s.kind, c, cols[i]!.type, cols[i]!.kind)
+  if (o.format === 'list') return whole((rows) => rows.flatMap((r) => r.map(value)).join(', ') + '\n')
+  if (o.format === 'sql-where')
+    return whole((rows) =>
+      cols
+        .map((c, i) => {
+          const all = new Set(rows.map((r) => (r[i] === null ? null : value(r[i]!, i)))),
+            l = [...all].filter((x) => x !== null),
+            q = prettyId(s.kind, c.name)
+          return [l.length === 1 ? `${q} = ${l[0]}` : l.length ? `${q} IN (${l.join(', ')})` : '', all.has(null) ? `${q} IS NULL` : '']
+            .filter(Boolean)
+            .join(' OR ')
+        })
+        .map((x, _i, a) => (a.length > 1 ? `(${x})` : x))
+        .join(' AND ')
+    )
   const cql = isCql(s.kind) ? cqlRow(cols, s, value) : undefined
   if (cql?.counters) return { start: () => '', end: () => '', row: cql.row }
   if (o.format === 'sql-update') {
@@ -203,7 +274,7 @@ export function createFormatter(o: FormatOptions): RowFormatter {
     }
   }
   // Couchbase takes one row per VALUES.
-  const batch = s.kind === 'couchbase' ? 1 : (s.batch ?? 100)
+  const batch = s.kind === 'couchbase' || o.format === 'sql-rows' ? 1 : (s.batch ?? 100)
   const head = `INSERT INTO ${qualify(s.kind, s.ref)} (${cols.map((c) => quoteId(s.kind, c.name)).join(', ')})${s.clause ? ` ${s.clause}` : ''} VALUES`
   if (s.kind === 'dynamodb')
     return {
