@@ -843,6 +843,19 @@ textarea.in {
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
+.note.ask {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 6px;
+}
+.note.ask > span {
+  flex: 1 1 150px;
+}
+.odd {
+  margin: 12px 0;
+}
 .note.bad-t {
   background: var(--del);
 }

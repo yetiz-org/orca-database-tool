@@ -134,6 +134,20 @@ const SAID: [RegExp, string][] = [
   [/^Line (\d+): COPY … FROM stdin works here without options only/, '第 $1 行：不支援帶選項的 COPY … FROM stdin'],
   [/^Line (\d+): the rows of COPY do not end/, '第 $1 行：COPY 的資料沒有結尾，檔案可能不完整'],
   [/^Line (\d+): /, '第 $1 行：'],
+  [/^The folder with the connections is not there/, '找不到存放連線的資料夾，可能還沒掛載或還沒同步完'],
+  [/^The folder does not answer/, '資料夾沒有回應'],
+  [/^The folder cannot be read: /, '讀不到這個資料夾：'],
+  [/^The folder cannot be made: /, '無法建立這個資料夾：'],
+  [/^A newer version of the plugin keeps connections in this folder;.*/, '這個資料夾由較新版本的外掛使用，請先更新外掛'],
+  [/^Enter the whole path of the folder.*/, '請輸入完整路徑，或以 ~/ 開頭'],
+  [/^The file (\S+) in the folder with the connections cannot be read/, '讀不懂存放連線的資料夾裡的 $1，請先修好或移除它'],
+  [/^iCloud has not downloaded it yet$/, 'iCloud 還沒下載這個檔案'],
+  [/^Its id cannot name a file$/, '裡面的 id 不能當檔名'],
+  [/database-tool\.json is damaged/, 'database-tool.json 已損毀'],
+  [/There is no connection in it$/, '裡面沒有連線'],
+  [/^This file is no longer there/, '這個檔案已經不在了'],
+  [/^This computer does not have the password of this connection yet;.*/, '這台電腦還沒有這個連線的密碼，請到資料來源設定輸入一次'],
+  [/^This connection was changed on another computer;.*/, '這個連線在另一台電腦上改過了，請先結束這裡的交易'],
   [/^The file is not UTF-8 text/, '檔案不是 UTF-8 文字檔']
 ]
 export const said = (m: string): string => (zh ? SAID.reduce((s, [a, b]) => s.replace(a, b), m) : m)

@@ -29,6 +29,16 @@ export type SslMode = 'disable' | 'prefer' | 'require' | 'verify'
 export interface Project {
   key: string
   name: string
+  /** Host and path of its Git remote, which is the same on every computer; the key is not. */
+  git?: string
+}
+/** A file in the shared folder that is not simply a connection: a second copy, as sync programs make when two computers changed one, or one that cannot be read. */
+export interface OddFile {
+  file: string
+  reason?: string
+  /** Of the connection in it. */ name?: string
+  /** What is different from the connection now, and in the copy; left out when there is no such connection now. */
+  differs?: [field: string, now: string, copy: string][]
 }
 /** Up to 0.2.0 a key began with the host, which Orca does not tell for every workspace. */
 export const bareKey = (key: string): string => key.replace(/^[^|]*\|(?!path:)/, '')

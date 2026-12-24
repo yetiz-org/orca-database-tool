@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'preact/hooks'
 import { type DataSource, type ObjRef, type Project, bareKey } from '../shared/types.ts'
 import { ApiError, call, host, uuid } from './api.ts'
-import { t } from './i18n.ts'
+import { said, t } from './i18n.ts'
 
 /** A value components can watch. */
 export class Cell_<T> {
@@ -64,6 +64,10 @@ export const project = new Cell_<Project | null>(null)
 export const unknown = new Cell_(false)
 /** Every project Orca has open. */
 export const projects = new Cell_<Project[]>([])
+/** The folder connections are kept in besides Orca. */
+export const folder = new Cell_<{ dir: string; trouble: string; odd: number } | null>(null)
+/** Projects of other computers that may be the one in view. */
+export const twins = new Cell_<Project[]>([])
 export const within = (s: DataSource, p: Project): boolean => !!s.projects?.some((x) => x.key === p.key)
 export const here = (s: DataSource): boolean => !s.projects || (project.value ? within(s, project.value) : !unknown.value)
 /** The side panel stays while the project changes. A tab of another project is only out of sight, with its edits. */
@@ -262,6 +266,8 @@ async function readSources(): Promise<void> {
   allSources.set(h.sources)
   projects.set(h.projects)
   unknown.set(h.unknown)
+  folder.set(h.folder && { ...h.folder, trouble: said(h.folder.trouble) })
+  twins.set(h.twins)
   if (was !== now?.key) {
     const d = doc.value
     if (was && d.active) front.set(was, d.active)

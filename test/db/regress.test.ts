@@ -230,7 +230,7 @@ test('statements with passwords stay out of the history, secret options out of p
     ['clickhouse', `select * from mysql('h:1', 'd', 't', 'u', '${w}')`]
   ]
   for (const [kind, sql] of say) {
-    ;(h.service as any).sources = [{ id: 'x', name: 'x', kind }]
+    ;(h.service as any).raw = [{ id: 'x', name: 'x', kind }]
     ;(h.service as any).remember({ at: 1, ds: 'x', dsName: 'x', sql, ms: 1, ok: true })
   }
   ;(h.service as any).remember({ at: 1, ds: 'x', dsName: 'x', sql: 'select passenger from flights', ms: 1, ok: true })
@@ -686,7 +686,7 @@ test('more ways to write a password or to leave read-only are caught', async () 
       ['redis', `EVAL "return redis.call('AUTH', '${w}')" 0`]
     ]
     for (const [kind, sql] of say) {
-      ;(h.service as any).sources = [{ id: 'x', name: 'x', kind }]
+      ;(h.service as any).raw = [{ id: 'x', name: 'x', kind }]
       ;(h.service as any).remember({ at: 1, ds: 'x', dsName: 'x', sql, ms: 1, ok: true })
     }
     assert.ok(!JSON.stringify(await h.m['history.list']()).includes(w))

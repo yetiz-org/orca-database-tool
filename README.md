@@ -49,7 +49,20 @@ A new connection belongs to the current project, and can be given to more. This 
 - Under **Belongs to** on the **Advanced** tab of the settings, tick the projects a connection belongs to, or **All projects**.
 - The context menu can **Move to project** (the current one, and leave the others), **Remove from project** or **Share with all projects**.
 - The explorer lists only the connections of the current project and those shared with all projects. To use one of another project, choose **⋯ → Add from another project…** at the top right.
-- Connections are stored in Orca, never in the project folder, and are not shared with the repo. A project that is removed from Orca and added again may count as a new one; bring its old connections back with **Add from another project…**.
+- Connections are stored in Orca on this computer, or also in a folder you pick (see below); never in the project folder, and they are not shared with the repo. A project that is removed from Orca and added again may count as a new one; bring its old connections back with **Add from another project…**.
+
+### The same connections on several computers
+
+**⋯ → Where connections are kept…**, or the last button above the list in the settings, is one setting for the connections of all projects. It takes the path of a folder that a program such as Syncthing, Dropbox or iCloud Drive keeps in sync. The connections go to `orca-database-tool` inside it. Pick the same folder on the other computers: what is there is loaded, and the connections of that computer are added.
+
+- **What goes there**: settings, groups, order and projects, one file for each connection, as plain text. Hosts, user names, startup SQL and the Git remotes of projects (without their user name and password) are in it. **Passwords, the query history and remembered SSH host keys stay on each computer**, so enter each password once on every one.
+- Pick a folder only you can write to. Whoever can change these files can send a connection, with the password kept here, to another server, and choose the SQL, jar or Java that it starts with.
+- Changes of other computers show up by themselves. If a transaction is open here on a connection that was changed or removed there, that waits until it ends.
+- If two computers change the same connection before the folder is synced, the sync program leaves a second file. The explorer then says so and shows both versions; you choose. Nothing is removed without asking. A file that cannot be read is named too, and its connection stays as it was.
+- While the folder is not there (a drive that is not mounted, for example) or cannot be read within 10 seconds, the connections stay as they were last, but cannot be changed.
+- **Projects** are matched by the Git remote. For one without a remote, the explorer asks once when another computer has a project of the same name. It also asks when several projects here have that remote and none of them has that name.
+- Paths of keys, certificates, SQLite files and jars are used as they are written. `~/…` fits every computer.
+- **Keep in Orca only** goes back to this computer alone; the files stay for the others. The password of a connection that another computer removed stays in the key store of this one.
 
 ### Groups and the page of all connections
 

@@ -3,6 +3,7 @@ import { DIALECTS, ping } from '../shared/dialects.ts'
 import { JDBC_PRESETS } from '../shared/jdbc-presets.ts'
 import { type DataSource, type DbKind, type Secrets, type SslMode } from '../shared/types.ts'
 import { isSecret, keyspacesHost, keyspacesRegion, parseUrl, signIn, toUrl } from '../shared/url.ts'
+import { rebased } from '../shared/rebase.ts'
 import { ApiError, call, copyText, runJob, uuid } from './api.ts'
 import { loseTx } from './groups.tsx'
 import { t } from './i18n.ts'
@@ -301,7 +302,7 @@ export function Form({
   const save = async () => {
     setState({ busy: t('儲存中', 'Saving') })
     try {
-      const p = { source: built(), secrets: sec }
+      const p = { source: built(), secrets: sec, ...(isNew ? {} : { base: base.s }) }
       const r = await call('ds.save', p).catch(async (e: ApiError) => {
         if (e.code !== 'IN_TX') throw e
         return (await loseTx([p.source])) ? call('ds.save', { ...p, force: true }) : undefined
@@ -335,17 +336,21 @@ export function Form({
   const dirty = JSON.stringify([s, opts]) !== JSON.stringify([base.s, base.opts]) || Object.keys(sec).length > 0
   useLayoutEffect(() => void drafts.set(from.id, { name: s.name, dirty, save }))
   useEffect(changed, [s.name, dirty])
-  // Moved in the list meanwhile: what it was before must not be saved over that.
+  // Moved in the list or changed on another computer meanwhile: what it was before must not be saved over that. What was typed here stays.
   useEffect(() => {
-    const move = ({ folder: _, projects: __, ...x }: DataSource): DataSource => ({
-      ...x,
-      ...(from.folder ? { folder: from.folder } : {}),
-      ...(from.projects ? { projects: from.projects } : {})
+    const was = base.s
+    if (isNew || JSON.stringify(from) === JSON.stringify(was)) return
+    setS((x) => {
+      if (JSON.stringify(x) === JSON.stringify(was)) return from
+      const { folder, projects, ...rest } = rebased(x, was, from),
+        // A move in the list is as good as typing it here.
+        at = JSON.stringify([from.folder, from.projects]) === JSON.stringify([was.folder, was.projects]) ? { folder, projects } : from
+      return { ...rest, ...(at.folder ? { folder: at.folder } : {}), ...(at.projects ? { projects: at.projects } : {}) }
     })
-    if (JSON.stringify([from.folder, from.projects]) === JSON.stringify([base.s.folder, base.s.projects])) return
-    setS(move)
-    setBase((b) => ({ ...b, s: move(b.s) }))
-  }, [JSON.stringify([from.folder, from.projects])])
+    if (JSON.stringify(from.options) !== JSON.stringify(was.options))
+      setOpts((o) => optionsText(rebased(parseOptions(o), was.options ?? {}, from.options ?? {})))
+    setBase({ s: from, opts: optionsText(from.options) })
+  }, [JSON.stringify(from)])
   const useUrl = (v: string) => {
     setUrl(v)
     const r = parseUrl(v)

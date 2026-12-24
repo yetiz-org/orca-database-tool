@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { createReadStream, existsSync } from 'node:fs'
 import { cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { isDeepStrictEqual } from 'node:util'
 import { baseType, DIALECTS, isCql, isMy, isPg, kindOfType, literal, numbered, qualify, quoteId } from '../shared/dialects.ts'
@@ -28,6 +28,7 @@ import {
   type HistoryItem,
   type JobState,
   MASK,
+  type OddFile,
   type ObjInfo,
   type ObjRef,
   type PageRequest,
@@ -40,13 +41,16 @@ import {
   type TxMode
 } from '../shared/types.ts'
 import { isSecret, parseUrl, toUrl } from '../shared/url.ts'
+import { rebased } from '../shared/rebase.ts'
 import { type Account, hasAccounts } from '../shared/admin.ts'
 import { accountGrants, listAccounts } from './accounts.ts'
 import { type DataDiff, DataDiffer, type DiffStatus, diffChanges, stillSame } from './datadiff.ts'
 import { DbError, type Connection, type Driver, query, within, tryQuery } from './drivers/base.ts'
 import { downloadJars, missingJars } from './drivers/jdbc.ts'
+import { Projects, gitDir, repoOf } from './projects.ts'
 import { Kept, Results, trimPage } from './results.ts'
 import { Sessions, guard, hasTx, openConnection } from './sessions.ts'
+import { SharedFolder, alone, answered, foldersFrom, isFolder } from './shared-folder.ts'
 import { sshHosts } from './ssh-config.ts'
 import {
   followRows,
@@ -112,7 +116,22 @@ const SECRET_FIELDS = ['password', 'sshPassword', 'sshPassphrase', 'options'] as
 export class Service {
   /** Changes with every worker start, so a panel can tell its sessions are gone. */
   readonly epoch = randomUUID()
-  private sources: DataSource[] = []
+  /** As they are stored. What the rest sees is `sources`. */
+  private raw: DataSource[] = []
+  private projects = new Projects()
+  /** Where they are kept besides Orca, when the person chose to. */
+  private folder: SharedFolder | undefined
+  /** Why it cannot be used now; the connections are then those it had last. */
+  private trouble = ''
+  private odd: OddFile[] = []
+  /** Those changed elsewhere while a transaction is open here. */
+  private late = new Set<string>()
+  private pulling: Promise<void> | undefined
+  /** The Git remotes of projects, by their folder, and the folders to read them from. */
+  private readonly remotes = new Map<string, string | undefined>()
+  private readonly unnamed = new Set<string>()
+  private naming: { since: number; done: Promise<void> } | undefined
+  private retry: NodeJS.Timeout | undefined
   private readonly memory = new Map<string, Secrets>()
   private readonly jobs = new Map<string, Job>()
   private readonly results = new Results()
@@ -151,15 +170,22 @@ export class Service {
   async start(): Promise<void> {
     // Version 0.1.0 kept one project for each source.
     const saved = (await this.host.storage.get('dataSources')) as (DataSource & { project?: Project })[] | null
-    this.sources = (saved ?? []).map(({ project, ...s }) => {
+    this.raw = (saved ?? []).map(({ project, ...s }) => {
       const l = project ? [project] : s.projects
       return l ? { ...s, projects: [...new Map(l.map((p) => [bareKey(p.key), { ...p, key: bareKey(p.key) }])).values()] } : s
     })
+    this.projects = new Projects(((await this.host.storage.get('sameProjects')) as Projects['said'] | null) ?? {})
+    const dir = (await this.host.storage.get('folder')) as string | null
+    this.folder = dir ? new SharedFolder(dir, clean) : undefined
+    if (this.folder) this.folder.trying = false
+    // Not waited for: a drive that does not answer must not keep the window empty.
+    void this.pull()
     this.history = ((await this.host.storage.get('history')) as HistoryItem[] | null) ?? []
     this.announce()
   }
   private last = ''
   private announce(): void {
+    if (this.late.size) void this.pull()
     const s = this.sessions?.stats() ?? { connected: [], transactions: 0 }
     const key = JSON.stringify(s)
     if (key === this.last) return
@@ -170,6 +196,10 @@ export class Service {
     )
     this.host.post('connections', s)
   }
+  /** Those of a folder with the projects as this computer calls them. */
+  private get sources(): DataSource[] {
+    return this.folder ? this.raw.map((s) => this.projects.shown(s)) : this.raw
+  }
   private source(id: string): DataSource {
     const s = this.sources.find((x) => x.id === id)
     if (!s) throw new DbError('This data source no longer exists', { code: 'NO_SOURCE' })
@@ -177,7 +207,16 @@ export class Service {
   }
 
   // ---- data sources ------------------------------------------------------
+  /** What to connect with. */
   private async secretsOf(id: string): Promise<Secrets> {
+    const out = await this.stored(id)
+    if (out.password === undefined && this.folder?.hasPassword(id))
+      throw new DbError('This computer does not have the password of this connection yet; enter it in the data source settings', {
+        code: 'NO_PASSWORD'
+      })
+    return out
+  }
+  private async stored(id: string): Promise<Secrets> {
     const out: Secrets = { ...this.memory.get(id) }
     for (const f of SECRET_FIELDS)
       if (out[f] === undefined) {
@@ -207,19 +246,97 @@ export class Service {
     this.memory.set(id, mem)
     return kept
   }
-  private saveSources(): Promise<void> {
-    this.saving = this.saving.catch(() => {}).then(() => this.host.storage.set('dataSources', this.sources))
-    return this.saving
+  /** What reads or changes the list, one after the other. */
+  private inTurn(f: () => Promise<void>): Promise<void> {
+    return (this.saving = this.saving.catch(() => {}).then(f))
+  }
+  /** Changes the list and keeps it. `f` must leave alone what it does not change: only the rest is written. */
+  private update(f: (l: DataSource[]) => DataSource[], password?: { id: string; has: boolean }): Promise<void> {
+    return this.inTurn(async () => {
+      if (this.folder) await this.take()
+      if (this.trouble) throw new DbError(this.trouble)
+      const before = this.sources,
+        after = f(before),
+        changed = new Map<string, { password?: boolean }>()
+      const raw = after.map((s) => {
+        const was = this.raw.find((x) => x.id === s.id)
+        if (was && before.includes(s)) return was
+        if (this.late.has(s.id))
+          throw new DbError('This connection was changed on another computer; end its transaction here first', { code: 'IN_TX_LATE' })
+        changed.set(s.id, password?.id === s.id ? { password: password.has } : {})
+        return this.folder ? this.projects.stored(s, was?.projects) : s
+      })
+      const gone = this.raw.filter((s) => !raw.some((x) => x.id === s.id)).map((s) => s.id)
+      if (this.folder) await answered(this.folder.write(raw, changed, gone))
+      await this.host.storage.set('dataSources', raw)
+      this.raw = raw
+    })
+  }
+  /** Takes over what other computers changed in the folder. */
+  private pull(): Promise<void> {
+    if (!this.folder) return Promise.resolve()
+    // One that has begun may have missed what this one is for.
+    this.pulling ??= this.inTurn(() => {
+      this.pulling = undefined
+      return this.take()
+    }).catch(() => {})
+    return this.pulling
+  }
+  private async take(): Promise<void> {
+    const folder = this.folder
+    if (!folder) return
+    const was = JSON.stringify([this.trouble, this.odd])
+    clearTimeout(this.retry)
+    let raw = this.raw
+    try {
+      const { sources, odd, lost } = await answered(folder.read())
+      this.trouble = ''
+      this.odd = odd
+      this.late.clear()
+      const now = new Map(sources.map((s) => [s.id, s])),
+        stays = (s: DataSource) => {
+          const next = now.get(s.id)
+          if (lost.has(s.id) && !next) return true
+          // What is under way goes on with what it began with.
+          const busy = (!next || !isDeepStrictEqual(wire(next), wire(s))) && this.sessions.inTx({ ds: s.id })
+          if (busy) this.late.add(s.id)
+          return busy
+        },
+        kept = new Map(this.raw.filter(stays).map((s) => [s.id, s]))
+      raw = [...sources.map((s) => kept.get(s.id) ?? s), ...[...kept.values()].filter((s) => !now.has(s.id))]
+      folder.follow(() => void this.pull())
+    } catch (e: any) {
+      this.trouble = e instanceof DbError ? e.message : `The folder cannot be read: ${e.message}`
+      this.odd = []
+      folder.unfollow()
+      this.retry = setTimeout(() => void this.pull(), 15_000)
+      this.retry.unref()
+    }
+    const before = this.raw
+    if (!isDeepStrictEqual(raw, before)) {
+      this.raw = raw
+      await this.host.storage.set('dataSources', raw)
+      for (const s of before) {
+        const next = raw.find((x) => x.id === s.id)
+        if (!next || !isDeepStrictEqual(wire(next), wire(s))) this.sessions.closeWhere((d) => d === s.id)
+      }
+    } else if (was === JSON.stringify([this.trouble, this.odd])) return
+    this.host.post('sources', {})
   }
 
   readonly methods = {
     /** `workspaceId`: the workspace a window says it shows now; without it, the one Orca has in focus. */
     hello: async ({ workspaceId }: { workspaceId?: string | null } = {}) => {
-      const spaces = await this.host.workspaces().catch(() => []),
+      const spaces = await this.spaces().catch(() => []),
         shown = workspaceId === null ? undefined : spaces.find((x) => (workspaceId ? x.id === workspaceId : x.focused))
+      void this.pull()
       return {
         epoch: this.epoch,
         sources: this.sources,
+        /** The folder they are kept in, and what is the matter there. */
+        folder: this.folder ? { dir: this.folder.dir, trouble: this.trouble, odd: this.odd.length } : null,
+        /** Projects of other computers that may be this one. */
+        twins: this.folder && shown?.project ? this.projects.twins(shown.project, this.raw) : [],
         /** The one the window is looking at, or null when it shows none. */
         project: shown?.project ?? null,
         /** It shows one, but Orca does not tell whose. */
@@ -229,17 +346,22 @@ export class Service {
         ...this.sessions.stats()
       }
     },
-    'ds.save': async (p: { source: DataSource; secrets?: Secrets; force?: boolean }) => {
-      const { source: s, secrets } = hideOptions(clean(p.source), p.secrets, await this.secretsOf(p.source.id)),
-        i = this.sources.findIndex((x) => x.id === s.id)
+    /** `base`: what it was when the changes began; what others changed since then stays, unless it was changed here too. */
+    'ds.save': async (p: { source: DataSource; secrets?: Secrets; force?: boolean; base?: DataSource }) => {
+      const { source: given, secrets } = hideOptions(clean(p.source), p.secrets, await this.stored(p.source.id)),
+        was = this.sources.find((x) => x.id === given.id)
       // A name, a group and the like say nothing about the connection, which then stays.
-      const same = i >= 0 && !Object.keys(secrets).length && isDeepStrictEqual(wire(this.sources[i]!), wire(s))
-      if (!same && !p.force && this.sessions.inTx({ ds: s.id })) throw new DbError('A transaction is still open', { code: 'IN_TX' })
-      const next = [...this.sources]
-      if (i < 0) next.push(s)
-      else next[i] = s
-      this.sources = next
-      await this.saveSources()
+      const same = !!was && !Object.keys(secrets).length && isDeepStrictEqual(wire(was), wire(given))
+      if (!same && !p.force && this.sessions.inTx({ ds: given.id })) throw new DbError('A transaction is still open', { code: 'IN_TX' })
+      let s = given
+      await this.update(
+        (l) => {
+          const now = l.find((x) => x.id === s.id)
+          if (p.base) s = rebased(given, clean(p.base), now ?? this.source(given.id))
+          return now ? l.map((x) => (x === now ? s : x)) : [...l, s]
+        },
+        secrets.password === undefined ? undefined : { id: s.id, has: !!secrets.password }
+      )
       const kept = await this.keepSecrets(s.id, secrets)
       if (!same) this.sessions.closeWhere((d) => d === s.id)
       this.host.post('sources', {})
@@ -247,24 +369,25 @@ export class Service {
     },
     /** The projects a source belongs to, or the databases it lists; none of them means all. */
     'ds.assign': async (p: { id: string; projects?: Project[]; databases?: string[] }) => {
-      const next = { ...this.source(p.id), ...p }
-      if (!next.projects?.length) delete next.projects
-      if (!next.databases?.length) delete next.databases
-      this.sources = this.sources.map((s) => (s.id === p.id ? next : s))
-      await this.saveSources()
+      await this.update((l) => {
+        const next = { ...this.source(p.id), ...p }
+        if (!next.projects?.length) delete next.projects
+        if (!next.databases?.length) delete next.databases
+        return l.map((s) => (s.id === p.id ? next : s))
+      })
       this.host.post('sources', {})
     },
     /** The URL with its password, for someone who asks to copy just that. */
     'ds.url': async (p: { source: DataSource; password?: string }) => {
-      const password = p.password ?? (await this.secretsOf(p.source.id)).password ?? ''
+      const password = p.password ?? (await this.stored(p.source.id)).password ?? ''
       return { url: toUrl(p.source, password), password: !!password }
     },
     'ds.duplicate': async (p: { id: string }) => {
       const from = this.source(p.id),
-        s = { ...structuredClone(from), id: randomUUID(), name: `${from.name} copy` }
-      this.sources = [...this.sources, s]
-      await this.saveSources()
-      await this.keepSecrets(s.id, await this.secretsOf(p.id))
+        s = { ...structuredClone(from), id: randomUUID(), name: `${from.name} copy` },
+        secrets = await this.stored(p.id)
+      await this.update((l) => [...l, s], { id: s.id, has: !!secrets.password || !!this.folder?.hasPassword(p.id) })
+      await this.keepSecrets(s.id, secrets)
       this.host.post('sources', {})
       return s
     },
@@ -275,28 +398,92 @@ export class Service {
       project?: { from?: string; to: Project | null }
       near?: { id: string; after: boolean }
     }) => {
-      const moved = p.ids.map((id) => {
-        const { folder, projects, ...s } = this.source(id),
-          group = p.folder ?? folder,
-          { from, to } = p.project ?? {},
-          l = !p.project ? projects : to ? [...(projects ?? []).filter((x) => x.key !== from && x.key !== to.key), to] : undefined
-        return { ...s, ...(group ? { folder: group } : {}), ...(l?.length ? { projects: l } : {}) }
+      await this.update((l) => {
+        const moved = p.ids.map((id) => {
+          const { folder, projects, ...s } = this.source(id),
+            group = p.folder ?? folder,
+            { from, to } = p.project ?? {},
+            l = !p.project ? projects : to ? [...(projects ?? []).filter((x) => x.key !== from && x.key !== to.key), to] : undefined
+          return { ...s, ...(group ? { folder: group } : {}), ...(l?.length ? { projects: l } : {}) }
+        })
+        const by = new Map(moved.map((s) => [s.id, s])),
+          rest = l.filter((s) => !by.has(s.id)),
+          i = rest.findIndex((s) => s.id === p.near?.id)
+        return i < 0 ? l.map((s) => by.get(s.id) ?? s) : rest.toSpliced(i + (p.near!.after ? 1 : 0), 0, ...moved)
       })
-      const by = new Map(moved.map((s) => [s.id, s]))
-      if (p.near && !by.has(p.near.id)) {
-        const rest = this.sources.filter((s) => !by.has(s.id)),
-          i = rest.findIndex((s) => s.id === p.near!.id)
-        this.sources = i < 0 ? this.sources.map((s) => by.get(s.id) ?? s) : rest.toSpliced(i + (p.near.after ? 1 : 0), 0, ...moved)
-      } else this.sources = this.sources.map((s) => by.get(s.id) ?? s)
-      await this.saveSources()
       this.host.post('sources', {})
     },
     'ds.delete': async (p: { id: string }) => {
+      await this.update((l) => l.filter((x) => x.id !== p.id))
       this.sessions.closeWhere((d) => d === p.id)
-      this.sources = this.sources.filter((x) => x.id !== p.id)
-      await this.saveSources()
       this.memory.delete(p.id)
       for (const f of SECRET_FIELDS) await this.host.secrets.delete(`${p.id}.${f}`).catch(() => {})
+      this.host.post('sources', {})
+    },
+    /** What choosing this folder would do; the folders to go on with from what was typed. */
+    'folder.look': async (p: { dir: string }) => {
+      const folder = new SharedFolder(SharedFolder.at(p.dir), clean)
+      return answered(
+        (async () => {
+          const folders = await foldersFrom(p.dir)
+          if (await folder.exists()) {
+            const ids = new Set((await folder.read()).sources.map((s) => s.id))
+            return { folders, dir: folder.dir, has: ids.size, adds: this.raw.filter((s) => !ids.has(s.id)).length }
+          }
+          return (await isFolder(dirname(folder.dir))) ? { folders, dir: folder.dir, has: 0, adds: this.raw.length } : { folders }
+        })()
+      )
+    },
+    /** Keeps the connections in this folder from now on, together with those that are there; or in Orca only again. */
+    'folder.set': async (p: { dir: string | null }) => {
+      await this.inTurn(async () => {
+        const folder = p.dir === null ? undefined : new SharedFolder(SharedFolder.at(p.dir), clean)
+        if (folder) {
+          await this.spaces(5000).catch(() => {})
+          await answered(folder.create())
+          const { sources } = await answered(folder.read()),
+            added = new Map<string, { password?: boolean }>(),
+            rest: DataSource[] = [],
+            other: DataSource[] = []
+          for (const s of this.raw) {
+            const same = folder.same(s, (x) => this.projects.shown(x))
+            if (same === false) other.push(this.projects.stored(s))
+            if (same !== undefined) continue
+            rest.push(this.projects.stored(this.projects.shown(s), s.projects))
+            added.set(s.id, { password: !!(await this.stored(s.id)).password || !!this.folder?.hasPassword(s.id) })
+          }
+          await answered(folder.write([...sources, ...rest], added, []))
+          for (const s of other) await answered(folder.putBeside(s))
+          await this.host.storage.set('folder', folder.dir)
+        } else {
+          // From here on nobody translates the projects of other computers.
+          const raw = this.sources
+          await this.host.storage.set('dataSources', raw)
+          await this.host.storage.delete('folder')
+          this.raw = raw
+        }
+        this.folder?.unfollow()
+        clearTimeout(this.retry)
+        this.folder = folder
+        if (folder) folder.trying = false
+        this.trouble = ''
+        this.odd = []
+        this.late.clear()
+        await this.take()
+      })
+      this.host.post('sources', {})
+    },
+    'folder.odd': async () => this.odd,
+    /** Ends a conflict with one of the two versions. */
+    'folder.settle': (p: { file: string; use: boolean }) =>
+      this.inTurn(async () => {
+        if (this.folder) await answered(this.folder.settle(p.file, p.use))
+        await this.take()
+      }),
+    /** Whether a project of another computer is `at`, one of this computer. */
+    'project.same': async (p: { key: string; at: string; yes: boolean }) => {
+      this.projects.answer(p.key, p.at, p.yes)
+      await this.host.storage.set('sameProjects', this.projects.said)
       this.host.post('sources', {})
     },
     'ds.test': async (p: { source: DataSource; secrets?: Secrets }) => {
@@ -1323,6 +1510,46 @@ export class Service {
   }
 
   // ---- helpers -----------------------------------------------------------
+  /** The workspaces; with a folder also what names their projects on every computer, if that is known within `patience` ms. */
+  private async spaces(patience = this.folder ? 1000 : 0) {
+    const l = await this.host.workspaces()
+    if (!patience) return l
+    const at = new Map<string, string>()
+    // The one in view first, in case another hangs.
+    for (const w of l.toSorted((a, b) => Number(b.focused) - Number(a.focused)))
+      if (w.local && w.project && !at.has(w.project.key)) at.set(w.project.key, w.path)
+    if (at.size) {
+      const paths = [...at.values()],
+        { since, done } = this.nameProjects(paths)
+      if (paths.some((p) => !this.remotes.has(p))) await within(done, since + patience - Date.now())
+    }
+    const all = l.map((w) => {
+      const git = w.project && this.remotes.get(at.get(w.project.key) ?? '')
+      return git ? { ...w, project: { ...w.project!, git } } : w
+    })
+    this.projects.see(all.flatMap((w) => w.project ?? []))
+    return all
+  }
+  /** Reads the remotes of these folders anew, one after the other: a project on a drive that hangs must not hold up the list. */
+  private nameProjects(paths: string[]): { since: number; done: Promise<void> } {
+    for (const p of paths) this.unnamed.add(p)
+    this.naming ??= {
+      since: Date.now(),
+      done: (async () => {
+        let news = false
+        for (const p of this.unnamed) {
+          this.unnamed.delete(p)
+          const was = this.remotes.get(p),
+            git = await alone(p, true, () => repoOf(p)).catch(() => was)
+          news ||= git !== was
+          this.remotes.set(p, git)
+        }
+        this.naming = undefined
+        if (news) this.host.post('sources', {})
+      })()
+    }
+    return this.naming
+  }
   private async focused() {
     const w = (await this.host.workspaces()).find((x) => x.focused)
     return w && { ...w, local: w.local && existsSync(w.path) }
@@ -1384,7 +1611,7 @@ export class Service {
   }
   /** Connects with settings that may not be saved yet, for one question. */
   private async probe<T>(p: { source: DataSource; secrets?: Secrets }, ask: (c: Connection, d: Driver) => Promise<T>): Promise<T> {
-    const old = await this.secretsOf(p.source.id),
+    const old = await this.stored(p.source.id),
       { source: s, secrets } = hideOptions(clean(p.source), p.secrets, old),
       given = Object.fromEntries(Object.entries(secrets).filter(([, v]) => v !== undefined))
     const { conn, driver, release } = await openConnection(s, { ...old, ...given }, undefined, this.sessions.tunnels)
@@ -2028,6 +2255,10 @@ export class Service {
     await within(Promise.all(running.map((j) => j.ended)), 2000)
     await within(Promise.all([...this.imports.keys()].map((id) => this.endImport(id, false))), 2000)
     await this.sessions.closeAll()
+    await within(this.saving, 2000)
+    this.folder?.unfollow()
+    this.folder = undefined
+    clearTimeout(this.retry)
     await this.files.dispose()
   }
 }
@@ -2144,13 +2375,7 @@ const WORKBENCH = '.orca/database-tool'
 const untitled = async (root: string) => (await readdir(root).catch(() => [])).some((x) => /^untitled.*\.orcadb$/.test(x))
 /** Orca puts what + makes at the root of the workspace. Git's own list on this computer keeps it out of the changes. */
 async function ignoreUntitled(root: string): Promise<void> {
-  let git = join(root, '.git')
-  if ((await stat(git)).isFile()) {
-    // A worktree: the list is with the repository it belongs to.
-    git = resolve(root, (await readFile(git, 'utf8')).replace(/^gitdir:\s*/, '').trim())
-    if (existsSync(join(git, 'commondir'))) git = resolve(git, (await readFile(join(git, 'commondir'), 'utf8')).trim())
-  }
-  const file = join(git, 'info/exclude'),
+  const file = join(await gitDir(root), 'info/exclude'),
     line = '/untitled*.orcadb',
     text = existsSync(file) ? await readFile(file, 'utf8') : ''
   if (text.split(/\r?\n/).includes(line)) return
@@ -2208,7 +2433,7 @@ function clean(s: DataSource): DataSource {
       session: session && Object.values(session).some((x) => x !== undefined && x !== '' && x !== false) ? session : undefined,
       color,
       folder: folder?.trim() || undefined,
-      projects: projects?.length ? projects.map(({ key, name }) => ({ key, name })) : undefined,
+      projects: projects?.length ? projects.map(({ key, name, git }) => ({ key, name, git })) : undefined,
       databases: databases?.length ? databases : undefined,
       readOnly
     })

@@ -27,6 +27,7 @@ import {
   useCell,
   within
 } from './store.ts'
+import { FolderNotes, folderDialog } from './folder.tsx'
 import { runSql, tableDialog } from './structure.tsx'
 import { findDialog } from './find.tsx'
 import { usagesDialog } from './tools.tsx'
@@ -1076,6 +1077,7 @@ export function Explorer() {
     { label: t('尋找物件…', 'Find object…'), icon: 'search', key: `${mod}⇧O`, disabled: !pickedDs, run: seek },
     { label: t('從 .env 匯入…', 'Import from .env…'), icon: 'up', run: () => detectDialog() },
     ...(others ? [{ label: t('加入其他專案的連線…', 'Add from another project…'), icon: 'schema', run: () => othersDialog() }] : []),
+    { label: t('連線存放位置…', 'Where connections are kept…'), icon: 'save', run: () => folderDialog() },
     {
       label: t('比較結構', 'Compare structure'),
       icon: 'diff',
@@ -1134,6 +1136,7 @@ export function Explorer() {
         )}
         <Btn icon="more" title={t('更多', 'More')} onClick={(e) => openMenu(e, tools, e.currentTarget)} />
       </div>
+      <FolderNotes />
       {at && (
         <button
           type="button"

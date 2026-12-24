@@ -2,6 +2,7 @@ import { useEffect, useReducer, useRef, useState } from 'preact/hooks'
 import { DIALECTS } from '../shared/dialects.ts'
 import type { DataSource, Project } from '../shared/types.ts'
 import { call, uuid } from './api.ts'
+import { folderDialog } from './folder.tsx'
 import {
   type Row,
   allLive,
@@ -258,6 +259,8 @@ function Manager({
                   else void removeSources(picked.flatMap((i) => i.ds ?? [])).catch(failed)
                 }}
               />
+              <span class="sp" />
+              <Btn icon="save" title={t('連線存放位置…', 'Where connections are kept…')} onClick={() => void folderDialog()} />
             </div>
             <div class="filter">
               <label>
