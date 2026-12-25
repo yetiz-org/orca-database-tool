@@ -261,27 +261,10 @@ export function Form({
     } as Partial<DataSource>
   }
   const link = url || (isNew ? '' : toUrl(built()))
-  const copy = async (secret: boolean) => {
-    try {
-      const r = secret
-        ? await call('ds.url', { source: built(), ...(sec.password !== undefined ? { password: sec.password } : {}) })
-        : { url: toUrl(built()), password: false }
-      if (!r.url) {
-        toast(t('請先填主機', 'Enter the host first'), 'warn')
-        return
-      }
-      if (copyText(r.url))
-        toast(
-          !secret
-            ? t('已複製，不含密碼', 'Copied, without the password')
-            : r.password
-              ? t('已複製，內含密碼，請留意貼到哪裡', 'Copied with the password; mind where you paste it')
-              : t('已複製，但沒有儲存密碼', 'Copied, but no password is saved'),
-          secret && !r.password ? 'warn' : 'info'
-        )
-    } catch (e) {
-      failed(e)
-    }
+  const copy = () => {
+    const u = toUrl(built())
+    if (!u) toast(t('請先填主機', 'Enter the host first'), 'warn')
+    else if (copyText(u)) toast(t('已複製，不含密碼', 'Copied, without the password'))
   }
   const failure = (e: unknown) =>
     setState({ error: (e as Error).message, ...((e as ApiError).code ? { code: (e as ApiError).code! } : {}) })
@@ -460,15 +443,7 @@ export function Form({
                 />
                 {!isNew && (
                   <>
-                    <Btn kind="line" icon="copy" label={t('複製', 'Copy')} onClick={() => copy(false)} />
-                    {s.kind !== 'sqlite' && s.kind !== 'jdbc' && (
-                      <Btn
-                        kind="line"
-                        label={t('含密碼', 'With password')}
-                        title={t('複製含密碼的連線網址', 'Copy the URL with its password')}
-                        onClick={() => copy(true)}
-                      />
-                    )}
+                    <Btn kind="line" icon="copy" label={t('複製', 'Copy')} onClick={copy} />
                     {(ssh.enabled || ssl.ca || ssl.cert) && (
                       <Hint text={t('網址不含 SSH 與憑證檔的設定', 'The URL leaves out SSH and certificate files')} />
                     )}

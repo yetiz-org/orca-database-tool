@@ -139,7 +139,7 @@ Under **Also copy**, tick what goes along:
 
 ### Copy a connection URL
 
-The settings of a saved connection start with its URL, which follows the fields as you edit them. **Copy** leaves the password out; **With password** includes it (not offered for SQLite and JDBC). **Copy URL** in the explorer's context menu does the same as **Copy**. The URL does not include SSH settings, certificate files, or secret options such as a session token. Pasting another URL into the field updates the settings.
+The settings of a saved connection start with its URL, which follows the fields as you edit them. **Copy**, and **Copy URL** in the explorer's context menu, leave out the password, SSH settings, certificate files, and secret options such as a session token. A saved password cannot be shown or copied, only replaced. Pasting another URL into the field updates the settings.
 
 ### Connect through SSH
 

@@ -154,14 +154,25 @@ test('copy between databases', async () => {
 test('passwords: encrypted store, memory only without one, never in plain storage', async () => {
   for (const secrets of [true, false]) {
     const h = await start({ secrets }),
-      r = await h.m['ds.save']({ source: { id: 'a', name: 'x', ...pg }, secrets: { password: PW } })
+      r = await h.m['ds.save']({
+        source: { id: 'a', name: 'x', ...pg, options: { api_key: 'k3y', properties: 'AWS_SESSION_TOKEN:t0k' } },
+        secrets: { password: PW }
+      })
     assert.equal(r.kept, secrets)
+    const shown = JSON.stringify([r, await h.m.hello(), await h.m['ds.duplicate']({ id: 'a' }), h.host.posts])
+    for (const secret of [PW, 'k3y', 't0k']) assert.ok(!shown.includes(secret), 'what is kept never comes back')
+    await h.m['ds.delete']({ id: (await h.m.hello()).sources[1]!.id })
+    // Saved again as the page has it, they are still there.
+    await h.m['ds.save']({ source: r.source })
+    if (secrets) assert.match(h.host.secretData.get('a.options')!, /k3y.*t0k/)
     assert.ok(!JSON.stringify([...h.host.data]).includes(PW))
     assert.ok((await h.m['tree.schemas']({ ds: 'a' })).length)
-    await assert.rejects(
-      h.m['ds.save']({ source: { id: 'b', name: 'x', kind: 'jdbc', jdbc: { url: `jdbc:h2:x;PASSWORD=${PW}` } } }),
-      /password field/
-    )
+    for (const x of ['PASSWORD', 'passcode', 'credential'])
+      await assert.rejects(
+        h.m['ds.save']({ source: { id: 'b', name: 'x', kind: 'jdbc', jdbc: { url: `jdbc:h2:x;${x}=${PW}` } } }),
+        /password field/
+      )
+    await h.m['ds.save']({ source: { id: 'b', name: 'x', kind: 'jdbc', jdbc: { url: 'jdbc:h2:x;useCredentials=true' } } })
     await h.m['ds.delete']({ id: 'a' })
     assert.equal(h.host.secretData.size, 0)
     await h.service.stop()
@@ -328,9 +339,6 @@ test('sources belong to projects', async () => {
       { ...old, projects: [a] },
       { ...old, id: 'all' }
     ])
-    const pg = { id: s.id, name: 'x', kind: 'postgres' as const, host: 'h', port: 1, user: 'u' }
-    assert.deepEqual(await h.m['ds.url']({ source: pg }), { url: 'postgresql://u:pw@h:1', password: true })
-    assert.deepEqual(await h.m['ds.url']({ source: pg, password: '' }), { url: 'postgresql://u@h:1', password: false })
   } finally {
     await h.service.stop()
   }

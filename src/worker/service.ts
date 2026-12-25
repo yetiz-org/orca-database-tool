@@ -40,7 +40,7 @@ import {
   type TableInfo,
   type TxMode
 } from '../shared/types.ts'
-import { isSecret, parseUrl, toUrl } from '../shared/url.ts'
+import { isSecret, parseUrl } from '../shared/url.ts'
 import { rebased } from '../shared/rebase.ts'
 import { type Account, hasAccounts } from '../shared/admin.ts'
 import { NOWHERE, baseId, idAt, onLoopback, placeIn } from '../shared/places.ts'
@@ -616,11 +616,6 @@ export class Service {
         return l.map((s) => (s.id === next.id ? next : s))
       })
       this.host.post('sources', {})
-    },
-    /** The URL with its password, for someone who asks to copy just that. */
-    'ds.url': async (p: { source: DataSource; password?: string }) => {
-      const password = p.password ?? (await this.stored(p.source)).password ?? ''
-      return { url: toUrl(p.source, password), password: !!password }
     },
     'ds.duplicate': async (p: { id: string }) => {
       const from = this.source(baseId(p.id)),
@@ -2736,7 +2731,9 @@ function clean(s: DataSource): DataSource {
   if (!name?.trim()) throw new DbError('Enter a name')
   if (
     jdbc?.url &&
-    (/(pass|passwd|password|passphrase|pwd|token|secret|private_?key|access_?key|api_?key)\s*=\s*[^;&\s]+/i.test(jdbc.url) ||
+    (/(pass|passwd|password|passphrase|passcode|credentials?|pwd|token|secret|private_?key|access_?key|api_?key)\s*=\s*(?!(true|false)\b)[^;&\s]+/i.test(
+      jdbc.url
+    ) ||
       /\/\/[^/@?;]*:[^/@?;]+@|:[^/@:?;]+\/[^/@?;]+@/.test(jdbc.url))
   )
     throw new DbError('Put the password in the password field, not in the URL')

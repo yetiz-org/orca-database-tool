@@ -101,7 +101,6 @@ test('one list on every machine, and each goes out from its own', async () => {
   assert.equal(a.forwards.at(-1), 'localhost:5432')
   await assert.rejects(m['tree.schemas']({ ds: 'loc@B' }), code('NO_PASSWORD'))
   assert.equal(host.secretData.get('loc.password'), 'of this computer')
-  assert.equal((await m['ds.url']({ source: pg('loc@B') })).password, false)
   // An empty one says that the server there asks for none.
   await m['ds.save']({ source: pg('loc@B', { projects: [{ key: 'p', name: 'shop' }] }), secrets: { password: '' } })
   await assert.rejects(m['tree.schemas']({ ds: 'loc@B' }), /SSH host cannot reach/)

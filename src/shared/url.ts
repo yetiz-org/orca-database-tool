@@ -1,5 +1,5 @@
 import { isMy, isPg } from './dialects.ts'
-import type { DataSource, DbKind } from './types.ts'
+import { type DataSource, type DbKind, MASK } from './types.ts'
 
 const SCHEMES: Record<string, DbKind> = {
   postgres: 'postgres',
@@ -27,9 +27,13 @@ const SCHEMES: Record<string, DbKind> = {
   couchbase: 'couchbase'
 }
 
-/** Options that are secrets by their name: kept apart from the source, and in no URL. */
+/** Options that are secrets by their name, or for the session token MongoDB takes within another option: kept apart from the source, and in no URL. */
 export const isSecret = (option: string, value: string): boolean =>
-  !!value && /pass|pwd|secret|token|credential|private_?key|api_?key/i.test(option) && !/^(true|false)$/i.test(value)
+  value === MASK ||
+  /\bAWS_SESSION_TOKEN:/i.test(value) ||
+  (!!value &&
+    /pass|pwd|secret|token|credential|private[-_]?key|api[-_]?key|access[-_]?key(?![-_]?id)/i.test(option) &&
+    !/^(true|false)$/i.test(value))
 
 /** A DynamoDB source saved without a user name means the AWS settings of this computer. */
 export const signIn = (s: DataSource): NonNullable<DataSource['aws']> =>
@@ -166,8 +170,8 @@ export function parseUrl(input: string): { source: Partial<DataSource> & { kind:
   }
 }
 
-/** The other way round: a URL that parseUrl reads back into the same source. Empty when the source has nothing to say yet. Tunnels, certificate files and options that are secrets have no place in it. */
-export function toUrl(s: DataSource, password = ''): string {
+/** The other way round: a URL that parseUrl reads back into the same source. Empty when the source has nothing to say yet. The password, options that are secrets, tunnels and certificate files have no place in it. */
+export function toUrl(s: DataSource): string {
   if (s.kind === 'jdbc') return s.jdbc?.url ?? ''
   if (s.kind === 'sqlite')
     return s.file ? `sqlite:${s.file.startsWith('/') ? '//' : ''}${encodeURI(s.file).replace(/[?#]/g, encodeURIComponent)}` : ''
@@ -178,8 +182,7 @@ export function toUrl(s: DataSource, password = ''): string {
   for (const [k, v] of Object.entries(s.options ?? {})) if (v && !isSecret(k, v) && !(srv && k === 'srv')) q.set(k, v)
   const aws = s.kind === 'keyspaces' || s.kind === 'dynamodb' ? signIn(s) : undefined
   if (aws?.auth === 'profile' && aws.profile) q.set('profile', aws.profile)
-  const who =
-      aws?.auth === 'profile' ? '' : s.user ? `${e(s.user)}${password ? `:${e(password)}` : ''}@` : password ? `:${e(password)}@` : '',
+  const who = aws?.auth === 'profile' || !s.user ? '' : `${e(s.user)}@`,
     end = () => (q.size ? `?${[...q].map(([k, v]) => `${e(k)}=${e(v)}`).join('&')}` : '')
   if (s.kind === 'dynamodb') return `dynamodb://${who}${s.database || 'us-east-1'}${end()}`
   if (!s.host) return ''
