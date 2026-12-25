@@ -151,6 +151,12 @@ const SAID: [RegExp, string][] = [
   [/^This file is no longer there/, '這個檔案已經不在了'],
   [/^This computer does not have the password of this connection yet;.*/, '這台電腦還沒有這個連線的密碼，請到資料來源設定輸入一次'],
   [/^This workspace is on another machine; choose in the explorer.*/, '這個工作區在另一台主機，請先在總管選擇要經由哪台主機連線'],
+  [/^The orca command gave no answer/, 'orca 指令沒有回應'],
+  [/^Several machines are called (.+): (.+)$/, '有好幾台主機都叫 $1：$2'],
+  [/^(.+) does not answer Orca$/, 'Orca 目前連不到 $1'],
+  [/^SSH (\S+): Unable to exec$/, 'SSH 主機 $1 不能執行指令，無法確認是哪一台'],
+  [/^SSH (\S+): no answer$/, 'SSH 主機 $1 沒有回應'],
+  [/^SSH (\S+) leads to (.+), not to (.+)$/, 'SSH 主機 $1 連到的是 $2，不是 $3'],
   [/^The SSH host (.+) is no longer in ~\/\.ssh\/config/, 'SSH 主機 $1 已經不在 ~/.ssh/config 裡'],
   [
     /From another machine only one server can be reached with JDBC, and not (\S+)/,

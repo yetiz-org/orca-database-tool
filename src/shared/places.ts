@@ -14,19 +14,20 @@ export function onLoopback(s: DataSource): boolean {
     s.kind === 'jdbc'
       ? (/(?:\/\/|@|:)(?:[^/@:;?]*@)?(\[[0-9a-f:.]+\]|[\w.-]+):\d{2,5}(?=[/;?:,&]|$)/i.exec(s.jdbc?.url ?? '')?.[1] ?? '')
       : s.host
-  return (host || 'localhost').split(',').some((given) => {
-    const x = given
-      .trim()
-      .replace(/^\[(.*)\](:\d+)?$|^([^:]*):\d+$/, '$1$3')
-      .replace(/%.*$|\.$/, '')
-      .toLowerCase()
-    if (/^((.+\.)?localhost|localhost\d?(\.localdomain\d?)?|ip6-(localhost|loopback))$/.test(x)) return true
-    try {
-      // Knows every way to write an address: 2130706433, 0x7f.1 and 0177.0.0.1 are 127.0.0.1, too.
-      const { hostname } = new URL(`http://${x.includes(':') ? `[${x}]` : x}`)
-      return /^(127\.|0\.0\.0\.0$|\[::1?\]|\[::(ffff:)?(7f[\da-f]{2}:[\da-f]+|0:0)\])/.test(hostname)
-    } catch {
-      return false
-    }
-  })
+  return (host || 'localhost').split(',').some(isLoopback)
+}
+export function isLoopback(host: string): boolean {
+  const x = host
+    .trim()
+    .replace(/^\[(.*)\](:\d+)?$|^([^:]*):\d+$/, '$1$3')
+    .replace(/%.*$|\.$/, '')
+    .toLowerCase()
+  if (/^((.+\.)?localhost|localhost\d?(\.localdomain\d?)?|ip6-(localhost|loopback))$/.test(x)) return true
+  try {
+    // Knows every way to write an address: 2130706433, 0x7f.1 and 0177.0.0.1 are 127.0.0.1, too.
+    const { hostname } = new URL(`http://${x.includes(':') ? `[${x}]` : x}`)
+    return /^(127\.|0\.0\.0\.0$|\[::1?\]|\[::(ffff:)?(7f[\da-f]{2}:[\da-f]+|0:0)\])/.test(hostname)
+  } catch {
+    return false
+  }
 }

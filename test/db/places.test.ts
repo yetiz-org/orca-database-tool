@@ -5,6 +5,8 @@ import net from 'node:net'
 import { join } from 'node:path'
 import { afterEach, test } from 'node:test'
 import type { DataSource } from '../../src/shared/types.ts'
+import type { Machine } from '../../src/worker/machine.ts'
+import type { Host } from '../../src/worker/service.ts'
 import { carried } from '../../src/worker/tunnel.ts'
 import { type Harness, start } from '../host.ts'
 import { PW, at } from './env.ts'
@@ -23,7 +25,7 @@ const open: Harness[] = [],
   }),
   ref = { schema: 'public', name: 't', kind: 'table' as const }
 /** An Orca with one project here, on machine A and on machine B, and which of them is in view. */
-async function orca() {
+async function orca(machineOf?: Host['machineOf']) {
   const spaces = ['', 'A', 'B'].map((place) => ({
       id: `w${place}`,
       path: '/nowhere/shop',
@@ -33,7 +35,7 @@ async function orca() {
       place,
       project: { key: `p${place}`, name: 'shop' }
     })),
-    h = await start({ workspaces: spaces })
+    h = await start({ workspaces: spaces, ...(machineOf ? { machineOf } : {}) })
   open.push(h)
   return {
     ...h,
@@ -63,7 +65,7 @@ test('one list on every machine, and each goes out from its own', async () => {
   assert.deepEqual(
     views.map((h) => [h.at, h.project!.key, h.sources.map((s) => [s.id, s.projects![0]!.key])]),
     ['', 'A', 'B'].map((p) => [
-      { place: p, by: p ? null : '' },
+      p ? { place: p, by: null, finding: true } : { place: p, by: '' },
       'p',
       [
         [p ? `loc@${p}` : 'loc', 'p'],
@@ -439,4 +441,124 @@ test('all in a group have its color', async () => {
   )
   await m['ds.move']({ ids: ['c', 'd'], folder: 'PRD', color: '' })
   assert.deepEqual((await colors())['c'], ['PRD', undefined])
+})
+test('the machine Orca shows is found without asking', async () => {
+  const k = key('id_ed25519'),
+    named = await server({ key: k, name: 'alpha', map: { 'localhost:5432': db } }),
+    wrong = await server({ key: k, name: 'other' }),
+    right = await server({ key: k, name: 'alpha.local', map: { 'localhost:5432': db } }),
+    entry = (n: string, port: number) => `Host ${n}\n  HostName 127.0.0.1\n  Port ${port}\n`,
+    projects = [{ key: 'p', name: 'shop' }],
+    machines: Record<string, Machine | undefined> = {}
+  let asked = 0
+  const { m, host, see } = await orca(async (place) => {
+    asked++
+    return machines[place]
+  })
+  // Named as in the config.
+  config(`Host Alpha\n  HostName 127.0.0.1\n  Port ${named.port}\n`)
+  machines['A'] = { id: 'srv', name: 'alpha', self: 'alpha' }
+  assert.deepEqual((await see('A')).at, { place: 'A', by: null, finding: true })
+  await m['ds.save']({ source: pg('s@A', { projects }), secrets: { password: PW } })
+  assert.deepEqual(named.forwards, [])
+  assert.deepEqual((await see('A')).at, { place: 'A', by: 'Alpha', machine: 'alpha' })
+  assert.ok((await m['tree.schemas']({ ds: 's@A' })).length)
+  assert.deepEqual([...host.secretData.keys()], ['s@Alpha.password'])
+  // Known only by an address, which several share: the one that says it is the machine.
+  config(entry('beta', wrong.port) + entry('x', wrong.port) + entry('y', right.port))
+  machines['B'] = { id: 'srv2', name: 'beta', address: '127.0.0.1', self: 'alpha', platform: 'darwin' }
+  assert.equal((await see('B')).at.by, null)
+  await m['ds.save']({ source: pg('s@B', { projects }), secrets: { password: PW } })
+  assert.ok((await m['tree.schemas']({ ds: 's@B' })).length)
+  assert.deepEqual((await see('B')).at, { place: 'B', by: 'y', machine: 'beta' })
+  assert.deepEqual([wrong.forwards, right.forwards], [[], ['localhost:5432']])
+  assert.ok(host.secretData.has('s@y.password'))
+  // What somebody chooses comes first, for all of that machine, until it is left to the plugin again.
+  await m['route.set']({ place: 'B', alias: 'x' })
+  assert.deepEqual((await see('B')).at, { place: 'B', by: 'x' })
+  assert.deepEqual((host.data.get('routes') as any).places, { srv2: 'x' })
+  const n = right.tries.length
+  await assert.rejects(m['tree.schemas']({ ds: 's@B' }), /SSH host cannot reach|asks for a password/)
+  await m['route.set']({ place: 'B', alias: 'y' })
+  assert.ok((await m['tree.schemas']({ ds: 's@B' })).length)
+  const back = m['route.set']({ place: 'B', alias: null })
+  for (let i = 0; i < 5; i++) await null
+  assert.ok(!(await m.hello()).connected.includes('s@B'), 'nothing stays open on the way it had')
+  await back
+  assert.deepEqual((await see('B')).at, { place: 'B', by: 'y', machine: 'beta' })
+  assert.equal(right.tries.length, n + 2, 'only for the schemas: what was proven once is not tried again')
+  // Another project there has the same machine.
+  await m['route.set']({ place: 'B', alias: 'x' })
+  machines['C'] = machines['B']
+  await assert.rejects(m['tree.schemas']({ ds: 's@C' }), /SSH host cannot reach|asks for a password/)
+  assert.equal((await m.hello({ workspaceId: null, place: 'C' })).at.by, 'x')
+  await m['route.set']({ place: 'C', alias: '' })
+  assert.equal((await see('B')).at.by, '')
+  assert.ok(asked < 8)
+})
+test('a machine that cannot be proven is asked for, with the reason', async () => {
+  const k = key('id_rsa'),
+    mute = await server({ key: k }),
+    other = await server({ key: k, name: 'gamma' })
+  config(
+    `Host x\n  HostName 127.0.0.1\n  Port ${mute.port}\n  IdentityFile ~/.ssh/id_rsa\nHost y\n  HostName 127.0.0.1\n  Port ${other.port}\n  IdentityFile ~/.ssh/id_rsa\n`
+  )
+  const { m, see } = await orca(async (place) => ({
+    id: 'srv',
+    name: 'alpha',
+    self: 'alpha',
+    address: '127.0.0.1',
+    ...(place === 'B' ? { here: true } : {})
+  }))
+  await m['ds.save']({ source: pg('s', { projects: [{ key: 'p', name: 'shop' }] }), secrets: { password: PW } })
+  await assert.rejects(m['tree.schemas']({ ds: 's@A' }), code('NO_ROUTE'))
+  const { at } = await see('A')
+  assert.deepEqual([at.by, at.machine, at.address, at.other, at.finding], [null, 'alpha', '127.0.0.1', undefined, undefined])
+  assert.equal(at.why!.length, 3)
+  assert.match(at.why!.join('\n'), /^.*\nSSH y leads to gamma, not to alpha\nSSH 127\.0\.0\.1:22: /)
+  assert.deepEqual([mute.forwards, other.forwards], [[], []])
+  await see('B')
+  await m['ds.test']({ source: pg('s@B', { ...db }), secrets: { password: PW } })
+  assert.deepEqual((await see('B')).at, { place: 'B', by: '', machine: 'alpha' }, 'a server on this computer is this computer')
+  const silent = await orca(async () => Promise.reject(new Error('no orca')))
+  await silent.m['ds.save']({ source: pg('s@A') })
+  assert.deepEqual((await silent.see('A')).at, { place: 'A', by: null, why: ['no orca'] })
+})
+test('of several machines with one name none is taken, and one that never stops talking neither', async () => {
+  const k = key('id_ecdsa'),
+    one = await server({ key: k, name: 'alpha' }),
+    two = await server({ key: k, name: 'alpha.local' }),
+    loud = await server({ key: k, name: 'x'.repeat(100_000) }),
+    entry = (n: string, port: number) => `Host ${n}\n  HostName 127.0.0.1\n  Port ${port}\n  IdentityFile ~/.ssh/id_ecdsa\n`
+  config(entry('one', one.port) + entry('two', two.port))
+  let answers = false
+  const { m, host, see } = await orca(async (place) =>
+    place === 'A' || answers ? { id: place, name: 'srv', self: 'alpha', address: '127.0.0.1' } : undefined
+  )
+  await m['ds.save']({ source: pg('s') })
+  await assert.rejects(m['tree.schemas']({ ds: 's@A' }), code('NO_ROUTE'))
+  const { at } = await see('A')
+  assert.deepEqual([at.by, at.other, at.why], [null, true, ['Several machines are called alpha: one, two']])
+  assert.equal(Object.keys(host.data.get('sshHosts') as object).filter((x) => !x.endsWith(':22')).length, 2, 'each key is remembered')
+  // Orca did not know it yet: that is asked again when something connects.
+  await assert.rejects(m['tree.schemas']({ ds: 's@B' }), code('NO_ROUTE'))
+  answers = true
+  config(entry('one', one.port) + entry('same', one.port) + entry('loud', loud.port))
+  await new Promise((ok) => setTimeout(ok, 3100))
+  await assert.rejects(m['tree.schemas']({ ds: 's@B' }), /SSH host cannot reach|asks for a password/)
+  assert.equal((await see('B')).at.by, 'one', 'two entries for one machine are no question')
+  config(entry('loud', loud.port))
+  await assert.rejects(m['tree.schemas']({ ds: 's@A' }), code('NO_ROUTE'))
+  assert.match((await see('A')).at.why!.join(), /^SSH loud leads to x{100}, not to alpha,/)
+})
+test('a choice that cannot be kept does not count', async () => {
+  const { m, host, see } = await orca()
+  await m['route.set']({ place: 'A', alias: 'x' })
+  const { set } = host.storage
+  host.storage.set = async () => Promise.reject(new Error('disk full'))
+  await assert.rejects(m['route.set']({ place: 'A', alias: 'y' }), /disk full/)
+  assert.equal((await see('A')).at.by, 'x')
+  host.storage.set = set
+  await m['route.set']({ place: 'A', alias: 'y' })
+  assert.equal((await see('A')).at.by, 'y')
 })

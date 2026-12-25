@@ -2,7 +2,7 @@ import { useEffect, useState } from 'preact/hooks'
 import type { Secrets } from '../shared/types.ts'
 import { NOWHERE, idAt } from '../shared/places.ts'
 import { ApiError, call } from './api.ts'
-import { t } from './i18n.ts'
+import { said, t } from './i18n.ts'
 import { Btn, Dlg, Icon, openDialog } from './kit.tsx'
 import { loseTx } from './groups.tsx'
 import { allSources, connected, exit, failed, sourceOf, useCell } from './store.ts'
@@ -13,12 +13,15 @@ function routeDialog(): Promise<unknown> {
 }
 type Hosts = Awaited<ReturnType<import('../worker/service.ts').Methods['ssh.hosts']>>
 function Route({ close }: { close: () => void }) {
-  const [{ place, by }] = useState(exit.value),
+  const [{ place, by, machine, address, other }] = useState(exit.value),
     [hosts, setHosts] = useState<Hosts>(),
-    [pick, setPick] = useState(by === null ? undefined : by),
+    /** null leaves it to the plugin. */
+    [pick, setPick] = useState((!other && address) || (machine ? null : by)),
     [secrets, setSecrets] = useState<Secrets>({}),
     [busy, setBusy] = useState(false),
-    [error, setError] = useState<ApiError>()
+    [error, setError] = useState<ApiError>(),
+    /** One the config does not have. */
+    lone = address ?? (by && !machine && !hosts?.some((h) => h.alias === by) ? by : undefined)
   useEffect(() => void call('ssh.hosts').then(setHosts, failed), [])
   const run = async (f: () => Promise<unknown>) => {
     setBusy(true)
@@ -31,8 +34,10 @@ function Route({ close }: { close: () => void }) {
     setBusy(false)
   }
   const set = async (force = false): Promise<void> => {
+    // It is left to the plugin already.
+    if (pick === null && machine) return close()
     try {
-      await call('route.set', { place, alias: pick!, secrets, force })
+      await call('route.set', { place, alias: pick, secrets, force })
       close()
     } catch (e) {
       if ((e as ApiError).code !== 'IN_TX') throw e
@@ -75,7 +80,7 @@ function Route({ close }: { close: () => void }) {
           <Btn
             kind="go"
             label={busy ? t('連線中…', 'Connecting…') : t('確定', 'OK')}
-            disabled={busy || pick === undefined}
+            disabled={busy || (pick === null && by === null)}
             onClick={() =>
               void run(async () => {
                 if (pick) await call('route.test', { alias: pick, secrets })
@@ -98,20 +103,20 @@ function Route({ close }: { close: () => void }) {
           class="sel"
           style={{ maxWidth: 'none' }}
           aria-label={t('主機', 'Machine')}
-          value={pick === undefined ? '' : `a:${pick}`}
+          value={pick === null ? '' : `a:${pick}`}
           onChange={(e) => {
-            setPick(e.currentTarget.value.slice(2))
+            setPick(e.currentTarget.value ? e.currentTarget.value.slice(2) : null)
             setSecrets({})
             setError(undefined)
           }}
         >
-          {pick === undefined && (
-            <option value="" disabled>
-              {t('選擇這個工作區所在的主機', 'Pick the machine this workspace is on')}
-            </option>
-          )}
+          <option value="" disabled={by === null}>
+            {by === null
+              ? t('選擇這個工作區所在的主機', 'Pick the machine this workspace is on')
+              : t('自動：Orca 顯示的那台主機', 'Automatic: the machine Orca shows')}
+          </option>
+          {lone && <option value={`a:${lone}`}>{address ? `${machine} · ${address}` : lone}</option>}
           <optgroup label="~/.ssh/config">
-            {pick && !hosts?.some((h) => h.alias === pick) && <option value={`a:${pick}`}>{pick}</option>}
             {hosts?.map((h) => (
               <option key={h.alias} value={`a:${h.alias}`} disabled={!!h.unsupported}>
                 {h.alias} · {h.user}@{h.host}
@@ -129,7 +134,7 @@ function Route({ close }: { close: () => void }) {
           </>
         )}
       </div>
-      {hosts?.length === 0 && (
+      {hosts?.length === 0 && !lone && (
         <p class="dim">
           {t('~/.ssh/config 裡還沒有主機，請先把那台主機加進去。', '~/.ssh/config has no hosts yet; add that machine there first.')}
         </p>
@@ -146,32 +151,49 @@ function Route({ close }: { close: () => void }) {
 }
 /** Says where connections go out from while that is another machine, and changes it. */
 export function Exit() {
-  const { place, by } = useCell(exit)
-  if (!place || place === NOWHERE) return null
+  const { place, by, machine, finding } = useCell(exit)
+  if (!place || place === NOWHERE || finding) return null
   return (
     <button
       type="button"
       class="exit"
-      title={t('變更從哪台主機連線', 'Change where connections go out from')}
+      title={`${machine && by && machine !== by ? `SSH ${by} · ` : ''}${t('變更從哪台主機連線', 'Change where connections go out from')}`}
       onClick={() => routeDialog()}
     >
       <Icon n="plug" />
       <span>
-        {by === null ? t('選擇主機…', 'Pick a machine…') : by ? t(`經由 ${by}`, `Via ${by}`) : t('從這台電腦連線', 'From this computer')}
+        {by === null
+          ? t('選擇主機…', 'Pick a machine…')
+          : by
+            ? t(`經由 ${machine ?? by}`, `Via ${machine ?? by}`)
+            : t('從這台電腦連線', 'From this computer')}
       </span>
     </button>
   )
 }
 export function RouteNote() {
-  const { place, by } = useCell(exit)
+  const { place, by, machine, finding, why } = useCell(exit)
   if (!place || place === NOWHERE || by !== null) return null
+  if (finding)
+    return (
+      <div class="note" role="status">
+        {t('正在找這個工作區所在的主機…', 'Finding the machine this workspace is on…')}
+      </div>
+    )
   return (
     <div class="note ask" role="status">
       <span>
-        {t(
-          '這個工作區在另一台主機。選好它是哪一台，連線才會從那裡發出。',
-          'This workspace is on another machine. Say which one it is, so connections can go out from there.'
-        )}
+        {machine
+          ? t(
+              `這個工作區在 ${machine}，但找不到可以連過去的 SSH 主機。`,
+              `This workspace is on ${machine}, but no SSH host was found that leads there.`
+            )
+          : t('這個工作區在另一台主機，但 Orca 沒有說是哪一台。', 'This workspace is on another machine, but Orca does not say which one.')}
+        {why?.map((x) => (
+          <div key={x} class="dim">
+            {said(x)}
+          </div>
+        ))}
       </span>
       <Btn kind="line" label={t('選擇主機…', 'Pick a machine…')} onClick={() => routeDialog()} />
     </div>

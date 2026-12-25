@@ -208,7 +208,7 @@ async function signIn(hop: Hop, from: { client: Client; name: string } | undefin
     mine = await keys.get(where),
     // What the file says of localhost is about this computer.
     known = hop.seenFrom && !hop.keyAlias ? [] : await knownKeys(hop.keyAlias ?? hop.host, hop.keyAlias ? 0 : hop.port),
-    client = new ssh2.Client()
+    client: Client = new ssh2.Client()
   let refused: DbError | undefined, first: string | undefined
   await new Promise<void>((ok, fail) => {
     client.once('ready', () => {
@@ -239,7 +239,7 @@ async function signIn(hop: Hop, from: { client: Client; name: string } | undefin
       authHandler: hop.auth,
       algorithms: { serverHostKey: hostKeyOrder(anyKey ? [] : known) },
       hostVerifier: (key: Buffer, answer: (ok: boolean) => void) => {
-        const seen = fingerprint(key),
+        const seen = (client.shown = fingerprint(key)),
           said = judgeKey(key, known)
         if (anyKey) {
           if (known.some((k) => k.revoked && k.blob === key.toString('base64')))
@@ -265,8 +265,8 @@ async function signIn(hop: Hop, from: { client: Client; name: string } | undefin
   return client
 }
 
-/** Listens on a loopback port and carries each connection to `host:port` over SSH, through every leg and each jump host on the way. */
-export async function openTunnel(legs: Leg[], target: { host: string; port: number }, keys: HostKeys, timeoutMs: number): Promise<Tunnel> {
+/** Signs in to every leg and each jump host on the way. */
+async function reach(legs: Leg[], keys: HostKeys, timeoutMs: number): Promise<Client[]> {
   const hops: Hop[] = [],
     chain: Client[] = []
   for (const [i, { ssh, secrets }] of legs.entries())
@@ -283,7 +283,44 @@ export async function openTunnel(legs: Leg[], target: { host: string; port: numb
     for (const c of chain) c.end()
     throw e
   }
-  const client = chain.at(-1)!
+  return chain
+}
+/** What a command prints on a machine, by lines, and the host key the machine showed. Not more than the few that are asked for. */
+export async function runAt(leg: Leg, command: string, keys: HostKeys, timeoutMs: number): Promise<{ said: string[]; key: string }> {
+  const chain = await reach([leg], keys, timeoutMs)
+  let timer: NodeJS.Timeout | undefined
+  try {
+    return await new Promise((ok, fail) => {
+      timer = setTimeout(() => fail(new DbError(`SSH ${leg.ssh.alias}: no answer`)), timeoutMs)
+      chain.at(-1)!.exec(command, (e: Error | undefined, s: Duplex) => {
+        if (e) return fail(new DbError(`SSH ${leg.ssh.alias}: ${e.message}`))
+        let out = ''
+        const done = () =>
+          ok({
+            said: out
+              .slice(0, 4096)
+              .split(/\r?\n/)
+              .map((x) => x.trim())
+              .filter(Boolean),
+            key: chain.at(-1)!.shown
+          })
+        s.on('error', fail)
+        s.on('close', done)
+        s.on('data', (d: Buffer) => {
+          out += d
+          if (out.length > 4096) done()
+        })
+      })
+    })
+  } finally {
+    clearTimeout(timer)
+    for (const c of chain.reverse()) c.destroy()
+  }
+}
+/** Listens on a loopback port and carries each connection to `host:port` over SSH, through every leg and each jump host on the way. */
+export async function openTunnel(legs: Leg[], target: { host: string; port: number }, keys: HostKeys, timeoutMs: number): Promise<Tunnel> {
+  const chain = await reach(legs, keys, timeoutMs),
+    client = chain.at(-1)!
   let open = true
   const sockets = new Set<net.Socket>()
   let refused: string | undefined

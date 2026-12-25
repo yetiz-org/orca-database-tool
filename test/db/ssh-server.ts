@@ -33,6 +33,7 @@ export async function server(o: {
   key?: any
   password?: string
   rsa?: boolean
+  /** What `hostname` says there; without it no command can be run. */ name?: string
   /** Where an address leads from there, as `host:port`. */ map?: Record<string, { host: string; port: number }>
 }): Promise<{ port: number; tries: string[]; forwards: string[]; line: string; rsaLine: string }> {
   const tries: string[] = [],
@@ -53,6 +54,15 @@ export async function server(o: {
       if (a.method === 'password' && o.password && a.password === o.password) return a.accept()
       a.reject([...(o.key ? ['publickey'] : []), ...(o.password ? ['password'] : [])])
     })
+    c.on('session', (accept: any) =>
+      accept().on('exec', (accept: any, reject: any) => {
+        if (!o.name) return reject()
+        const s = accept()
+        s.write(`${o.name}\n`)
+        s.exit(0)
+        s.end()
+      })
+    )
     c.on('tcpip', (accept: any, reject: any, i: any) => {
       forwards.push(`${i.destIP}:${i.destPort}`)
       const to = o.map?.[`${i.destIP}:${i.destPort}`] ?? { host: i.destIP, port: i.destPort }

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { Project } from '../shared/types.ts'
 import { type RpcReply, type RpcRequest, splitParts } from '../shared/rpc.ts'
+import { machineOf } from './machine.ts'
 import { type Host, Service } from './service.ts'
 
 let service: Service | undefined
@@ -81,11 +82,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         {
           ...at,
           project: { key: projectId, name: beside?.project || known?.name || repoFolder(path) || now.displayName },
-          // Of a paired server it does not say which one it is, so this goes by the project there.
+          // Orca does not say which paired server it is on, so this goes by the project there; `machineOf` finds out.
           place: there ? placeOf(there.hostId) : listed && projectId
         }
       ]
     },
+    machineOf,
     openFile: async (workspaceId, path) => {
       await orca.host.call('editor.open', { workspaceId, path })
     }

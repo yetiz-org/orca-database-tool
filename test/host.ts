@@ -3,7 +3,7 @@ import { type Host, Service } from '../src/worker/service.ts'
 
 /** Orca's side of the worker, kept in memory. */
 export function fakeHost(
-  o: { secrets?: boolean; workspaces?: Awaited<ReturnType<Host['workspaces']>> } = {}
+  o: { secrets?: boolean; workspaces?: Awaited<ReturnType<Host['workspaces']>>; machineOf?: Host['machineOf'] } = {}
 ): Host & {
   data: Map<string, unknown>
   secretData: Map<string, string>
@@ -49,6 +49,7 @@ export function fakeHost(
       state.push(t)
     },
     workspaces: async () => (o.workspaces ?? []).map((w) => ({ place: w.local ? '' : w.project?.key, ...w })), // Orca refuses any path but one relative to the workspace.
+    machineOf: o.machineOf ?? (async () => undefined),
     openFile: async (_w, p) => {
       if (isAbsolute(p) || p.split(/[\\/]/).includes('..')) throw new Error('path: path must be relative and inside the workspace')
       opened.push(p)

@@ -73,7 +73,7 @@ export const folder = new Cell_<{ dir: string; trouble: string; odd: number } | 
 /** Projects of other computers that may be the one in view. */
 export const twins = new Cell_<Project[]>([])
 /** The machine what is opened now goes out from, and the SSH host that leads there: '' for none, null when nobody has chosen yet. */
-export const exit = new Cell_<{ place: string; by: string | null }>({ place: '', by: '' })
+export const exit = new Cell_<Awaited<ReturnType<import('../worker/service.ts').Methods['hello']>>['at']>({ place: '', by: '' })
 /** The project of the workspace, when another machine has one of its name, and whether both are shown as one. */
 export const joins = new Cell_<{ key: string; at: string; name: string; now: boolean } | null>(null)
 /** Every key the project in view goes by. */
@@ -335,7 +335,7 @@ async function readSources(): Promise<void> {
   twins.set(h.twins)
   const d = doc.value
   if (was !== now?.key) project.set(now)
-  if (exit.value.place !== h.at.place || exit.value.by !== h.at.by) exit.set(h.at)
+  if (JSON.stringify(exit.value) !== JSON.stringify(h.at)) exit.set(h.at)
   // Tabs of earlier versions go out from where they are seen first.
   if (mode === 'panel' && now && h.at.place !== NOWHERE && d.tabs.some((x) => x.at === undefined && inView(x))) {
     doc.update((o) => ({ ...o, tabs: o.tabs.map((x) => (x.at === undefined && inView(x) ? { ...x, at: h.at.place } : x)) }))

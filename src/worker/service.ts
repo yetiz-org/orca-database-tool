@@ -48,12 +48,13 @@ import { accountGrants, listAccounts } from './accounts.ts'
 import { type DataDiff, DataDiffer, type DiffStatus, diffChanges, stillSame } from './datadiff.ts'
 import { DbError, type Connection, type Driver, query, within, tryQuery } from './drivers/base.ts'
 import { downloadJars, missingJars } from './drivers/jdbc.ts'
+import { type Machine, isNamed, waysTo, whoCommand } from './machine.ts'
 import { Projects, gitDir, repoOf } from './projects.ts'
 import { Kept, Results, trimPage } from './results.ts'
 import { type Opened, Sessions, guard, hasTx, openConnection } from './sessions.ts'
-import { type Leg, openTunnel } from './tunnel.ts'
+import { type Leg, openTunnel, runAt } from './tunnel.ts'
 import { SharedFolder, alone, answered, foldersFrom, isFolder } from './shared-folder.ts'
-import { sshHosts } from './ssh-config.ts'
+import { sshHost, sshHosts } from './ssh-config.ts'
 import {
   followRows,
   settle,
@@ -98,6 +99,8 @@ export interface Host {
       /** Left out when Orca does not tell. */ project?: Project | undefined
     }[]
   >
+  /** Finds the machine of a `place`; `known` is the id of the one it was on before. */
+  machineOf(place: string, known?: string): Promise<Machine | undefined>
   /** `path` is relative to the workspace. */
   openFile(workspaceId: string, path: string): Promise<void>
 }
@@ -113,6 +116,17 @@ interface StatementInput {
   text: string
   repeat?: number
   params?: { value: Cell; kind?: Column['kind'] }[]
+}
+
+interface Found {
+  /** When it began, then when it ended. */ since: number
+  done: Promise<void>
+  busy: boolean
+  /** The machine. */ name?: string
+  alias?: string
+  address?: string
+  /** Another machine answers at that address. */ other?: boolean
+  why?: string[]
 }
 
 const SECRET_FIELDS = ['password', 'sshPassword', 'sshPassphrase', 'options'] as const,
@@ -139,13 +153,24 @@ export class Service {
   private retry: NodeJS.Timeout | undefined
   /** Secrets that could not be kept, by their name. */
   private readonly memory = new Map<string, string>()
-  /** For each place the host of ~/.ssh/config that leads there, or '' to connect from this computer; and every host that ever was one. */
-  private routes: { places: Record<string, string>; hosts: string[] } = { places: {}, hosts: [] }
+  /** `places`: the host of ~/.ssh/config somebody chose to lead to a machine, or '' to connect from this computer; the machine goes by its id, or by the place while that is not known. `machines`: the id of the one a place is on. `proven`: hosts that did lead to a machine. `addresses`: where Orca itself reaches machines, which need no entry in that file. `hosts`: every one that ever led somewhere. */
+  private routes: {
+    places: Record<string, string>
+    hosts: string[]
+    machines?: Record<string, string>
+    proven?: string[]
+    addresses?: string[]
+  } = { places: {}, hosts: [] }
+  /** What was found out about places nobody chose a host for. */
+  private readonly found = new Map<string, Found>()
+  private queue: Promise<void> = Promise.resolve()
+  private again: NodeJS.Timeout | undefined
   private readonly hostKeys = {
     get: async (h: string) => ((await this.host.storage.get('sshHosts')) as Record<string, string> | null)?.[h] ?? null,
-    set: async (h: string, f: string) => {
-      await this.host.storage.set('sshHosts', { ...((await this.host.storage.get('sshHosts')) as object | null), [h]: f })
-    }
+    set: (h: string, f: string) =>
+      this.oneByOne(async () => {
+        await this.host.storage.set('sshHosts', { ...((await this.host.storage.get('sshHosts')) as object | null), [h]: f })
+      })
   }
   private readonly jobs = new Map<string, Job>()
   private readonly results = new Results()
@@ -226,15 +251,125 @@ export class Service {
   private hostOf(s: DataSource): string {
     const place = placeIn(s.id)
     if (!place || s.direct || !byNetwork(s.kind)) return ''
-    const alias = this.routes.places[place]
+    const alias = this.wayTo(place)
     // From here it could reach another server of the same address, and give it the password.
     if (place === NOWHERE) throw new DbError('Orca does not say yet which machine this workspace is on; try again', { code: 'NO_ROUTE' })
     if (alias === undefined)
       throw new DbError('This workspace is on another machine; choose in the explorer how to connect from there', { code: 'NO_ROUTE' })
     return alias
   }
+  /** What tells the machine of a place from others. */
+  private machine(place: string): string {
+    return this.routes.machines?.[place] ?? place
+  }
+  private wayTo(place: string): string | undefined {
+    const { places } = this.routes
+    return places[this.machine(place)] ?? places[place] ?? this.found.get(place)?.alias
+  }
+  /** What reads something kept and writes it back goes one after the other, or one takes back the change of another. */
+  private oneByOne(f: () => Promise<void>): Promise<void> {
+    const done = this.queue.then(f)
+    this.queue = done.catch(() => {})
+    return done
+  }
+  /** None counts before it is kept. */
+  private keepRoutes(change: (r: Service['routes']) => Partial<Service['routes']>): Promise<void> {
+    return this.oneByOne(async () => {
+      const next = { ...this.routes, ...change(this.routes) }
+      await this.host.storage.set('routes', next)
+      this.routes = next
+    })
+  }
+  /** Looks for the SSH host that leads to a place, unless one is known; after a failure not before `patience` ms. */
+  private find(place: string, patience: number): Promise<void> {
+    const was = this.found.get(place)
+    if (!place || place === NOWHERE || this.wayTo(place) !== undefined) return Promise.resolve()
+    if (was && (was.busy || Date.now() - was.since < patience)) return was.done
+    const f: Found = { since: Date.now(), busy: true, done: Promise.resolve() }
+    this.found.set(place, f)
+    f.done = this.lookFor(place, f)
+      .catch((e: Error) => {
+        f.why = [e.message]
+      })
+      .then(() => {
+        f.busy = false
+        f.since = Date.now()
+        this.host.post('sources', {})
+        // Orca could not tell. What is in view asks again; to go on signing in where that failed is left to the person.
+        if (f.name) return
+        clearTimeout(this.again)
+        this.again = setTimeout(() => this.host.post('sources', {}), 61_000).unref()
+      })
+    return f.done
+  }
+  private async lookFor(place: string, f: Found): Promise<void> {
+    const m = await this.host.machineOf(place, this.routes.machines?.[place])
+    if (!m) return
+    f.name = m.name
+    if (this.machine(place) !== m.id) await this.keepRoutes((r) => ({ machines: { ...r.machines, [place]: m.id } }))
+    // Somebody may have chosen for another project there.
+    if (this.wayTo(place) !== undefined) return
+    if (m.here) {
+      f.alias = ''
+      return
+    }
+    const { address } = m
+    if (address) {
+      f.address = address
+      await this.keepRoutes((r) => ({ addresses: [...new Set([...(r.addresses ?? []), address])] }))
+    }
+    const ways = await Promise.all(
+        (await waysTo(m)).map(async (alias) => {
+          const h = await sshHost(alias),
+            proof = [m.id, h.user, h.host, h.port, ...h.jump].join(' ')
+          // An SSH host of Orca has nothing but its name to go by.
+          return { alias, proof, proven: m.id.startsWith('ssh:') || !!this.routes.proven?.includes(proof) }
+        })
+      ),
+      known = ways.find((w) => w.proven),
+      tries = known
+        ? [{ ...known, key: '', why: undefined }]
+        : await Promise.all(ways.map(async (w) => ({ ...w, ...(await this.ask(m, w.alias)) }))),
+      right = tries.filter((x) => !x.why),
+      [one] = right
+    // Which of them it is, only the person can tell.
+    if (new Set(right.map((x) => x.key)).size > 1) {
+      f.why = [`Several machines are called ${m.self}: ${right.map((x) => x.alias).join(', ')}`]
+      f.other = true
+    } else if (one) {
+      await this.keepRoutes((r) => ({
+        hosts: [...new Set([...r.hosts, one.alias])],
+        proven: [...new Set([...(r.proven ?? []), one.proof])]
+      }))
+      f.alias = one.alias
+    } else {
+      f.why = tries.map((x) => x.why!.message)
+      f.other = tries.some((x) => x.alias === address && (x.why as DbError).code === 'OTHER_HOST')
+    }
+  }
+  /** Signs in to an SSH host to see whether it is the machine: the host key it has, or why it is not taken for it. */
+  private async ask(m: Machine, alias: string): Promise<{ key: string; why?: Error }> {
+    try {
+      if (!m.self) throw new DbError(`${m.name} does not answer Orca`)
+      const { said, key } = await runAt(await this.legTo(alias), whoCommand(m), this.hostKeys, 10_000)
+      if (isNamed(m.self, said)) return { key }
+      throw new DbError(`SSH ${alias} leads to ${said[0]?.slice(0, 100) ?? 'a machine without a name'}, not to ${m.self}`, {
+        code: 'OTHER_HOST'
+      })
+    } catch (e) {
+      return { key: '', why: e as Error }
+    }
+  }
+  /** Something to wait for while it is not known how to get to where a source is used. What was known stays in the same turn, before anybody can change it. */
+  private lost(s: DataSource): Promise<void> | undefined {
+    return !s.direct && byNetwork(s.kind) && placeIn(s.id) && this.wayTo(placeIn(s.id)) === undefined
+      ? this.find(placeIn(s.id), 3000)
+      : undefined
+  }
   /** The one way to a database. */
   private async connect(s: DataSource, catalog?: string, given = () => this.secretsOf(s)): Promise<Opened> {
+    const lost = this.lost(s)
+    if (lost) await lost
     const alias = this.hostOf(s),
       secrets = await given(),
       exit = alias ? await this.legTo(alias) : null
@@ -244,7 +379,8 @@ export class Service {
   }
   private async legTo(alias: string, given: Secrets = {}): Promise<Leg> {
     // Without the config its name alone may lead anywhere.
-    if (!(await sshHosts()).some((h) => h.alias === alias)) throw new DbError(`The SSH host ${alias} is no longer in ~/.ssh/config`)
+    if (!this.routes.addresses?.includes(alias) && !(await sshHosts()).some((h) => h.alias === alias))
+      throw new DbError(`The SSH host ${alias} is no longer in ~/.ssh/config`)
     const secrets: Secrets = {}
     for (const f of HOST_FIELDS) {
       const v = given[f] ?? (await this.secret(`host:${alias}.${f}`))
@@ -256,7 +392,7 @@ export class Service {
   private secretName(s: DataSource, f: keyof Secrets): string {
     const place = placeIn(s.id),
       apart = place && (f === 'password' || f === 'options') && !s.direct && byNetwork(s.kind) && onLoopback(s),
-      host = apart ? (this.routes.places[place] ?? NOWHERE) : ''
+      host = apart ? (this.wayTo(place) ?? NOWHERE) : ''
     return `${idAt(s.id, host)}.${f}`
   }
   private async secret(name: string): Promise<string | undefined> {
@@ -406,13 +542,24 @@ export class Service {
         home = file && (await this.homes())[file],
         focus = workspaceId === null || (spaces && !shown && !workspaceId) ? '' : shown?.place,
         at = (home ? placeOfHome(home, spaces ?? []) : (place ?? focus)) ?? NOWHERE,
-        sources = this.sources
+        sources = this.sources,
+        by = at ? this.wayTo(at) : ''
+      if (by === undefined) void this.find(at, 60_000)
+      const found = this.found.get(at)
       void this.pull()
       return {
         epoch: this.epoch,
         sources: sources.map((s) => ({ ...s, id: idAt(s.id, at) })),
-        /** The machine what is opened here goes out from: `by` is the SSH host that leads there, '' when connections go out from this computer all the same, null when nobody has chosen yet. */
-        at: { place: at, by: at ? (this.routes.places[at] ?? null) : '' },
+        /** The machine what is opened here goes out from: `by` is the SSH host that leads there, '' when connections go out from this computer all the same, null when that is not known. `machine`: the name of the machine, when nobody chose the host. `why`: what went wrong with those that were tried. `address`: where Orca reaches it; `other`: but another machine answers there. */
+        at: {
+          place: at,
+          by: by ?? null,
+          ...(found?.name && by === found.alias ? { machine: found.name } : {}),
+          ...(by === undefined && found?.address ? { address: found.address } : {}),
+          ...(by === undefined && found?.other ? { other: true } : {}),
+          ...(by === undefined && found?.busy ? { finding: true } : {}),
+          ...(by === undefined && found?.why?.length ? { why: found.why } : {})
+        },
         /** Whether it goes together with the one of its name on another machine, or could. */
         joins: shown?.project ? (this.projects.joins(shown.project) ?? null) : null,
         /** Other names of the project in view, which tabs may have. */
@@ -433,8 +580,10 @@ export class Service {
     /** `base`: what it was when the changes began; what others changed since then stays, unless it was changed here too. */
     'ds.save': async (p: { source: DataSource; secrets?: Secrets; force?: boolean; base?: DataSource }) => {
       // By the machine there is now, though that may be changed meanwhile.
-      const wanted = clean(p.source),
-        names = this.namesOf(wanted),
+      const wanted = clean(p.source)
+      const lost = this.lost(wanted)
+      if (lost) await lost
+      const names = this.namesOf(wanted),
         { source, secrets } = hideOptions(wanted, p.secrets, await this.stored(wanted)),
         given = this.grouped({ ...source, id: baseId(source.id) }),
         was = this.sources.find((x) => x.id === given.id)
@@ -605,24 +754,32 @@ export class Service {
       this.sessions.closeWhere((d) => d === p.id)
     },
     'ds.forgetHost': async (p: { host: string }) => {
-      const all = { ...((await this.host.storage.get('sshHosts')) as Record<string, string> | null) }
-      delete all[p.host]
-      await this.host.storage.set('sshHosts', all)
+      await this.oneByOne(async () => {
+        const all = { ...((await this.host.storage.get('sshHosts')) as Record<string, string> | null) }
+        delete all[p.host]
+        await this.host.storage.set('sshHosts', all)
+      })
     },
-    /** Chooses how to get to a place: over a host of ~/.ssh/config, or '' for connections that go out from this computer. Only this computer knows it: in the shared folder, others could lead connections elsewhere. */
-    'route.set': async (p: { place: string; alias: string; secrets?: Secrets; force?: boolean }) => {
-      const here = (ds: string) => placeIn(ds) === p.place,
-        { places, hosts } = this.routes
+    /** Chooses how to get to the machine of a place: over a host of ~/.ssh/config, '' for connections that go out from this computer, or null to find it out. Only this computer knows it: in the shared folder, others could lead connections elsewhere. */
+    'route.set': async (p: { place: string; alias: string | null; secrets?: Secrets; force?: boolean }) => {
+      const machine = this.machine(p.place),
+        here = (ds: string) => this.machine(placeIn(ds)) === machine,
+        was = this.wayTo(p.place)
       if (!p.place || p.place === NOWHERE) throw new DbError('Open a workspace first')
-      if (places[p.place] !== p.alias && !p.force && this.sessions.inTx(here))
-        throw new DbError('A transaction is still open', { code: 'IN_TX' })
+      if (was !== p.alias && !p.force && this.sessions.inTx(here)) throw new DbError('A transaction is still open', { code: 'IN_TX' })
       if (p.alias)
         for (const f of HOST_FIELDS)
           if (p.secrets?.[f] !== undefined) await this.keepSecret(`host:${p.alias}.${f}`, p.secrets[f] || undefined)
-      const routes = { places: { ...places, [p.place]: p.alias }, hosts: [...new Set([...hosts, ...(p.alias ? [p.alias] : [])])] }
-      await this.host.storage.set('routes', routes)
-      this.routes = routes
-      if (places[p.place] !== p.alias) this.sessions.closeWhere(here)
+      await this.keepRoutes((r) => {
+        const { [p.place]: _, [machine]: __, ...places } = r.places
+        return {
+          places: p.alias === null ? places : { ...places, [machine]: p.alias },
+          hosts: [...new Set([...r.hosts, ...(p.alias ? [p.alias] : [])])]
+        }
+      })
+      for (const place of this.found.keys()) if (this.machine(place) === machine) this.found.delete(place)
+      if (was !== this.wayTo(p.place)) this.sessions.closeWhere(here)
+      await this.find(p.place, 0)
       this.host.post('sources', {})
     },
     /** Signs in to a host of ~/.ssh/config. */
@@ -2397,6 +2554,7 @@ export class Service {
   }
 
   async stop(): Promise<void> {
+    clearTimeout(this.again)
     if (this.historyTimer) {
       clearTimeout(this.historyTimer)
       await this.host.storage.set('history', this.history).catch(() => {})

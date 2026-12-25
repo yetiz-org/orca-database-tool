@@ -5,6 +5,7 @@ import type { Page } from 'playwright-core'
 import type { DataSource } from '../../src/shared/types.ts'
 import { PW, at } from '../db/env.ts'
 import { config, key, server } from '../db/ssh-server.ts'
+import { orca, paired } from '../orca-cli.ts'
 import { open } from './harness.ts'
 
 const SHOTS = process.env['ODBT_SHOTS']
@@ -27,7 +28,7 @@ describe('a project on several machines', { concurrency: false }, () => {
     }
   before(async () => {
     const k = key('ui')
-    ssh = await server({ key: k, map: { 'localhost:5432': db, 'db.example.com:5432': db } })
+    ssh = await server({ key: k, name: 'box.local', map: { 'localhost:5432': db, 'db.example.com:5432': db } })
     config(
       `Host box\n  HostName 127.0.0.1\n  Port ${ssh.port}\n  User u\n  IdentityFile ~/.ssh/ui\nHost dead\n  HostName 127.0.0.1\n  Port 1\n  User u\n  IdentityFile ~/.ssh/ui\n`
     )
@@ -294,6 +295,44 @@ describe('a project on several machines', { concurrency: false }, () => {
     await h.show(p, 'w1', { nameless: true, down: 3 })
     await node('Notes').dblclick()
     await node('Notes').locator('.live').waitFor()
+  })
+  test('the machine Orca shows is taken without asking, and one that cannot be reached is named', async () => {
+    orca({
+      'environment list': {
+        environments: [paired('a', 'ws://nowhere.invalid:1', { name: 'Box' }), paired('b', 'ws://nowhere.invalid:1', { name: 'Attic' })]
+      },
+      'host name --environment a': { machineName: 'Box', platform: 'linux' },
+      'host name --environment b': { machineName: 'Attic', platform: 'linux' },
+      'repo show --repo id:shop-far --environment a': {},
+      'repo show --repo id:shop-other --environment b': {}
+    })
+    await h.host.storage.set('routes', null)
+    await h.reload()
+    await h.show(p, 'far', away)
+    await p.locator('.exit', { hasText: '經由 Box' }).waitFor()
+    assert.equal(await p.locator('.note').count(), 0)
+    await node('Shop_PRD').waitFor({ state: 'detached' })
+    await node('PRD').dblclick()
+    await node('Shop_PRD').dblclick()
+    await node('Shop_PRD').locator('.live').waitFor()
+    assert.equal(ssh.forwards.at(-1), 'db.example.com:5432')
+    await shot(p, 'place-found')
+    await h.show(p, 'other', away)
+    const note = p.locator('.note', { hasText: '這個工作區在 Attic，但找不到可以連過去的 SSH 主機' })
+    await note.getByText('nowhere.invalid 沒有可用的登入方式').waitFor()
+    await shot(p, 'place-not-found')
+    await note.getByRole('button').click()
+    const machine = dlg().getByLabel('主機', { exact: true })
+    assert.equal(await machine.inputValue(), 'a:nowhere.invalid')
+    await press('確定')
+    await dlg().getByText('沒有可用的登入方式').waitFor()
+    await machine.selectOption('a:box')
+    await press('確定')
+    await p.locator('.exit', { hasText: '經由 box' }).click()
+    assert.equal(await machine.inputValue(), 'a:box')
+    await machine.selectOption('')
+    await press('確定')
+    await note.waitFor()
   })
   test('nothing went wrong on the way', () => assert.deepEqual(h.problems, []))
 })
