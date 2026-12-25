@@ -269,7 +269,7 @@ function Tabs() {
 function App() {
   const small = useCell(narrow),
     stays = useCell(stuck),
-    away = useCell(exit) && stays && inView(stays) ? stays : null,
+    away = useCell(exit) && stays && inView(stays.tab) ? stays.tab : null,
     bare = !!useCell(doc).bare,
     v = useCell(view),
     bad = useCell(badFile),
@@ -311,10 +311,11 @@ function App() {
         <div class="note" style={{ margin: 8 }}>
           <p style={{ marginTop: 0 }}>
             {t(
-              `這個工作區在另一台機器，外掛不能替它建立檔案。請按分頁列的 +，選「資料庫工作台」一次：「${name}」會在那裡開啟，之後也都會開在中間。`,
-              `This workspace is on another machine, where a plugin cannot make a file. Press + in the tab bar and choose Database Workbench once: “${name}” opens there, and so does everything after it.`
+              `這個工作區在另一台機器，外掛沒能在中間開啟工作台。請按分頁列的 +，選「資料庫工作台」一次：「${name}」會在那裡開啟，之後也都會開在中間。`,
+              `This workspace is on another machine, and the plugin could not open the workbench in the main area. Press + in the tab bar and choose Database Workbench once: “${name}” opens there, and so does everything after it.`
             )}
           </p>
+          {stays?.why && <p class="dim">{stays.why}</p>}
           <div class="row">
             <Btn
               kind="line"

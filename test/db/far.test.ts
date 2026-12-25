@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, afterEach, test } from 'node:test'
@@ -24,9 +24,9 @@ const until = async (f: () => boolean | Promise<boolean>) => {
   }
 }
 const lite = (id: string, more: Partial<DataSource> = {}): DataSource => ({ id, name: id, kind: 'sqlite', file: '~/app.db', ...more })
-async function orca(m: Machine) {
+async function orca(m: Machine, path = '/x/shop') {
   const h = await start({
-    workspaces: [{ id: 'w', path: '/x/shop', name: 'main', local: false, focused: true, place: 'A', project: { key: 'p', name: 'shop' } }],
+    workspaces: [{ id: 'w', path, name: 'main', local: false, focused: true, place: 'A', project: { key: 'p', name: 'shop' } }],
     machineOf: async () => m
   })
   open.push(h)
@@ -208,4 +208,104 @@ test('Orca stands in when the SSH host that was found cannot be reached', async 
   assert.deepEqual(await rows('a@A', 'select 3'), [[3]])
   t.state.down = true
   await assert.rejects(m['route.test']({ place: 'A', alias: ORCA }), /runtime_unavailable/)
+})
+/** A project on the other machine, and the workbench files in it. */
+function shop(name: string) {
+  const root = join(there, name),
+    top = join(root, '.orca/database-tool')
+  mkdirSync(root)
+  return {
+    root,
+    top,
+    files: () => (existsSync(top) ? readdirSync(top, { recursive: true }).map(String) : []).filter((x) => x.endsWith('.orcadb'))
+  }
+}
+test('a workbench for the main area is made on the machine the workspace is on', async () => {
+  const s = await box(),
+    { root, top, files } = shop('bench'),
+    { m, host, see } = await orca(machine, root)
+  await see()
+  // Two at once: both wait for the one file.
+  const both = [m['workbench.open']({ tab: { id: '1' } }), m['workbench.open']({ tab: { id: '2' } })]
+  await until(() => host.opened.length === 2)
+  const [file, ...more] = files(),
+    at = join(top, file!),
+    { id, tabs } = JSON.parse(readFileSync(at, 'utf8'))
+  assert.deepEqual([more, tabs, s.started.length], [[], [], 1])
+  assert.deepEqual(new Set(host.opened), new Set([`.orca/database-tool/${file}`]))
+  assert.equal(readFileSync(join(top, '.gitignore'), 'utf8'), '*\n')
+  assert.deepEqual(await m['workbench.take']({ id }), [{ id: '1' }, { id: '2' }])
+  assert.deepEqual(await Promise.all(both), [{ opened: true }, { opened: true }])
+  // Only Orca writes there from now on, and what it wrote stays.
+  assert.equal(await m['workbench.write']({ id, text: '' }), false)
+  const kept = JSON.stringify({ version: 1, tabs: [{ id: 'draft' }], id })
+  writeFileSync(at, kept)
+  const again = m['workbench.open']({ tab: { id: '3' } })
+  await until(() => host.opened.length === 3)
+  assert.deepEqual([await m['workbench.take']({ id }), await again, s.started.length], [[{ id: '3' }], { opened: true }, 1])
+  assert.deepEqual(await m['workbench.open']({}), { opened: true })
+  assert.equal(readFileSync(at, 'utf8'), kept)
+  // Deleted, it is made again.
+  rmSync(top, { recursive: true })
+  assert.deepEqual(await m['workbench.open']({}), { opened: true })
+  assert.deepEqual([files(), JSON.parse(readFileSync(at, 'utf8')).id], [[file], id])
+  // So it is before Orca, started again, is told to open it: it would go on showing that it is not there.
+  const next = await orca(machine, root)
+  await next.host.storage.set('workbenches', await host.storage.get('workbenches'))
+  await next.see()
+  rmSync(top, { recursive: true })
+  const late = next.m['workbench.open']({ tab: { id: '4' } })
+  await until(() => next.host.opened.length === 1)
+  assert.deepEqual(files(), [file])
+  assert.deepEqual([await next.m['workbench.take']({ id }), await late], [[{ id: '4' }], { opened: true }])
+})
+test('each workspace has a workbench of its own, also when a folder is kept in sync', async () => {
+  await box()
+  const { root, files } = shop('synced'),
+    { m, host, see } = await orca(machine, root),
+    old = { id: 'w', path: root }
+  mkdirSync(join(root, '.orca/database-tool'), { recursive: true })
+  // It came from the computer where it was made.
+  writeFileSync(join(root, '.orca/database-tool/workbench.orcadb'), '{"version":1,"tabs":[],"id":"of this computer"}')
+  await host.storage.set('workbenches', { 'of this computer': 'here' })
+  await see()
+  assert.deepEqual(await m['workbench.open']({}), { opened: true })
+  const [mine] = files().filter((x) => x !== 'workbench.orcadb'),
+    { id } = JSON.parse(readFileSync(join(root, '.orca/database-tool', mine!), 'utf8'))
+  assert.deepEqual(await host.storage.get('workbenches'), { 'of this computer': 'here', [id]: old.id })
+})
+test('without SSH the workbench is made over a terminal of Orca', async () => {
+  config('')
+  const t = await terminals(there),
+    { root, files } = shop('term'),
+    { m, see } = await orca(machine, root)
+  await see()
+  assert.deepEqual(await m['workbench.open']({}), { opened: true })
+  assert.deepEqual([files().length, t.list.length], [1, 1])
+})
+test('where no workbench can be made it is said why, and nothing is left there', async () => {
+  await box()
+  const gone = await orca(machine, join(there, 'gone'))
+  await gone.see()
+  const r = await gone.m['workbench.open']({ tab: { id: '1' } })
+  assert.deepEqual([r.opened, r.reason], [false, 'remote'])
+  assert.match(r.why!, /gone/)
+  assert.ok(!existsSync(join(there, 'gone')))
+  assert.deepEqual(gone.host.opened, [])
+  // The tab waits for one that is made by hand.
+  assert.deepEqual(await gone.m['workbench.take']({ id: 'by hand' }), [{ id: '1' }])
+  // Somebody said that this is not the way to that machine.
+  const { root, files } = shop('not-there'),
+    here = await orca(machine, root)
+  await here.m['route.set']({ place: 'A', alias: '' })
+  assert.deepEqual((await here.m['workbench.open']({})).opened, false)
+  assert.deepEqual(files(), [])
+})
+test('a workspace of another Orca on this computer needs no way there', async () => {
+  config('')
+  const { root, files } = shop('same'),
+    { m, see } = await orca({ ...machine, here: true }, root)
+  await see()
+  assert.deepEqual(await m['workbench.open']({}), { opened: true })
+  assert.equal(files().length, 1)
 })

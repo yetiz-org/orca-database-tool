@@ -246,9 +246,10 @@ test('workbench file, .env detection, remote workspace', async () => {
     const r = await start({
       workspaces: [{ id: 'w', path: '/nope', name: 'x', local: false, focused: true, project: { key: 'r|p', name: 'x' } }]
     })
-    assert.deepEqual(await r.m['workbench.open']({}), { opened: false, reason: 'remote' })
+    const why = 'Orca does not say which machine this workspace is on'
+    assert.deepEqual(await r.m['workbench.open']({}), { opened: false, reason: 'remote', why })
     // Once a workbench was open there, it is opened again by the name Orca gave it.
-    assert.deepEqual(await r.m['workbench.open']({ tab: { id: '2' } }), { opened: false, reason: 'remote' })
+    assert.deepEqual(await r.m['workbench.open']({ tab: { id: '2' } }), { opened: false, reason: 'remote', why })
     assert.deepEqual(await r.m['workbench.take']({ id: 'r' }), [{ id: '2' }])
     const again = r.m['workbench.open']({ tab: { id: '3' } })
     await new Promise((ok) => setTimeout(ok, 500))

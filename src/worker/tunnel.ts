@@ -8,6 +8,7 @@ import type { DataSource, Secrets } from '../shared/types.ts'
 import { DbError } from './drivers/base.ts'
 import { type Seat, overOrca, overSsh } from './far.ts'
 import type { Mux } from './far/mux.ts'
+import type { Bench } from './far/workbench.ts'
 import { type SshHost, expandHome, fingerprint, hostKeyOrder, judgeKey, knownKeys, sshHost } from './ssh-config.ts'
 
 export interface Tunnel {
@@ -328,6 +329,7 @@ export async function openFar(legs: Leg[], keys: HostKeys, timeoutMs: number): P
   for (const c of chain) c.on('close', () => 'orca' in leg || mux.close())
   return {
     lite: () => mux.connect({ lite: true }),
+    bench: async (bench) => void (await mux.connect({ bench })).destroy(),
     get open() {
       return mux.open
     },
@@ -337,9 +339,10 @@ export async function openFar(legs: Leg[], keys: HostKeys, timeoutMs: number): P
     }
   }
 }
-/** SQLite files of another machine. */
+/** Files of another machine. */
 export interface Far {
-  lite(): Promise<Duplex>
+  /** Opens SQLite there. */ lite(): Promise<Duplex>
+  bench(b: Bench): Promise<void>
   readonly open: boolean
   close(): void
 }

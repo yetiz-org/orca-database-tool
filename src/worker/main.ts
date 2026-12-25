@@ -104,7 +104,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const r = await s.methods['workbench.open']({})
     if (r.opened) return 'Database workbench opened'
     return r.reason === 'remote'
-      ? 'This workspace is on another machine: use + → Database Workbench in its tab bar'
+      ? `This workspace is on another machine: use + → Database Workbench in its tab bar${r.why ? ` (${r.why})` : ''}`
       : 'Open a workspace first'
   })
 }

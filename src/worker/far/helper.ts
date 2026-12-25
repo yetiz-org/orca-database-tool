@@ -1,11 +1,12 @@
-// Runs on another machine, in whatever Node.js is there (see start.ts): opens connections and SQLite files from it. It keeps nothing there and ends with the line it was started over.
+// Runs on another machine, in whatever Node.js is there (see start.ts): opens connections and SQLite files from it, and makes the file of a workbench. It keeps nothing else there and ends with the line it was started over.
 import { spawn } from 'node:child_process'
 import net from 'node:net'
-import { Duplex } from 'node:stream'
+import { Duplex, PassThrough } from 'node:stream'
 import { Lines } from './lines.ts'
 import { Mux, type Target } from './mux.ts'
 import { keys } from './seal.ts'
 import type { Given } from './start.ts'
+import { makeBench } from './workbench.ts'
 
 const given = (globalThis as unknown as { odbt: Given }).odbt
 /** Milliseconds without a word from the other end. */
@@ -89,7 +90,7 @@ export function serve(): void {
   process.on('SIGHUP', end)
   const mux = new Mux(
     line,
-    (to: Target) => ('lite' in to ? lite() : dial(to)),
+    (to: Target) => ('lite' in to ? lite() : 'bench' in to ? makeBench(to.bench).then(() => new PassThrough().end()) : dial(to)),
     () => {
       heard = Date.now()
     }

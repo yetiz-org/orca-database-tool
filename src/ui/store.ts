@@ -142,14 +142,19 @@ export function setDoc(f: (d: Doc) => Doc): void {
 }
 /** Whether the sidebar opens tabs in the main area. */
 export const centre = new Cell_(true)
-/** A tab that has no place there yet: Orca lets no plugin make a file on another machine. */
-export const stuck = new Cell_<Tab | null>(null)
+/** A tab that has no place there yet, as the workbench of a workspace on another machine did not open, and why. */
+export const stuck = new Cell_<{ tab: Tab; why: string } | null>(null)
+/** Shows the workbench in the main area, with `tab` in it. On another machine its file may have to be made first. */
+export function openMain(tab?: Tab): ReturnType<typeof call<'workbench.open'>> {
+  const slow = setTimeout(() => toast(t('正在中間開啟工作台…', 'Opening the workbench in the main area…')), 1500)
+  return call('workbench.open', tab ? { tab } : {}).finally(() => clearTimeout(slow))
+}
 export function openTab(tab: Tab): void {
   if (mode !== 'panel' || !centre.value) return openHere(tab)
   // Until there is an answer another workspace may be in view.
   const mine = ofHere(tab)
-  call('workbench.open', { tab }).then(
-    (r) => (r.opened ? stuck.set(null) : r.reason === 'remote' ? stuck.set(mine) : openHere(mine)),
+  openMain(tab).then(
+    (r) => (r.opened ? stuck.set(null) : r.reason === 'remote' ? stuck.set({ tab: mine, why: r.why ? said(r.why) : '' }) : openHere(mine)),
     (e) => {
       failed(e)
       openHere(mine)

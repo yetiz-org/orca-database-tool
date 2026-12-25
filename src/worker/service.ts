@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream, existsSync } from 'node:fs'
 import { cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
@@ -66,6 +66,7 @@ import { Projects, gitDir, repoOf } from './projects.ts'
 import { Kept, Results, trimPage } from './results.ts'
 import { type Opened, Sessions, guard, hasTx, openConnection } from './sessions.ts'
 import { leave } from './far.ts'
+import { WORKBENCH, benchFile, makeBench } from './far/workbench.ts'
 import { type Leg, NoExit, openTunnel, runAt } from './tunnel.ts'
 import { SharedFolder, alone, answered, foldersFrom, isFolder } from './shared-folder.ts'
 import { sshHosts } from './ssh-config.ts'
@@ -196,6 +197,10 @@ export class Service {
   private readonly kept = new Kept()
   /** Tabs for the main area of a workspace, until a workbench there takes them. */
   private waiting: { ws: string; tabs: unknown[] } | undefined
+  /** The workbenches that have asked for tabs since the worker started, by the name in their file. */
+  private readonly seen = new Set<string>()
+  /** Workbench files being made on other machines, by workspace. */
+  private readonly making = new Map<string, Promise<void>>()
   readonly files = new Files()
   readonly sessions: Sessions
   private readonly imports = new Map<
@@ -473,17 +478,20 @@ export class Service {
       key = this.keyOf(place),
       secrets = await given()
     this.retrySsh(place)
-    const open = async (way: string) => {
-      const exit = !way ? null : way === ORCA ? await this.terminalAt(place) : await this.legTo(way)
+    return this.over(place, way, (exit) => {
       // The passwords are those for the machine it was then.
       if (this.keyOf(place) !== key) throw new DbError('The way to this machine was changed meanwhile; try again')
       return openConnection(s, secrets, catalog, exit, this.sessions.tunnels)
-    }
+    })
+  }
+  /** Goes that way, and over Orca when nobody chose it and it leads nowhere. */
+  private async over<T>(place: string, way: string, open: (exit: Leg | null) => Promise<T>): Promise<T> {
+    const go = async (way: string) => open(!way ? null : way === ORCA ? await this.terminalAt(place) : await this.legTo(way))
     try {
-      return await open(way)
+      return await go(way)
     } catch (e) {
       if (!way || !(e instanceof NoExit) || !(await this.instead(place))) throw e
-      return open(ORCA)
+      return go(ORCA)
     }
   }
   private async terminalAt(place: string): Promise<Leg> {
@@ -1892,16 +1900,32 @@ export class Service {
         await this.host.openFile(w.id, `${WORKBENCH}/workbench.orcadb`)
         return { opened: true }
       }
-      // Nobody can write there from here. One that was made with + is the only one it can be.
-      const homes = await this.homes()
-      if (!Object.values(homes).includes(w.id)) return { opened: false, reason: 'remote' }
-      await this.host.openFile(w.id, 'untitled.orcadb')
-      if (!p.tab || (await this.taken(5000))) return { opened: true }
-      await this.host.storage.set('workbenches', Object.fromEntries(Object.entries(homes).filter(([, x]) => x !== w.id)))
-      return { opened: false, reason: 'remote' }
+      const id = benchOf(w.id),
+        show = async (path: string) => {
+          await this.host.openFile(w.id, path)
+          return !p.tab || this.taken(5000)
+        },
+        homes = await this.homes()
+      // Asking first whether the file is still there takes a second or more. Orca goes on showing that one is not there, so otherwise it is made before.
+      if (p.tab && this.seen.delete(id) && (await show(benchFile(id)).catch(() => false))) return { opened: true }
+      if (homes[id] !== w.id && Object.values(homes).includes(w.id)) {
+        // One that was made with + before.
+        if (await show('untitled.orcadb').catch(() => false)) return { opened: true }
+        const now = await this.homes()
+        await this.host.storage.set('workbenches', Object.fromEntries(Object.entries(now).filter(([, x]) => x !== w.id)))
+      }
+      try {
+        await this.benchAt(w)
+      } catch (e) {
+        return { opened: false, reason: 'remote', why: (e as Error).message }
+      }
+      return (await show(benchFile(id)))
+        ? { opened: true }
+        : { opened: false, reason: 'remote', why: 'The file is there, but Orca has not loaded it yet; if its tab shows an error, press Retry there' }
     },
     /** A workbench that is in sight asks for what is meant for it. Orca shows one of another workspace as in sight too, so it goes by where the file was first seen. */
     'workbench.take': async (p: { id: string }): Promise<unknown[]> => {
+      this.seen.add(p.id)
       let homes = await this.homes()
       if (!homes[p.id]) {
         const w = await this.focused()
@@ -2049,6 +2073,36 @@ export class Service {
     if (!made.id) await writeFile(file, JSON.stringify({ version: 1, tabs: [], ...made, id: (made.id = randomUUID()) }, null, 2) + '\n')
     const homes = await this.homes()
     if (homes[made.id] !== w.id) await this.host.storage.set('workbenches', { ...homes, [made.id]: w.id })
+  }
+  /** Makes the workbench file of a workspace on another machine, the way its connections go, and notes which one it is. */
+  private benchAt(w: { id: string; path: string; place?: string | undefined }): Promise<void> {
+    let made = this.making.get(w.id)
+    if (!made) {
+      made = this.makeAt(w).finally(() => this.making.delete(w.id))
+      this.making.set(w.id, made)
+    }
+    return made
+  }
+  private async makeAt({ id: home, path: root, place }: { id: string; path: string; place?: string | undefined }): Promise<void> {
+    if (!place || !root) throw new DbError('Orca does not say where the folder of this workspace is')
+    await this.checkFound(place)
+    await this.find(place, 3000)
+    const bench = { root, id: benchOf(home) },
+      way = this.wayTo(place)
+    if (way === undefined)
+      throw new DbError(this.found.get(place)?.why?.join('; ') || 'Orca does not say which machine this workspace is on')
+    if (way)
+      await this.over(place, way, async (exit) => {
+        const far = await this.sessions.tunnels.far([exit!])
+        try {
+          await far.bench(bench)
+        } finally {
+          far.release()
+        }
+      })
+    else if (this.found.get(place)?.at?.here) await makeBench(bench)
+    else throw new DbError('It was set that connections of this workspace go out from this computer, so there is no way to that machine')
+    await this.host.storage.set('workbenches', { ...(await this.homes()), [bench.id]: home })
   }
   /** The workspace of each workbench file, by the name in it. */
   private async homes(): Promise<Record<string, string>> {
@@ -2828,8 +2882,8 @@ const calls = (kind: DbKind, objects: ObjInfo[], tables: string[]) =>
   isPg(kind) && objects.some((x) => x.kind === 'trigger' && tables.includes(x.detail ?? ''))
 const beside = (a: string, from: ObjRef, b: string, to: ObjRef) =>
   a === b && (from.catalog ?? '') === (to.catalog ?? '') && (from.schema ?? '') === (to.schema ?? '')
-/** In the workspace; out of Git. */
-const WORKBENCH = '.orca/database-tool'
+/** The name of the workbench made for a workspace on another machine. */
+const benchOf = (workspace: string) => createHash('sha256').update(workspace).digest('hex').slice(0, 16)
 const untitled = async (root: string) => (await readdir(root).catch(() => [])).some((x) => /^untitled.*\.orcadb$/.test(x))
 /** Orca puts what + makes at the root of the workspace. Git's own list on this computer keeps it out of the changes. */
 async function ignoreUntitled(root: string): Promise<void> {

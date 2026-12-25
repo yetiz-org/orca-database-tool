@@ -1,7 +1,8 @@
 import { Duplex } from 'node:stream'
+import type { Bench } from './workbench.ts'
 
-/** What a stream leads to on the other machine: a server there, or SQLite, which is spoken to in lines of JSON. */
-export type Target = { host: string; port: number } | { lite: true }
+/** What a stream leads to on the other machine: a server there, or SQLite, which is spoken to in lines of JSON. With `bench` it leads nowhere: the file is there once it is open. */
+export type Target = { host: string; port: number } | { lite: true } | { bench: Bench }
 const OPEN = 0,
   READY = 1,
   DATA = 2,

@@ -4,7 +4,7 @@ import { hasAccounts, recompile, toggleTrigger, toggles } from '../shared/admin.
 import { createSchema, dropObject, mongoColl, renameObject, truncateTable } from '../shared/sqlgen.ts'
 import type { DataSource, ObjInfo, ObjKind, ObjRef, Project, TableInfo } from '../shared/types.ts'
 import { call, copyText, host } from './api.ts'
-import { t } from './i18n.ts'
+import { said, t } from './i18n.ts'
 import { Btn, Icon, type MenuItem, Spin, mod, openMenu, promptBox, Tinted } from './kit.tsx'
 import { detectDialog, sourceDialog } from './manager.tsx'
 import { databasesDialog, fresh, listable, othersDialog } from './sources.tsx'
@@ -18,6 +18,7 @@ import {
   openConsole,
   openData,
   openDdl as openDdlOf,
+  openMain,
   openTab,
   refreshSources,
   sourceOf,
@@ -1134,14 +1135,14 @@ export function Explorer() {
             title={t('在編輯區開啟寬版工作台', 'Open the wide workbench in the editor')}
             onClick={async () => {
               try {
-                const r = await call('workbench.open', {})
+                const r = await openMain()
                 if (!r.opened)
                   toast(
                     r.reason === 'remote'
                       ? t(
                           '目前的工作區在另一台機器上，請在分頁列按 + 選「資料庫工作台」',
                           'This workspace is on another machine: press + in the tab bar and choose Database Workbench'
-                        )
+                        ) + (r.why ? `\n${said(r.why)}` : '')
                       : t('請先開啟一個工作區', 'Open a workspace first'),
                     'warn'
                   )

@@ -105,6 +105,13 @@ const SAID: [RegExp, string][] = [
     /^(.+) has no Node\.js that could open databases there;.*/,
     '$1 上沒有可以用來開啟資料庫的 Node.js，請在那台主機安裝 Node.js 22.13 以上版本'
   ],
+  [/^Orca does not say where the folder of this workspace is$/, 'Orca 沒有說這個工作區的資料夾在哪裡'],
+  [/^Orca does not say which machine this workspace is on$/, 'Orca 沒有說這個工作區在哪一台主機'],
+  [/^The file is there, but Orca has not loaded it yet;.*/, '檔案已經在那裡，但 Orca 還沒載入；如果中間的分頁顯示錯誤，請在那裡按「重試」'],
+  [
+    /^It was set that connections of this workspace go out from this computer,.*/,
+    '這個工作區設定為從這台電腦連線，所以沒有通往那台主機的路'
+  ],
   [/^(.+) has no workspace that Orca could open a terminal in/, '$1 上沒有可以讓 Orca 開終端機的工作區'],
   [/^The server of this connection was changed;.*/, '這個連線的伺服器已變更，請到資料來源設定重新輸入密碼'],
   [/^The SSH host of this connection was changed;.*/, '這個連線的 SSH 主機已變更，請到資料來源設定重新輸入 SSH 密碼'],

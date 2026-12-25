@@ -175,9 +175,9 @@ export class Tunnels {
     const { it, release } = await this.share(legs, target, () => openTunnel(legs, target, this.keys, CONNECT_TIMEOUT))
     return { port: it.port, release, refused: () => it.refused }
   }
-  async far(legs: Leg[]): Promise<{ lite: Far['lite']; release: () => void }> {
+  async far(legs: Leg[]): Promise<Pick<Far, 'lite' | 'bench'> & { release: () => void }> {
     const { it, release } = await this.share(legs, 'files', () => openFar(legs, this.keys, CONNECT_TIMEOUT))
-    return { lite: () => it.lite(), release }
+    return { lite: () => it.lite(), bench: (b) => it.bench(b), release }
   }
   private async share<T extends Tunnel | Far>(legs: Leg[], what: unknown, make: () => Promise<T>): Promise<{ it: T; release: () => void }> {
     // Other credentials get a tunnel of their own, or testing a wrong password would succeed on an open one.
