@@ -6,7 +6,7 @@ import { MASK, type DataSource, type Secrets, type TxMode } from '../shared/type
 import { DbError, type ConnectConfig, type Connection, type Driver, within } from './drivers/base.ts'
 import { loadDriver } from './drivers/index.ts'
 import { quiet } from './transfer.ts'
-import { type HostKeys, type Leg, type Tunnel, carried, expand, openTunnel } from './tunnel.ts'
+import { type Far, type HostKeys, type Leg, type Tunnel, carried, expand, openFar, openTunnel } from './tunnel.ts'
 
 const CONNECT_TIMEOUT = 15000
 /** Minutes. */
@@ -47,6 +47,12 @@ export async function openConnection(
     release = () => {},
     connect = (c: ConnectConfig) => driver.connect(c),
     refused = (): string | undefined => undefined
+  let far: ConnectConfig['far']
+  if (exit && source.kind === 'sqlite') {
+    const f = await tunnels.far([exit])
+    release = f.release
+    far = { name: 'orca' in exit ? exit.orca.name : exit.ssh.alias!, lite: () => f.lite() }
+  }
   const legs = byNetwork(source.kind) ? [...(exit ? [exit] : []), ...(source.ssh?.enabled ? [{ ssh: source.ssh, secrets }] : [])] : [],
     via = legs.length > 0,
     hint = exit ? '. To connect from this computer instead, set that in the data source settings' : ''
@@ -99,6 +105,7 @@ export async function openConnection(
       options: fullOptions(source, secrets),
       tunneled: via,
       ...(exit ? { away: true } : {}),
+      ...(far ? { far } : {}),
       timeoutMs: CONNECT_TIMEOUT,
       ...(source.user ? { user: source.user } : {}),
       ...(secrets.password ? { password: secrets.password } : {}),
@@ -157,17 +164,25 @@ async function prepared(source: DataSource, conn: Connection): Promise<Connectio
     throw new DbError(`Startup SQL: ${e.message}`, e.code ? { code: e.code } : {})
   }
 }
-/** One tunnel per data source and target, closed when its last connection is. */
+/** One tunnel per data source and target, and one helper per machine for its files, closed when the last connection is. */
 export class Tunnels {
-  private readonly map = new Map<string, { tunnel: Promise<Tunnel>; users: number }>()
+  private readonly map = new Map<string, { tunnel: Promise<Tunnel | Far>; users: number }>()
   constructor(private readonly keys: HostKeys) {}
   async get(
     legs: Leg[],
     target: { host: string; port: number }
   ): Promise<{ port: number; release: () => void; refused: () => string | undefined }> {
+    const { it, release } = await this.share(legs, target, () => openTunnel(legs, target, this.keys, CONNECT_TIMEOUT))
+    return { port: it.port, release, refused: () => it.refused }
+  }
+  async far(legs: Leg[]): Promise<{ lite: Far['lite']; release: () => void }> {
+    const { it, release } = await this.share(legs, 'files', () => openFar(legs, this.keys, CONNECT_TIMEOUT))
+    return { lite: () => it.lite(), release }
+  }
+  private async share<T extends Tunnel | Far>(legs: Leg[], what: unknown, make: () => Promise<T>): Promise<{ it: T; release: () => void }> {
     // Other credentials get a tunnel of their own, or testing a wrong password would succeed on an open one.
     const id = createHash('sha256')
-      .update(JSON.stringify([target, ...legs.map(({ ssh, secrets }) => [ssh, secrets.sshPassword, secrets.sshPassphrase])]))
+      .update(JSON.stringify([what, ...legs.map((l) => ('orca' in l ? l : [l.ssh, l.secrets.sshPassword, l.secrets.sshPassphrase]))]))
       .digest('hex')
     let e = this.map.get(id)
     if (
@@ -180,7 +195,7 @@ export class Tunnels {
       if (this.map.get(id) === e) this.map.delete(id)
       e = this.map.get(id)
     }
-    if (!e) this.map.set(id, (e = { tunnel: openTunnel(legs, target, this.keys, CONNECT_TIMEOUT), users: 0 }))
+    if (!e) this.map.set(id, (e = { tunnel: make(), users: 0 }))
     const entry = e
     entry.users++
     let released = false
@@ -196,8 +211,7 @@ export class Tunnels {
       }
     }
     try {
-      const t = await entry.tunnel
-      return { port: t.port, release, refused: () => t.refused }
+      return { it: (await entry.tunnel) as T, release }
     } catch (err) {
       release()
       throw err

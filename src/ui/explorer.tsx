@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
-import { DIALECTS, isCql, prettyId, prettyRef, quoteId, byNetwork } from '../shared/dialects.ts'
+import { DIALECTS, isCql, prettyId, prettyRef, quoteId, fromThere } from '../shared/dialects.ts'
 import { hasAccounts, recompile, toggleTrigger, toggles } from '../shared/admin.ts'
 import { createSchema, dropObject, mongoColl, renameObject, truncateTable } from '../shared/sqlgen.ts'
 import type { DataSource, ObjInfo, ObjKind, ObjRef, Project, TableInfo } from '../shared/types.ts'
@@ -326,7 +326,7 @@ export function Explorer() {
         note: [
           DIALECTS[s.kind].label,
           s.readOnly && 'RO',
-          via && (s.direct || !byNetwork(s.kind)) && t('從這台電腦', 'from this computer'),
+          via && (s.direct || !fromThere(s.kind)) && t('從這台電腦', 'from this computer'),
           !s.projects
             ? at && t('所有專案', 'all projects')
             : at && s.projects.length > 1 && t(`${s.projects.length} 個專案`, `${s.projects.length} projects`)

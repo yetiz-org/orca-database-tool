@@ -6,6 +6,8 @@ import type { Duplex } from 'node:stream'
 import ssh2 from 'ssh2'
 import type { DataSource, Secrets } from '../shared/types.ts'
 import { DbError } from './drivers/base.ts'
+import { type Seat, overOrca, overSsh } from './far.ts'
+import type { Mux } from './far/mux.ts'
 import { type SshHost, expandHome, fingerprint, hostKeyOrder, judgeKey, knownKeys, sshHost } from './ssh-config.ts'
 
 export interface Tunnel {
@@ -21,11 +23,8 @@ export interface HostKeys {
 export const expand = expandHome
 type Ssh = NonNullable<DataSource['ssh']>
 type Client = any
-/** An SSH host to go through, or several when its config says so, and what signs in there. */
-export interface Leg {
-  ssh: Ssh
-  secrets: Secrets
-}
+/** An SSH host to go through, or several when its config says so, and what signs in there; or a machine that Orca has a terminal on. */
+export type Leg = { ssh: Ssh; secrets: Secrets } | { orca: Seat }
 /** One SSH server on the way, and the ways to sign in there. */
 interface Hop {
   host: string
@@ -265,28 +264,92 @@ async function signIn(hop: Hop, from: { client: Client; name: string } | undefin
   return client
 }
 
+/** What a machine reached over Orca does for those behind it, as an SSH server would. */
+async function orcaClient(seat: Seat): Promise<Client> {
+  const { mux, release } = await overOrca(seat)
+  return {
+    mux,
+    forwardOut: (_: string, __: number, host: string, port: number, done: (e: Error | undefined, s?: Duplex) => void) =>
+      void mux.connect({ host, port }).then((s) => done(undefined, s), done),
+    on: (_: 'close', f: () => void) => mux.onClose(f),
+    end: release
+  }
+}
+/** The first leg could not be gone: the machine itself was not reached, and nobody else was asked anything. */
+export class NoExit extends DbError {}
 /** Signs in to every leg and each jump host on the way. */
 async function reach(legs: Leg[], keys: HostKeys, timeoutMs: number): Promise<Client[]> {
-  const hops: Hop[] = [],
-    chain: Client[] = []
-  for (const [i, { ssh, secrets }] of legs.entries())
-    for (const hop of ssh.alias ? await hopsOf(ssh.alias, secrets) : [await ownHop(ssh, secrets)])
-      hops.push({
-        ...hop,
-        anyKey: !!ssh.ignoreHostKey,
-        ...(i && /^(localhost|127\.|\[?::1)/i.test(hop.host) ? { seenFrom: legs[0]!.ssh.alias! } : {})
-      })
+  const chain: Client[] = [],
+    [first] = legs,
+    exit = first && ('orca' in first ? first.orca.name : first.ssh.alias)
+  let name = ''
   try {
-    for (const [i, hop] of hops.entries())
-      chain.push(await signIn(hop, i ? { client: chain.at(-1), name: hops[i - 1]!.host } : undefined, keys, timeoutMs))
+    for (const [i, leg] of legs.entries())
+      try {
+        if ('orca' in leg) {
+          chain.push(await orcaClient(leg.orca))
+          name = leg.orca.name
+          continue
+        }
+        const { ssh, secrets } = leg
+        for (const hop of ssh.alias ? await hopsOf(ssh.alias, secrets) : [await ownHop(ssh, secrets)]) {
+          const from = chain.length ? { client: chain.at(-1), name } : undefined,
+            seenFrom = i && /^(localhost|127\.|\[?::1)/i.test(hop.host) ? { seenFrom: exit! } : {}
+          chain.push(await signIn({ ...hop, anyKey: !!ssh.ignoreHostKey, ...seenFrom }, from, keys, timeoutMs))
+          name = hop.host
+        }
+      } catch (e: any) {
+        throw i ? e : new NoExit(e.message, e.code ? { code: e.code } : {})
+      }
   } catch (e) {
     for (const c of chain) c.end()
     throw e
   }
   return chain
 }
+/** Starts the helper on the machine the legs lead to. */
+export async function openFar(legs: Leg[], keys: HostKeys, timeoutMs: number): Promise<Far> {
+  const chain = await reach(legs, keys, timeoutMs),
+    last = chain.at(-1)!,
+    leg = legs.at(-1)!
+  let mux: Mux
+  try {
+    mux =
+      'orca' in leg
+        ? last.mux
+        : await overSsh(
+            `SSH ${leg.ssh.alias}`,
+            (command) => new Promise((ok, fail) => last.exec(command, (e: Error | undefined, s: Duplex) => (e ? fail(e) : ok(s))))
+          )
+  } catch (e) {
+    for (const c of chain) c.end()
+    throw e
+  }
+  for (const c of chain) c.on('close', () => 'orca' in leg || mux.close())
+  return {
+    lite: () => mux.connect({ lite: true }),
+    get open() {
+      return mux.open
+    },
+    close: () => {
+      if (!('orca' in leg)) mux.close()
+      for (const c of [...chain].reverse()) c.end()
+    }
+  }
+}
+/** SQLite files of another machine. */
+export interface Far {
+  lite(): Promise<Duplex>
+  readonly open: boolean
+  close(): void
+}
 /** What a command prints on a machine, by lines, and the host key the machine showed. Not more than the few that are asked for. */
-export async function runAt(leg: Leg, command: string, keys: HostKeys, timeoutMs: number): Promise<{ said: string[]; key: string }> {
+export async function runAt(
+  leg: Extract<Leg, { ssh: Ssh }>,
+  command: string,
+  keys: HostKeys,
+  timeoutMs: number
+): Promise<{ said: string[]; key: string }> {
   const chain = await reach([leg], keys, timeoutMs)
   let timer: NodeJS.Timeout | undefined
   try {

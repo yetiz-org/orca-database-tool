@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { Service } from '../../src/worker/service.ts'
 import { start } from '../host.ts'
 import { PW, at, connect, ok } from './env.ts'
 const pg = { kind: 'postgres' as const, ...at('postgres', 5432), user: 'postgres' }
@@ -167,7 +169,7 @@ test('passwords: encrypted store, memory only without one, never in plain storag
     if (secrets) assert.match(h.host.secretData.get('a.options')!, /k3y.*t0k/)
     assert.ok(!JSON.stringify([...h.host.data]).includes(PW))
     assert.ok((await h.m['tree.schemas']({ ds: 'a' })).length)
-    for (const x of [`PASSWORD=${PW}`, `passcode=${PW}`, `credential=${PW}`, 'password=true!x', 'access-key=k3y'])
+    for (const x of [`PASSWORD=${PW}`, `passcode=${PW}`, `credential=${PW}`, 'password=true!x', 'access-key=k3y', 'secret-key=k3y'])
       await assert.rejects(
         h.m['ds.save']({ source: { id: 'b', name: 'x', kind: 'jdbc', jdbc: { url: `jdbc:h2:x;${x}` } } }),
         /password field/
@@ -342,6 +344,74 @@ test('sources belong to projects', async () => {
       { ...old, id: 'all' }
     ])
   } finally {
+    await h.service.stop()
+  }
+})
+test('a kept password goes to the server it was entered for, and to no other one', async () => {
+  let calls = 0
+  const trap = net.createServer((s) => {
+    calls++
+    s.destroy()
+  })
+  await new Promise<void>((ok) => trap.listen(0, '127.0.0.1', ok))
+  const { port } = trap.address() as net.AddressInfo,
+    moved = { ...pg, host: '127.0.0.1', port },
+    h = await start(),
+    again = (e: any) => e.code === 'NO_PASSWORD' || assert.fail(e.message)
+  try {
+    await h.m['ds.save']({ source: { id: 'a', name: 'x', ...pg }, secrets: { password: PW } })
+    // Neither from a form that is not saved, nor from one that is, nor from a copy.
+    await assert.rejects(h.m['ds.test']({ source: { id: 'a', name: 'x', ...moved } }), again)
+    await assert.rejects(h.m['ds.databases']({ source: { id: 'a', name: 'x', ...moved } }), again)
+    await h.m['ds.save']({ source: { id: 'a', name: 'x', ...moved } })
+    await assert.rejects(h.m['tree.schemas']({ ds: 'a' }), again)
+    const copy = await h.m['ds.duplicate']({ id: 'a' })
+    await assert.rejects(h.m['tree.schemas']({ ds: copy.id }), again)
+    await assert.rejects(
+      h.m['ds.test']({
+        source: { id: 'a', name: 'x', ...pg, ssh: { enabled: true, host: '127.0.0.1', port, user: 'u', auth: 'password' } }
+      }),
+      again
+    )
+    assert.equal(calls, 0)
+    // Changed back, or entered for the other one, it is used; and only that one.
+    await h.m['ds.save']({ source: { id: 'a', name: 'x', ...pg } })
+    assert.ok((await h.m['tree.schemas']({ ds: 'a' })).length)
+    await assert.rejects(h.m['ds.test']({ source: { id: 'a', name: 'x', ...moved }, secrets: { password: 'new' } }))
+    assert.equal(calls > 0, true)
+    await h.m['ds.save']({ source: { id: 'a', name: 'x', ...moved }, secrets: { password: 'new' } })
+    await assert.rejects(h.m['ds.test']({ source: { id: 'a', name: 'x', ...pg } }), again)
+    // One without a password is not asked for one.
+    await h.m['ds.save']({ source: { id: 'n', name: 'n', ...moved } })
+    await h.m['ds.save']({ source: { id: 'n', name: 'n', ...pg } })
+    await assert.rejects(h.m['tree.schemas']({ ds: 'n' }), (e: any) => e.code !== 'NO_PASSWORD')
+    // After an update nobody is asked again; a server changed in the stored list behind the plugin is another one.
+    h.host.data.delete('secretsFor')
+    const next = new Service(h.host)
+    await next.start()
+    await assert.rejects(next.methods['tree.schemas']({ ds: 'a' }), (e: any) => e.code !== 'NO_PASSWORD')
+    await next.stop()
+    h.host.data.set('dataSources', [{ id: 'a', name: 'x', ...pg }])
+    const last = new Service(h.host)
+    await last.start()
+    await assert.rejects(last.methods['tree.schemas']({ ds: 'a' }), again)
+    await last.stop()
+    assert.ok(!JSON.stringify([...h.host.data]).includes('new"'))
+    // A key store that takes nothing for a while: the old password is still in it afterwards, and is not for the new server.
+    await h.m['ds.save']({ source: { id: 'k', name: 'k', ...pg }, secrets: { password: PW } })
+    const { set } = h.host.secrets
+    h.host.secrets.set = async () => Promise.reject(new Error('locked'))
+    const kept = await h.m['ds.save']({ source: { id: 'k', name: 'k', ...moved }, secrets: { password: 'new' } })
+    assert.equal(kept.kept, false)
+    await assert.rejects(h.m['tree.schemas']({ ds: 'k' }), (e: any) => e.code !== 'NO_PASSWORD', 'until then the new one is used')
+    h.host.secrets.set = set
+    assert.equal(h.host.secretData.get('k.password'), PW)
+    const later = new Service(h.host)
+    await later.start()
+    await assert.rejects(later.methods['tree.schemas']({ ds: 'k' }), again)
+    await later.stop()
+  } finally {
+    trap.close()
     await h.service.stop()
   }
 })

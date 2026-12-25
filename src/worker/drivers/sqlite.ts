@@ -1,7 +1,7 @@
 import { fork } from 'node:child_process'
-import { existsSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { basename } from 'node:path'
+import type { Duplex } from 'node:stream'
+import { StringDecoder } from 'node:string_decoder'
 import { fileURLToPath } from 'node:url'
 import { Worker } from 'node:worker_threads'
 import type { Cell, TableInfo } from '../../shared/types.ts'
@@ -27,6 +27,8 @@ interface Side {
   send(m: ToLite): void
   stop(on: boolean): void
   /** Ends it at once; false where that cannot be done. */ kill(): boolean
+  /** Milliseconds it may take to hear of a stop. */ patience?: number
+  /** Batches of rows it may send before the first is answered. */ ahead?: number
   end(): Promise<unknown>
 }
 type Hear = { message(m: FromLite): void; gone(e: Error): void }
@@ -104,28 +106,65 @@ function inThread(h: Hear): Side {
   }
 }
 
+/** On another machine: each message is a line of JSON. */
+async function far(open: () => Promise<Duplex>, h: Hear): Promise<Side> {
+  const s = await open(),
+    decoder = new StringDecoder()
+  let rest: string[] = []
+  s.on('data', (b: Buffer) => {
+    const l = decoder.write(b).split('\n')
+    rest.push(l[0]!)
+    for (const next of l.slice(1)) {
+      h.message(JSON.parse(rest.join('')))
+      rest = [next]
+    }
+  })
+  s.on('close', () => h.gone(lost()))
+  return {
+    send: (m) => {
+      if (!s.destroyed) s.write(`${JSON.stringify(m)}\n`)
+    },
+    stop: (on) => {
+      if (on && !s.destroyed) s.write(`${JSON.stringify({ do: 'stop' } satisfies ToLite)}\n`)
+    },
+    kill: () => {
+      s.destroy()
+      return true
+    },
+    patience: 3000,
+    ahead: 3,
+    end: async () => s.destroy()
+  }
+}
+
 class LiteConnection implements Connection {
   version = ''
   open = true
   private side!: Side
   private tx: boolean | undefined
+  /** No more rows are wanted of what runs now. */ private enough = false
+  /** Messages are dealt with one after the other. */ private turn: Promise<void> = Promise.resolve()
   private waiting: { sink?: Sink; ok: (i: RunInfo) => void; fail: (e: Error) => void } | undefined
   private constructor() {}
   static async connect(cfg: ConnectConfig): Promise<LiteConnection> {
-    const file = (cfg.source.file ?? '').replace(/^~(?=[/\\])/, homedir())
+    const { file } = cfg.source
     if (!file) throw new DbError('Choose a database file')
-    if (file !== ':memory:' && !existsSync(file) && cfg.options['create'] !== 'true')
-      throw new DbError(`File not found: ${file}. Set the option create = true to make a new database.`)
     const c = new LiteConnection(),
       hear: Hear = {
         message: (m) => {
-          void c.on(m)
+          c.turn = c.turn.then(() => c.on(m))
         },
         gone: (e) => c.gone(e)
       }
-    c.side = (canFork() ? await inProcess(hear) : undefined) ?? inThread(hear)
+    c.side = cfg.far ? await far(cfg.far.lite, hear) : ((canFork() ? await inProcess(hear) : undefined) ?? inThread(hear))
     try {
-      await c.ask({ do: 'open', file, readOnly: !!cfg.source.readOnly })
+      await c.ask({
+        do: 'open',
+        file,
+        readOnly: !!cfg.source.readOnly,
+        create: cfg.options['create'] === 'true',
+        ...(cfg.far ? { on: cfg.far.name } : {})
+      })
       c.version = `SQLite ${(await query(c, 'SELECT sqlite_version() AS v'))[0]!['v']}`
     } catch (e) {
       await c.close()
@@ -141,13 +180,14 @@ class LiteConnection implements Connection {
       return
     }
     if ('rows' in m) {
-      let more = false
+      if (this.enough) return
       try {
-        more = !!(await w.sink?.rows(m.rows as Cell[][]))
+        this.enough = !(await w.sink?.rows(m.rows as Cell[][]))
       } catch (e) {
+        this.enough = true
         w.fail(e as Error)
       }
-      this.side.send({ do: 'more', more })
+      this.side.send({ do: 'more', more: !this.enough })
       return
     }
     this.waiting = undefined
@@ -170,12 +210,13 @@ class LiteConnection implements Connection {
     })
   }
   run(sql: string, sink: Sink, options: RunOptions = {}): Promise<RunInfo> {
-    return this.ask({ do: 'run', sql, options }, sink)
+    this.enough = false
+    return this.ask({ do: 'run', sql, options, ...(this.side.ahead ? { ahead: this.side.ahead } : {}) }, sink)
   }
   async cancel(): Promise<void> {
     if (!this.waiting) return
     this.side.stop(true)
-    for (let n = 0; n < 20 && this.waiting; n++) await new Promise((ok) => setTimeout(ok, 20))
+    for (let n = 0; n < (this.side.patience ?? 400) / 20 && this.waiting; n++) await new Promise((ok) => setTimeout(ok, 20))
     if (this.waiting) {
       this.side.kill()
       this.gone(new DbError('Cancelled'))

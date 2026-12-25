@@ -75,10 +75,10 @@ test('one list on every machine, and each goes out from its own', async () => {
   )
   assert.deepEqual(views[1]!.also.sort(), ['p', 'pA', 'pB'])
   await assert.rejects(m['tree.schemas']({ ds: 'far@A' }), code('NO_ROUTE'))
-  await m['route.test']({ alias: 'a' })
-  await assert.rejects(m['route.test']({ alias: 'b' }), /SSH/)
-  await assert.rejects(m['route.test']({ alias: 'b', secrets: { sshPassword: 'no' } }), /SSH/)
-  await m['route.test']({ alias: 'b', secrets: { sshPassword: 'only b' } })
+  await m['route.test']({ place: 'A', alias: 'a' })
+  await assert.rejects(m['route.test']({ place: 'A', alias: 'b' }), /SSH/)
+  await assert.rejects(m['route.test']({ place: 'A', alias: 'b', secrets: { sshPassword: 'no' } }), /SSH/)
+  await m['route.test']({ place: 'A', alias: 'b', secrets: { sshPassword: 'only b' } })
   await m['route.set']({ place: 'A', alias: 'a' })
   await m['route.set']({ place: 'B', alias: 'b', secrets: { sshPassword: 'only b' } })
   assert.deepEqual(
@@ -322,7 +322,9 @@ test('without a way out nothing connects, whatever is asked', async () => {
     )
     await m['ds.save']({ source: pg('s@A', { port, name: 'renamed' }) })
     assert.equal(calls, 0)
-    // A file is on this computer, wherever the workspace is.
+    // A file is on the machine of the workspace, unless it is said to be on this computer.
+    await assert.rejects(m['tree.schemas']({ ds: 'l@A' }), code('NO_ROUTE'))
+    await m['ds.save']({ source: { id: 'l', name: 'l', kind: 'sqlite', file: ':memory:', direct: true } })
     assert.ok((await m['tree.schemas']({ ds: 'l@A' })).length)
   } finally {
     trap.close()
@@ -495,6 +497,28 @@ test('the machine Orca shows is found without asking', async () => {
   assert.equal((await see('B')).at.by, '')
   assert.ok(asked < 8)
 })
+test('one name in the SSH config that leads to another machine later does not take the passwords along', async () => {
+  const k = key('moved'),
+    alpha = await server({ key: k, name: 'alpha', map: { 'localhost:5432': db } }),
+    gamma = await server({ key: k, name: 'gamma', map: { 'localhost:5432': db } }),
+    lead = (port: number) => config(`Host box\n  HostName 127.0.0.1\n  Port ${port}\n  User u\n  IdentityFile ~/.ssh/moved\n`)
+  lead(alpha.port)
+  const { m, host } = await orca(async (place) => ({ id: place, name: 'box', self: place === 'A' ? 'alpha' : 'gamma', platform: 'win32' }))
+  await m['ds.save']({ source: pg('s@A'), secrets: { password: PW } })
+  assert.ok((await m['tree.schemas']({ ds: 's@A' })).length)
+  assert.deepEqual([...host.secretData.keys()], ['s@box.password'])
+  lead(gamma.port)
+  await assert.rejects(m['ds.test']({ source: pg('s@A') }), code('NO_ROUTE'))
+  await m['ds.save']({ source: pg('s'), secrets: { password: 'here' } })
+  await assert.rejects(m['tree.schemas']({ ds: 's@B' }), code('NO_PASSWORD'))
+  await m['route.set']({ place: 'B', alias: 'box' })
+  await assert.rejects(m['tree.schemas']({ ds: 's@B' }), code('NO_PASSWORD'))
+  assert.deepEqual(gamma.forwards, [])
+  lead(alpha.port)
+  // A machine that was not found is not looked for again at once.
+  await new Promise((ok) => setTimeout(ok, 3100))
+  assert.ok((await m['ds.test']({ source: pg('s@A') })).version)
+})
 test('a machine that cannot be proven is asked for, with the reason', async () => {
   const k = key('id_rsa'),
     mute = await server({ key: k }),
@@ -507,6 +531,8 @@ test('a machine that cannot be proven is asked for, with the reason', async () =
     name: 'alpha',
     self: 'alpha',
     address: '127.0.0.1',
+    // Nor can a terminal of Orca be used there.
+    platform: 'win32',
     ...(place === 'B' ? { here: true } : {})
   }))
   await m['ds.save']({ source: pg('s', { projects: [{ key: 'p', name: 'shop' }] }), secrets: { password: PW } })
@@ -532,7 +558,7 @@ test('of several machines with one name none is taken, and one that never stops 
   config(entry('one', one.port) + entry('two', two.port))
   let answers = false
   const { m, host, see } = await orca(async (place) =>
-    place === 'A' || answers ? { id: place, name: 'srv', self: 'alpha', address: '127.0.0.1' } : undefined
+    place === 'A' || answers ? { id: place, name: 'srv', self: 'alpha', address: '127.0.0.1', platform: 'win32' } : undefined
   )
   await m['ds.save']({ source: pg('s') })
   await assert.rejects(m['tree.schemas']({ ds: 's@A' }), code('NO_ROUTE'))

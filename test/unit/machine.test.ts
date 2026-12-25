@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { isNamed, machineOf } from '../../src/worker/machine.ts'
+import { isNamed, machineOf, seatOf } from '../../src/worker/machine.ts'
 import { orca, paired as server } from '../orca-cli.ts'
 
 const names = (id: string, machineName: string, platform = 'linux') => ({ [`host name --environment ${id}`]: { machineName, platform } })
@@ -56,4 +56,27 @@ test('a machine goes by its name, with or without a domain', () => {
   assert.ok(isNamed('Alpha', ['alpha.local']) && isNamed('alpha.example.com', ['alpha']) && isNamed('My Mac', ['x.local', 'My Mac']))
   assert.ok(!isNamed('web.prod', ['web.stage']) && !isNamed('alpha', ['alphabet']) && !isNamed('alpha', []))
   assert.ok(!isNamed('localhost', ['localhost']))
+})
+test('a terminal is opened in the workspace of the project, or in any other one there', async () => {
+  const list = (o: object[]) => ({ worktrees: o }),
+    env = '--environment a'
+  orca({
+    [`worktree list ${env} --repo id:p`]: list([{ id: 'p::/x', hostId: 'local' }]),
+    [`worktree list ${env} --repo id:hidden`]: list([]),
+    [`worktree list ${env}`]: list([{ id: 'q::/y', hostId: 'local' }]),
+    'worktree list': list([
+      { id: 'l::/here', hostId: 'local' },
+      { id: 's::/z', hostId: 'ssh:t' }
+    ])
+  })
+  const at = async (id: string, place: string) => {
+    const { on, workspace } = await seatOf({ id, name: 'box' }, place)
+    return [...on, workspace].join(' ')
+  }
+  assert.equal(await at('a', 'p'), `${env} id:p::/x`)
+  assert.equal(await at('a', 'hidden'), `${env} id:q::/y`)
+  assert.equal(await at('a', 'runtime:a'), `${env} id:q::/y`)
+  assert.equal(await at('a', 'folder:f'), `${env} folder:f`)
+  assert.equal(await at('ssh:t', 'ssh:t'), 'id:s::/z', 'not one of this computer')
+  await assert.rejects(at('ssh:u', 'ssh:u'), /box has no workspace/)
 })

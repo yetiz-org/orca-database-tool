@@ -9,7 +9,7 @@ import { loseTx } from './groups.tsx'
 import { t } from './i18n.ts'
 import { Btn, Dlg, Hint, Picks, Spin, openDialog, Swatches } from './kit.tsx'
 import { allSources, failed, here, project, projects, secretsKept, toast, useCell, exit } from './store.ts'
-import { idAt, onLoopback } from '../shared/places.ts'
+import { goesTo, idAt, onLoopback } from '../shared/places.ts'
 
 const KINDS: DbKind[] = [
   'postgres',
@@ -149,7 +149,7 @@ export function Form({
   close
 }: {
   from: DataSource
-  /** The SSH host it goes out from. */ by: string | null
+  /** The other machine it goes out from. */ by: string | null
   password: string | undefined
   isNew: boolean
   shown: boolean
@@ -345,6 +345,8 @@ export function Form({
   }, [JSON.stringify(from)])
   const useUrl = (v: string) => {
     setUrl(v)
+    // The kind may get a page that was asked for elsewhere; what is typed here goes on.
+    setPage('general')
     const r = parseUrl(v)
     if (!r) return
     const base = fresh(r.source.kind),
@@ -393,13 +395,21 @@ export function Form({
       setState({ error: (e as Error).message })
     }
   }
+  const goes = goesTo(built()),
+    went = goesTo({ ...base.s, options: parseOptions(base.opts) })
   const pass = (k: keyof Secrets) => (
     <input
       class="in"
       type="password"
       autocomplete="off"
       value={sec[k] ?? ''}
-      placeholder={isNew ? '' : t('（未變更）', '(unchanged)')}
+      placeholder={
+        isNew
+          ? ''
+          : k !== 'sshPassphrase' && goes[k === 'password' ? 'db' : 'ssh'] !== went[k === 'password' ? 'db' : 'ssh']
+            ? t('伺服器已變更，請重新輸入', 'Another server: enter it again')
+            : t('（未變更）', '(unchanged)')
+      }
       onInput={(e) => {
         setSec({ ...sec, [k]: e.currentTarget.value })
         setState({})
@@ -408,6 +418,30 @@ export function Form({
   )
   const text = (k: 'host' | 'database' | 'user' | 'file' | 'folder', ph = '') => (
     <input class="in" value={s[k] ?? ''} placeholder={ph} spellcheck={false} onInput={(e) => set({ [k]: e.currentTarget.value })} />
+  )
+  const there = (
+    <>
+      <label>{t('遠端工作區', 'Remote workspaces')}</label>
+      <div class="row">
+        <label class="chk">
+          <input type="checkbox" checked={!!s.direct} onChange={(e) => set({ direct: e.currentTarget.checked })} />
+          {t('一律從這台電腦連線', 'Always connect from this computer')}
+        </label>
+        <Hint
+          text={
+            s.kind === 'sqlite'
+              ? t(
+                  '工作區在另一台主機時，開啟的是那台主機上的檔案。檔案在這台電腦時，再勾選這項。',
+                  'In a workspace on another machine, the file is one on that machine. Tick this when it is on this computer.'
+                )
+              : t(
+                  '工作區在另一台主機時，連線預設從那台主機發出。那台主機連不到這個資料庫時，再勾選這項。',
+                  'In a workspace on another machine, connections go out from that machine. Tick this when it cannot reach this database.'
+                )
+          }
+        />
+      </div>
+    </>
   )
   const net = s.kind !== 'sqlite' && s.kind !== 'jdbc',
     sshable = byNetwork(s.kind),
@@ -463,6 +497,7 @@ export function Form({
               style={{ maxWidth: 'none' }}
               value={s.kind}
               onChange={(e) => {
+                setPage('general')
                 const n = fresh(e.currentTarget.value as DbKind)
                 setS({
                   ...n,
@@ -487,6 +522,7 @@ export function Form({
               <>
                 <label>{t('檔案', 'File')}</label>
                 {text('file', '~/data/app.db')}
+                {there}
               </>
             )}
             {s.kind === 'jdbc' && (
@@ -883,19 +919,7 @@ export function Form({
                     </div>
                   </>
                 )}
-                <label>{t('遠端工作區', 'Remote workspaces')}</label>
-                <div class="row">
-                  <label class="chk">
-                    <input type="checkbox" checked={!!s.direct} onChange={(e) => set({ direct: e.currentTarget.checked })} />
-                    {t('一律從這台電腦連線', 'Always connect from this computer')}
-                  </label>
-                  <Hint
-                    text={t(
-                      '工作區在另一台主機時，連線預設從那台主機發出。那台主機連不到這個資料庫時，再勾選這項。',
-                      'In a workspace on another machine, connections go out from that machine. Tick this when it cannot reach this database.'
-                    )}
-                  />
-                </div>
+                {there}
               </>
             )}
           </div>

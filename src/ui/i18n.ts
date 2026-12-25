@@ -94,9 +94,23 @@ const SAID: [RegExp, string][] = [
   [/^This server asks for a password and none is set$/, '這台伺服器需要密碼，但還沒有填'],
   [/^This Java can only run finished programs\..*/, '這個 Java 只有執行環境（JRE），請改裝 JDK 11 以上版本'],
   [
+    /^File not found on (.+?): (.+?)\. Set the option create = true to make a new database\./,
+    '$1 上找不到檔案：$2。檔案在這台電腦時，請在資料來源設定勾選「一律從這台電腦連線」；要在 $1 建立新資料庫，請在進階的驅動程式選項加上 create=true'
+  ],
+  [
     /^File not found: (.+?)\. Set the option create = true to make a new database\./,
     '找不到檔案：$1。若要建立新資料庫，請在進階的驅動程式選項加上 create=true'
   ],
+  [
+    /^(.+) has no Node\.js that could open databases there;.*/,
+    '$1 上沒有可以用來開啟資料庫的 Node.js，請在那台主機安裝 Node.js 22.13 以上版本'
+  ],
+  [/^(.+) has no workspace that Orca could open a terminal in/, '$1 上沒有可以讓 Orca 開終端機的工作區'],
+  [/^The server of this connection was changed;.*/, '這個連線的伺服器已變更，請到資料來源設定重新輸入密碼'],
+  [/^The SSH host of this connection was changed;.*/, '這個連線的 SSH 主機已變更，請到資料來源設定重新輸入 SSH 密碼'],
+  [/The connection to the other machine was lost$/, '與另一台主機的連線中斷了'],
+  [/The terminal on the other machine was closed$/, '另一台主機上的 Orca 終端機已關閉'],
+  [/A part of what the other machine sent was lost$/, '另一台主機傳來的資料有遺漏，已中斷連線'],
   [/^Java was not found\..*/, '找不到 Java，請安裝 JDK 11 以上版本，或在資料來源中設定 java 的路徑'],
   [/^Download the driver files first/, '請先下載驅動程式'],
   [/^Choose a database file/, '請指定資料庫檔案'],

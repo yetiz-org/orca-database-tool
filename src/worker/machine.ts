@@ -1,8 +1,8 @@
-import { execFile } from 'node:child_process'
 import { networkInterfaces } from 'node:os'
-import { join } from 'node:path'
 import { isLoopback } from '../shared/places.ts'
-import { type SshHost, sshHosts } from './ssh-config.ts'
+import type { Seat } from './far.ts'
+import { orca } from './orca.ts'
+import { type SshHost, sshHost, sshHosts } from './ssh-config.ts'
 
 /** The machine a workspace is on, as Orca knows it. */
 export interface Machine {
@@ -15,22 +15,6 @@ export interface Machine {
   /** It is this computer. */ here?: boolean
 }
 
-const BIN: Partial<Record<NodeJS.Platform, string>> = { darwin: 'orca', win32: 'orca.exe' }
-/** Asks Orca's own command: it tells what the plugin API leaves out, and nothing of how Orca signs in there. */
-const orca = (...args: string[]): Promise<any> =>
-  new Promise((ok, fail) => {
-    const bin = join(process.env['ORCA_APP_RESOURCES_PATH'] ?? '', 'bin', BIN[process.platform] ?? 'orca-ide')
-    execFile(bin, [...args, '--json'], { timeout: 15_000, maxBuffer: 2 ** 25, windowsHide: true }, (e, out) => {
-      try {
-        const r = JSON.parse(out)
-        if (r.ok) ok(r.result)
-        else fail(new Error(r.error?.message))
-      } catch {
-        // Its own message is the whole command line.
-        fail(new Error(`The orca command gave no answer${e?.code ? ` (${e.code})` : e?.killed ? ' in time' : ''}`))
-      }
-    })
-  })
 const sshName = async (id: string): Promise<string | undefined> =>
   (await orca('host', 'list')).hosts.find((h: any) => h.kind === 'ssh' && h.id === id)?.name
 
@@ -82,7 +66,27 @@ export async function machineOf(place: string, known?: string): Promise<Machine 
     ...(mine && there?.machineName && there.machineName === own?.machineName && there.platform === own.platform ? { here: true } : {})
   }
 }
+/** Whether a terminal of Orca can stand in where no SSH host leads there. */
+export const hasTerminal = (m: Machine): boolean => m.platform !== 'win32' && (!!m.self || m.id.startsWith('ssh:'))
+/** A workspace on the machine that Orca can open a terminal in, that of the place if there is one. */
+export async function seatOf(m: Machine, place: string): Promise<Seat> {
+  const ssh = m.id.startsWith('ssh:'),
+    seat = (workspace: string): Seat => ({ id: m.id, name: m.name, on, workspace }),
+    on = ssh ? [] : ['--environment', m.id]
+  if (place.startsWith('folder:')) return seat(place)
+  const own = /^(ssh|runtime):/.test(place) ? [] : ['--repo', `id:${place}`],
+    list = async (...a: string[]): Promise<any[]> => (await orca('worktree', 'list', ...on, ...a)).worktrees,
+    [w] = (await list(...own)).filter((x) => !ssh || x.hostId === m.id),
+    any = w ?? (own.length ? (await list())[0] : undefined)
+  if (!any) throw new Error(`${m.name} has no workspace that Orca could open a terminal in`)
+  return seat(`id:${any.id}`)
+}
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
+/** What an SSH host leads to now, and that it was found to be the machine. */
+export const proofOf = async (m: Machine, alias: string): Promise<string> => {
+  const h = await sshHost(alias)
+  return [m.id, h.user, h.host, h.port, ...h.jump].join(' ')
+}
 /** What may lead there: hosts of the config with its name or address, and the address itself. None of them is proof: names are given twice, and machines can share an address, each on a port of its own. */
 export async function waysTo(m: Machine): Promise<string[]> {
   const hosts = (await sshHosts()).filter((h) => !h.proxyCommand),

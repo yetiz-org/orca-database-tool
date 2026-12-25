@@ -1,3 +1,4 @@
+import type { Duplex } from 'node:stream'
 import type { Cell, Column, DataSource, ObjInfo, ObjRef, PlanNode, TableInfo, ValueKind } from '../../shared/types.ts'
 import type { Bound, ParamStyle } from '../../shared/sqlgen.ts'
 
@@ -15,6 +16,7 @@ export interface ConnectConfig {
   tunneled: boolean
   /** It goes out from another machine, so nothing may be reached from this one. */ away?: boolean
   timeoutMs: number
+  /** Opens files on the machine it goes out from, which has this name. */ far?: { name: string; lite: () => Promise<Duplex> }
 }
 
 export interface Sink {

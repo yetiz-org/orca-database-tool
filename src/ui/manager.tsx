@@ -89,7 +89,7 @@ function Manager({
   close: () => void
 }) {
   // Another workspace may come in view meanwhile; what was typed here stays.
-  const [{ place, by }] = useState(exit.value),
+  const [{ place, by, machine }] = useState(exit.value),
     all = useCell(allSources).map((s) => sourceOf(idAt(s.id, place))!),
     live = useCell(connected),
     now = useCell(project),
@@ -152,7 +152,11 @@ function Manager({
     for (const d of forms) {
       const id = d.source.id
       if (!unsaved(id) && !(d.isNew && id === cur)) continue
-      if (!(await drafts.get(id)!.save())) return setCur(id)
+      if (await drafts.get(id)!.save()) continue
+      const i = items.find((x) => x.ds?.id === id)
+      anchor.current = i?.key
+      setSel(new Set(i ? [i.key] : []))
+      return setCur(id)
     }
     if (!stay) close()
   }
@@ -347,7 +351,7 @@ function Manager({
           <Form
             key={d.source.id}
             from={all.find((s) => s.id === d.source.id) ?? d.source}
-            by={by}
+            by={by && (machine ?? by)}
             password={d.password}
             isNew={d.isNew}
             shown={d === shown}

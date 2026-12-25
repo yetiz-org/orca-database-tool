@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'preact/hooks'
 import type { Secrets } from '../shared/types.ts'
-import { NOWHERE, idAt } from '../shared/places.ts'
+import { NOWHERE, ORCA, idAt } from '../shared/places.ts'
 import { ApiError, call } from './api.ts'
 import { said, t } from './i18n.ts'
 import { Btn, Dlg, Icon, openDialog } from './kit.tsx'
@@ -16,12 +16,12 @@ function Route({ close }: { close: () => void }) {
   const [{ place, by, machine, address, other }] = useState(exit.value),
     [hosts, setHosts] = useState<Hosts>(),
     /** null leaves it to the plugin. */
-    [pick, setPick] = useState((!other && address) || (machine ? null : by)),
+    [pick, setPick] = useState(by === null ? (!other && address) || null : machine ? null : by),
     [secrets, setSecrets] = useState<Secrets>({}),
     [busy, setBusy] = useState(false),
     [error, setError] = useState<ApiError>(),
     /** One the config does not have. */
-    lone = address ?? (by && !machine && !hosts?.some((h) => h.alias === by) ? by : undefined)
+    lone = address ?? (by && by !== ORCA && !machine && !hosts?.some((h) => h.alias === by) ? by : undefined)
   useEffect(() => void call('ssh.hosts').then(setHosts, failed), [])
   const run = async (f: () => Promise<unknown>) => {
     setBusy(true)
@@ -83,7 +83,7 @@ function Route({ close }: { close: () => void }) {
             disabled={busy || (pick === null && by === null)}
             onClick={() =>
               void run(async () => {
-                if (pick) await call('route.test', { alias: pick, secrets })
+                if (pick) await call('route.test', { place, alias: pick, secrets })
                 await set()
               })
             }
@@ -93,8 +93,8 @@ function Route({ close }: { close: () => void }) {
     >
       <p>
         {t(
-          '這個工作區在另一台主機。從這裡開啟的連線會先經由 SSH 到那台主機，再連到資料庫，所以 localhost 指的是那台主機。',
-          'This workspace is on another machine. Connections opened here go over SSH to that machine and from there to the database, so localhost means that machine.'
+          '這個工作區在另一台主機。從這裡開啟的連線會先到那台主機，再連到資料庫，所以 localhost 指的是那台主機。',
+          'This workspace is on another machine. Connections opened here go to that machine and from there to the database, so localhost means that machine.'
         )}
       </p>
       <div class="form">
@@ -125,9 +125,10 @@ function Route({ close }: { close: () => void }) {
               </option>
             ))}
           </optgroup>
+          <option value={`a:${ORCA}`}>{t('Orca 的終端機（較慢，不需要 SSH）', 'A terminal of Orca (slower, needs no SSH)')}</option>
           <option value="a:">{t('不經過那台主機，從這台電腦連線', 'Not that machine: connect from this computer')}</option>
         </select>
-        {pick && (
+        {pick && pick !== ORCA && (
           <>
             {secret('sshPassphrase', t('私鑰密碼', 'Key passphrase'))}
             {secret('sshPassword', t('SSH 密碼', 'SSH password'))}
@@ -153,11 +154,12 @@ function Route({ close }: { close: () => void }) {
 export function Exit() {
   const { place, by, machine, finding } = useCell(exit)
   if (!place || place === NOWHERE || finding) return null
+  const name = by === ORCA ? 'Orca' : by
   return (
     <button
       type="button"
       class="exit"
-      title={`${machine && by && machine !== by ? `SSH ${by} · ` : ''}${t('變更從哪台主機連線', 'Change where connections go out from')}`}
+      title={`${by === ORCA ? `${t('Orca 終端機', 'Orca terminal')} · ` : machine && by && machine !== by ? `SSH ${by} · ` : ''}${t('變更從哪台主機連線', 'Change where connections go out from')}`}
       onClick={() => routeDialog()}
     >
       <Icon n="plug" />
@@ -165,7 +167,7 @@ export function Exit() {
         {by === null
           ? t('選擇主機…', 'Pick a machine…')
           : by
-            ? t(`經由 ${machine ?? by}`, `Via ${machine ?? by}`)
+            ? t(`經由 ${machine ?? name}`, `Via ${machine ?? name}`)
             : t('從這台電腦連線', 'From this computer')}
       </span>
     </button>

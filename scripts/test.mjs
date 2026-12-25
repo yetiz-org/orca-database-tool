@@ -3,7 +3,7 @@ import { build } from 'esbuild'
 import { spawnSync } from 'node:child_process'
 import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
-import { beside, workerOptions } from './bundle.mjs'
+import { beside, helper, workerOptions } from './bundle.mjs'
 
 const root = join(import.meta.dirname, '..'),
   [suite = 'unit', ...names] = process.argv.slice(2)
@@ -22,6 +22,7 @@ try {
     sourcemap: 'inline',
     external: ['playwright-core']
   })
+  await build(helper(root, out))
   const r = spawnSync(
     process.execPath,
     [

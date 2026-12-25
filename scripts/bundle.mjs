@@ -31,3 +31,16 @@ export const workerOptions = (root) => ({
 })
 /** What runs beside the worker is a file of its own, next to the chunk that starts it. */
 export const beside = (root) => ({ 'sqlite-process': `${root}/src/worker/drivers/sqlite-process.ts` })
+/** What the worker sends to other machines is a file that needs nothing beside it. */
+export const helper = (root, outdir) => ({
+  entryPoints: { helper: `${root}/src/worker/far/helper.ts` },
+  outdir,
+  bundle: true,
+  format: 'esm',
+  platform: 'node',
+  target: 'node20',
+  legalComments: 'none',
+  minify: true,
+  absWorkingDir: root,
+  outExtension: { '.js': '.mjs' }
+})

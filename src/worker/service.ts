@@ -4,7 +4,20 @@ import { cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:
 import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { isDeepStrictEqual } from 'node:util'
-import { baseType, byNetwork, DIALECTS, isCql, isMy, isPg, kindOfType, literal, numbered, qualify, quoteId } from '../shared/dialects.ts'
+import {
+  baseType,
+  byNetwork,
+  DIALECTS,
+  fromThere,
+  isCql,
+  isMy,
+  isPg,
+  kindOfType,
+  literal,
+  numbered,
+  qualify,
+  quoteId
+} from '../shared/dialects.ts'
 import { classify, codeOnly, familyOf, hasComment, stripLeading } from '../shared/split.ts'
 import {
   type Part,
@@ -43,18 +56,19 @@ import {
 import { isSecret, parseUrl } from '../shared/url.ts'
 import { rebased } from '../shared/rebase.ts'
 import { type Account, hasAccounts } from '../shared/admin.ts'
-import { NOWHERE, baseId, idAt, onLoopback, placeIn } from '../shared/places.ts'
+import { NOWHERE, ORCA, baseId, goesTo, idAt, onLoopback, placeIn } from '../shared/places.ts'
 import { accountGrants, listAccounts } from './accounts.ts'
 import { type DataDiff, DataDiffer, type DiffStatus, diffChanges, stillSame } from './datadiff.ts'
 import { DbError, type Connection, type Driver, query, within, tryQuery } from './drivers/base.ts'
 import { downloadJars, missingJars } from './drivers/jdbc.ts'
-import { type Machine, isNamed, waysTo, whoCommand } from './machine.ts'
+import { type Machine, hasTerminal, isNamed, proofOf, seatOf, waysTo, whoCommand } from './machine.ts'
 import { Projects, gitDir, repoOf } from './projects.ts'
 import { Kept, Results, trimPage } from './results.ts'
 import { type Opened, Sessions, guard, hasTx, openConnection } from './sessions.ts'
-import { type Leg, openTunnel, runAt } from './tunnel.ts'
+import { leave } from './far.ts'
+import { type Leg, NoExit, openTunnel, runAt } from './tunnel.ts'
 import { SharedFolder, alone, answered, foldersFrom, isFolder } from './shared-folder.ts'
-import { sshHost, sshHosts } from './ssh-config.ts'
+import { sshHosts } from './ssh-config.ts'
 import {
   followRows,
   settle,
@@ -122,7 +136,9 @@ interface Found {
   /** When it began, then when it ended. */ since: number
   done: Promise<void>
   busy: boolean
+  /** Whether hosts that led there before are tried, too. */ again?: boolean
   /** The machine. */ name?: string
+  at?: Machine
   alias?: string
   address?: string
   /** Another machine answers at that address. */ other?: boolean
@@ -151,15 +167,18 @@ export class Service {
   private readonly unnamed = new Set<string>()
   private naming: { since: number; done: Promise<void> } | undefined
   private retry: NodeJS.Timeout | undefined
-  /** Secrets that could not be kept, by their name. */
-  private readonly memory = new Map<string, string>()
-  /** `places`: the host of ~/.ssh/config somebody chose to lead to a machine, or '' to connect from this computer; the machine goes by its id, or by the place while that is not known. `machines`: the id of the one a place is on. `proven`: hosts that did lead to a machine. `addresses`: where Orca itself reaches machines, which need no entry in that file. `hosts`: every one that ever led somewhere. */
+  /** Secrets that could not be kept, by their name, and the server each is for. */
+  private readonly memory = new Map<string, { value: string; to: string }>()
+  /** The servers each kept secret was entered for, by its name (see `goesTo`), or NOWHERE while another one takes its place. */
+  private entered: Record<string, string> = {}
+  /** `places`: the host of ~/.ssh/config somebody chose to lead to a machine, or '' to connect from this computer; the machine goes by its id, or by the place while that is not known. `machines`: the id of the one a place is on. `proven`: hosts that did lead to a machine. `addresses`: where Orca itself reaches machines, which need no entry in that file. `hosts`: every one that ever led somewhere. `keys`: the one of them that a machine found without asking keeps its own passwords by, whatever leads there later. */
   private routes: {
     places: Record<string, string>
     hosts: string[]
     machines?: Record<string, string>
     proven?: string[]
     addresses?: string[]
+    keys?: Record<string, string>
   } = { places: {}, hosts: [] }
   /** What was found out about places nobody chose a host for. */
   private readonly found = new Map<string, Found>()
@@ -213,6 +232,15 @@ export class Service {
       ((await this.host.storage.get('pairedProjects')) as Project[] | null) ?? []
     )
     this.routes = ((await this.host.storage.get('routes')) as typeof this.routes | null) ?? this.routes
+    const entered = (await this.host.storage.get('secretsFor')) as Service['entered'] | null
+    // Those kept by an earlier version are taken to be for the server there is now.
+    this.entered = {
+      ...Object.fromEntries(
+        this.raw.flatMap((s) => SECRET_FIELDS.flatMap((f) => this.secretNames(s.id, f).map((name) => [name, seenBy(s, f)] as const)))
+      ),
+      ...entered
+    }
+    if (!isDeepStrictEqual(entered, this.entered)) await this.host.storage.set('secretsFor', this.entered).catch(() => {})
     const dir = (await this.host.storage.get('folder')) as string | null
     this.folder = dir ? new SharedFolder(dir, clean) : undefined
     this.projects.strict = !!this.folder
@@ -247,10 +275,10 @@ export class Service {
   }
 
   // ---- data sources ------------------------------------------------------
-  /** The SSH host a source goes out from; '' for this computer. */
+  /** The SSH host a source goes out from, or ORCA; '' for this computer. */
   private hostOf(s: DataSource): string {
     const place = placeIn(s.id)
-    if (!place || s.direct || !byNetwork(s.kind)) return ''
+    if (!place || s.direct || !fromThere(s.kind)) return ''
     const alias = this.wayTo(place)
     // From here it could reach another server of the same address, and give it the password.
     if (place === NOWHERE) throw new DbError('Orca does not say yet which machine this workspace is on; try again', { code: 'NO_ROUTE' })
@@ -263,8 +291,35 @@ export class Service {
     return this.routes.machines?.[place] ?? place
   }
   private wayTo(place: string): string | undefined {
+    return this.picked(place) ?? this.found.get(place)?.alias
+  }
+  /** The one somebody chose. */
+  private picked(place: string): string | undefined {
     const { places } = this.routes
-    return places[this.machine(place)] ?? places[place] ?? this.found.get(place)?.alias
+    return places[this.machine(place)] ?? places[place]
+  }
+  /** What its own passwords are kept by. */
+  private keyOf(place: string): string {
+    const chosen = this.picked(place),
+      machine = this.machine(place)
+    if (chosen !== undefined && chosen !== ORCA) return this.isOthers(chosen, place) ? `${chosen} ${machine}` : chosen
+    return this.wayTo(place) === ''
+      ? ''
+      : (this.routes.keys?.[machine] ?? (this.wayTo(place) === undefined ? NOWHERE : `${ORCA}${machine}`))
+  }
+  /** Whether another machine has its own passwords by this name: a host in ~/.ssh/config can be led elsewhere. */
+  private isOthers(key: string, place: string): boolean {
+    const own = this.routes.machines?.[place]
+    return !!own && Object.entries(this.routes.keys ?? {}).some(([m, k]) => m !== own && k === key)
+  }
+  private keepKey(machine: string, key: string): Promise<void> {
+    if (this.routes.keys?.[machine]) return Promise.resolve()
+    return this.keepRoutes((r) => ({ keys: { ...r.keys, [machine]: key }, hosts: [...new Set([...r.hosts, key])] }))
+  }
+  /** What people know the machine by. */
+  private nameOf(place: string): string {
+    const way = this.wayTo(place)
+    return this.found.get(place)?.name ?? (way === ORCA ? 'Orca' : (way ?? ''))
   }
   /** What reads something kept and writes it back goes one after the other, or one takes back the change of another. */
   private oneByOne(f: () => Promise<void>): Promise<void> {
@@ -306,9 +361,11 @@ export class Service {
     const m = await this.host.machineOf(place, this.routes.machines?.[place])
     if (!m) return
     f.name = m.name
-    if (this.machine(place) !== m.id) await this.keepRoutes((r) => ({ machines: { ...r.machines, [place]: m.id } }))
+    f.at = m
+    if (this.routes.machines?.[place] !== m.id) await this.keepRoutes((r) => ({ machines: { ...r.machines, [place]: m.id } }))
     // Somebody may have chosen for another project there.
-    if (this.wayTo(place) !== undefined) return
+    if (this.picked(place) !== undefined) return
+    const before = this.routes
     if (m.here) {
       f.alias = ''
       return
@@ -320,18 +377,18 @@ export class Service {
     }
     const ways = await Promise.all(
         (await waysTo(m)).map(async (alias) => {
-          const h = await sshHost(alias),
-            proof = [m.id, h.user, h.host, h.port, ...h.jump].join(' ')
+          const proof = await proofOf(m, alias)
           // An SSH host of Orca has nothing but its name to go by.
           return { alias, proof, proven: m.id.startsWith('ssh:') || !!this.routes.proven?.includes(proof) }
         })
       ),
-      known = ways.find((w) => w.proven),
+      known = f.again ? undefined : ways.find((w) => w.proven),
       tries = known
         ? [{ ...known, key: '', why: undefined }]
         : await Promise.all(ways.map(async (w) => ({ ...w, ...(await this.ask(m, w.alias)) }))),
       right = tries.filter((x) => !x.why),
       [one] = right
+    let key = `${ORCA}${m.id}`
     // Which of them it is, only the person can tell.
     if (new Set(right.map((x) => x.key)).size > 1) {
       f.why = [`Several machines are called ${m.self}: ${right.map((x) => x.alias).join(', ')}`]
@@ -342,10 +399,50 @@ export class Service {
         proven: [...new Set([...(r.proven ?? []), one.proof])]
       }))
       f.alias = one.alias
+      // Passwords from before may be there by the name of the host, if it led to this machine then, too.
+      if (!before.hosts.includes(one.alias) || before.proven?.includes(one.proof)) key = one.alias
     } else {
       f.why = tries.map((x) => x.why!.message)
       f.other = tries.some((x) => x.alias === address && (x.why as DbError).code === 'OTHER_HOST')
     }
+    if (f.alias === undefined) {
+      if (!hasTerminal(m)) return
+      await this.keepKey(m.id, key)
+      f.alias = ORCA
+    } else await this.keepKey(m.id, this.isOthers(key, place) ? `${ORCA}${m.id}` : key)
+  }
+  /** Goes on over Orca when the SSH host found for a place cannot be reached. One that somebody chose stays. */
+  private async instead(place: string): Promise<boolean> {
+    const f = this.found.get(place)
+    if (this.picked(place) !== undefined || !f?.at || f.alias === ORCA || !hasTerminal(f.at)) return false
+    for (const x of this.found.values())
+      if (x.at?.id === f.at.id) {
+        x.alias = ORCA
+        x.since = Date.now()
+      }
+    this.host.post('sources', {})
+    return true
+  }
+  /** Forgets the SSH host found for a place when ~/.ssh/config leads it elsewhere now. */
+  private async checkFound(place: string): Promise<void> {
+    const f = this.found.get(place)
+    if (!f?.at || !f.alias || f.alias === ORCA || this.picked(place) !== undefined) return
+    const proof = await proofOf(f.at, f.alias)
+    if (!this.routes.proven?.includes(proof) && this.found.get(place) === f) this.found.delete(place)
+  }
+  /** SSH is faster, so while Orca stands in for it, it is tried again now and then, beside what goes on. */
+  private retrySsh(place: string): void {
+    const f = this.found.get(place)
+    if (f?.alias !== ORCA || f.busy || this.picked(place) !== undefined || Date.now() - f.since < 300_000) return
+    f.since = Date.now()
+    const next: Found = { since: f.since, busy: false, again: true, done: Promise.resolve() }
+    void this.lookFor(place, next)
+      .then(() => {
+        if (next.alias === undefined || next.alias === ORCA || this.found.get(place) !== f) return
+        this.found.set(place, next)
+        this.host.post('sources', {})
+      })
+      .catch(() => {})
   }
   /** Signs in to an SSH host to see whether it is the machine: the host key it has, or why it is not taken for it. */
   private async ask(m: Machine, alias: string): Promise<{ key: string; why?: Error }> {
@@ -362,25 +459,46 @@ export class Service {
   }
   /** Something to wait for while it is not known how to get to where a source is used. What was known stays in the same turn, before anybody can change it. */
   private lost(s: DataSource): Promise<void> | undefined {
-    return !s.direct && byNetwork(s.kind) && placeIn(s.id) && this.wayTo(placeIn(s.id)) === undefined
+    return !s.direct && fromThere(s.kind) && placeIn(s.id) && this.wayTo(placeIn(s.id)) === undefined
       ? this.find(placeIn(s.id), 3000)
       : undefined
   }
   /** The one way to a database. */
   private async connect(s: DataSource, catalog?: string, given = () => this.secretsOf(s)): Promise<Opened> {
+    const place = placeIn(s.id)
+    if (!s.direct) await this.checkFound(place)
     const lost = this.lost(s)
     if (lost) await lost
-    const alias = this.hostOf(s),
-      secrets = await given(),
-      exit = alias ? await this.legTo(alias) : null
-    // The passwords are those for the machine it was then.
-    if (this.hostOf(s) !== alias) throw new DbError('The way to this machine was changed meanwhile; try again')
-    return openConnection(s, secrets, catalog, exit, this.sessions.tunnels)
+    const way = this.hostOf(s),
+      key = this.keyOf(place),
+      secrets = await given()
+    this.retrySsh(place)
+    const open = async (way: string) => {
+      const exit = !way ? null : way === ORCA ? await this.terminalAt(place) : await this.legTo(way)
+      // The passwords are those for the machine it was then.
+      if (this.keyOf(place) !== key) throw new DbError('The way to this machine was changed meanwhile; try again')
+      return openConnection(s, secrets, catalog, exit, this.sessions.tunnels)
+    }
+    try {
+      return await open(way)
+    } catch (e) {
+      if (!way || !(e instanceof NoExit) || !(await this.instead(place))) throw e
+      return open(ORCA)
+    }
   }
-  private async legTo(alias: string, given: Secrets = {}): Promise<Leg> {
+  private async terminalAt(place: string): Promise<Leg> {
+    try {
+      const m = this.found.get(place)?.at ?? (await this.host.machineOf(place, this.routes.machines?.[place]))
+      if (!m) throw new Error('Orca does not say which machine this workspace is on')
+      return { orca: await seatOf(m, place) }
+    } catch (e: any) {
+      throw new NoExit(e.message)
+    }
+  }
+  private async legTo(alias: string, given: Secrets = {}): Promise<Extract<Leg, { secrets: Secrets }>> {
     // Without the config its name alone may lead anywhere.
     if (!this.routes.addresses?.includes(alias) && !(await sshHosts()).some((h) => h.alias === alias))
-      throw new DbError(`The SSH host ${alias} is no longer in ~/.ssh/config`)
+      throw new NoExit(`The SSH host ${alias} is no longer in ~/.ssh/config`)
     const secrets: Secrets = {}
     for (const f of HOST_FIELDS) {
       const v = given[f] ?? (await this.secret(`host:${alias}.${f}`))
@@ -392,40 +510,46 @@ export class Service {
   private secretName(s: DataSource, f: keyof Secrets): string {
     const place = placeIn(s.id),
       apart = place && (f === 'password' || f === 'options') && !s.direct && byNetwork(s.kind) && onLoopback(s),
-      host = apart ? (this.wayTo(place) ?? NOWHERE) : ''
+      host = apart ? this.keyOf(place) : ''
     return `${idAt(s.id, host)}.${f}`
   }
   private async secret(name: string): Promise<string | undefined> {
-    return this.memory.get(name) ?? (await this.host.secrets.get(name).catch(() => null)) ?? undefined
+    return this.memory.get(name)?.value ?? (await this.host.secrets.get(name).catch(() => null)) ?? undefined
   }
-  /** Keeps it in Orca's encrypted store, or only in memory when this computer has none. */
-  private async keepSecret(name: string, v: string | undefined): Promise<boolean> {
+  /** Keeps it in Orca's encrypted store, or only in memory when that takes nothing: false. What the store had stays there then. */
+  private async keepSecret(name: string, v: string | undefined, to = ''): Promise<boolean> {
     this.memory.delete(name)
     try {
       if (v === undefined) await this.host.secrets.delete(name)
       else await this.host.secrets.set(name, v)
       return true
     } catch {
-      if (!v) return true
-      this.memory.set(name, v)
+      this.memory.set(name, { value: v ?? '', to })
       return false
     }
   }
   /** Every name something of a source may be kept by. */
-  private secretNames(id: string): string[] {
-    return SECRET_FIELDS.flatMap((f) => [
-      `.${f}`,
-      ...(f === 'password' || f === 'options' ? this.routes.hosts.map((h) => `@${h}.${f}`) : [])
-    ]).map((x) => id + x)
+  private secretNames(id: string, field?: keyof Secrets): string[] {
+    return (field ? [field] : SECRET_FIELDS)
+      .flatMap((f) => [`.${f}`, ...(f === 'password' || f === 'options' ? this.routes.hosts.map((h) => `@${h}.${f}`) : [])])
+      .map((x) => id + x)
+  }
+  private keepEntered(change: Record<string, string | undefined>): Promise<void> {
+    return this.oneByOne(async () => {
+      const next = JSON.parse(JSON.stringify({ ...this.entered, ...change }))
+      if (isDeepStrictEqual(next, this.entered)) return
+      await this.host.storage.set('secretsFor', next)
+      this.entered = next
+    })
   }
   /** What to connect with. */
   private async secretsOf(s: DataSource): Promise<Secrets> {
-    const out = await this.stored(s),
+    const out = await this.stored(s, {}, true),
       name = this.secretName(s, 'password'),
       own = `${baseId(s.id)}.password`
     if (out.password === undefined && name !== own && ((await this.secret(own)) || this.folder?.hasPassword(baseId(s.id))))
       throw new DbError(
-        `On ${this.hostOf(s)}, localhost is another server than on this computer; enter its password in the data source settings`,
+        `On ${this.nameOf(placeIn(s.id))}, localhost is another server than on this computer; enter its password in the data source settings`,
         { code: 'NO_PASSWORD' }
       )
     if (out.password === undefined && name === own && this.folder?.hasPassword(baseId(s.id)))
@@ -438,21 +562,35 @@ export class Service {
   private namesOf(s: DataSource) {
     return SECRET_FIELDS.map((f) => [f, this.secretName(s, f)] as const)
   }
-  private async stored(s: DataSource): Promise<Secrets> {
+  private async stored(s: DataSource, given: Secrets = {}, ask = false): Promise<Secrets> {
     const out: Secrets = {}
     for (const [f, name] of this.namesOf(s)) {
       const v = await this.secret(name)
-      if (v !== undefined) out[f] = v
+      if (v === undefined) continue
+      if (seenBy(s, f) === (this.memory.get(name)?.to ?? this.entered[name])) out[f] = v
+      else if (ask && given[f] === undefined && (f === 'password' || (f === 'sshPassword' && s.ssh?.enabled)))
+        throw new DbError(
+          f === 'password'
+            ? 'The server of this connection was changed; enter its password again in the data source settings'
+            : 'The SSH host of this connection was changed; enter its password again in the data source settings',
+          { code: 'NO_PASSWORD' }
+        )
     }
     return out
   }
   /** Tells whether all are kept for good. An empty one is removed, except where it says that a server on another machine asks for none. */
-  private async keepSecrets(names: ReturnType<Service['namesOf']>, given: Secrets): Promise<boolean> {
+  private async keepSecrets(s: DataSource, names: ReturnType<Service['namesOf']>, given: Secrets): Promise<boolean> {
     let kept = true
     for (const [f, name] of names) {
-      const v = given[f]
+      const v = given[f],
+        to = seenBy(s, f),
+        moved = this.entered[name] !== to
       if (v === undefined) continue
-      kept = (await this.keepSecret(name, v || (name.includes('@') ? '' : undefined))) && kept
+      // Whatever goes wrong on the way, the one from before is never taken for the new server.
+      if (moved) await this.keepEntered({ [name]: NOWHERE })
+      const stored = await this.keepSecret(name, v || (name.includes('@') ? '' : undefined), to)
+      if (moved && stored) await this.keepEntered({ [name]: to })
+      kept &&= stored || !v
     }
     return kept
   }
@@ -555,8 +693,8 @@ export class Service {
           place: at,
           by: by ?? null,
           ...(found?.name && by === found.alias ? { machine: found.name } : {}),
-          ...(by === undefined && found?.address ? { address: found.address } : {}),
-          ...(by === undefined && found?.other ? { other: true } : {}),
+          ...((by === undefined || by === ORCA) && found?.address ? { address: found.address } : {}),
+          ...((by === undefined || by === ORCA) && found?.other ? { other: true } : {}),
           ...(by === undefined && found?.busy ? { finding: true } : {}),
           ...(by === undefined && found?.why?.length ? { why: found.why } : {})
         },
@@ -602,7 +740,7 @@ export class Service {
         },
         secrets.password === undefined || names[0]![1].includes('@') ? undefined : { id: s.id, has: !!secrets.password }
       )
-      const kept = await this.keepSecrets(names, secrets)
+      const kept = await this.keepSecrets(source, names, secrets)
       if (!same) this.sessions.closeWhere((d) => baseId(d) === s.id)
       this.host.post('sources', {})
       return { source: { ...s, id: source.id }, kept }
@@ -627,7 +765,10 @@ export class Service {
       const names = this.secretNames(s.id)
       for (const [i, name] of this.secretNames(from.id).entries()) {
         const v = await this.secret(name)
-        if (v !== undefined) await this.keepSecret(names[i]!, v)
+        if (v === undefined) continue
+        const to = this.memory.get(name)?.to ?? this.entered[name] ?? NOWHERE
+        await this.keepEntered({ [names[i]!]: to })
+        await this.keepSecret(names[i]!, v, to)
       }
       this.host.post('sources', {})
       return { ...s, id: idAt(s.id, placeIn(p.id)) }
@@ -669,6 +810,7 @@ export class Service {
       await this.update((l) => l.filter((x) => x.id !== id))
       this.sessions.closeWhere((d) => baseId(d) === id)
       for (const name of this.secretNames(id)) await this.keepSecret(name, undefined)
+      await this.keepEntered(Object.fromEntries(this.secretNames(id).map((name) => [name, undefined])))
       this.host.post('sources', {})
     },
     /** What choosing this folder would do; the folders to go on with from what was typed. */
@@ -762,24 +904,32 @@ export class Service {
         was = this.wayTo(p.place)
       if (!p.place || p.place === NOWHERE) throw new DbError('Open a workspace first')
       if (was !== p.alias && !p.force && this.sessions.inTx(here)) throw new DbError('A transaction is still open', { code: 'IN_TX' })
-      if (p.alias)
+      if (p.alias && p.alias !== ORCA)
         for (const f of HOST_FIELDS)
           if (p.secrets?.[f] !== undefined) await this.keepSecret(`host:${p.alias}.${f}`, p.secrets[f] || undefined)
       await this.keepRoutes((r) => {
         const { [p.place]: _, [machine]: __, ...places } = r.places
         return {
           places: p.alias === null ? places : { ...places, [machine]: p.alias },
-          hosts: [...new Set([...r.hosts, ...(p.alias ? [p.alias] : [])])]
+          hosts: [...new Set([...r.hosts, ...(p.alias && p.alias !== ORCA ? [p.alias] : [])])]
         }
       })
+      if (p.alias === ORCA) await this.keepKey(machine, `${ORCA}${machine}`)
+      const key = this.keyOf(p.place)
+      if (p.alias && !this.routes.hosts.includes(key)) await this.keepRoutes((r) => ({ hosts: [...r.hosts, key] }))
       for (const place of this.found.keys()) if (this.machine(place) === machine) this.found.delete(place)
       if (was !== this.wayTo(p.place)) this.sessions.closeWhere(here)
       await this.find(p.place, 0)
       this.host.post('sources', {})
     },
-    /** Signs in to a host of ~/.ssh/config. */
-    'route.test': async (p: { alias: string; secrets?: Secrets }) => {
-      const t = await openTunnel([await this.legTo(p.alias, p.secrets)], { host: '127.0.0.1', port: 0 }, this.hostKeys, 15000)
+    /** Signs in to a host of ~/.ssh/config, or opens the terminal of Orca. */
+    'route.test': async (p: { place: string; alias: string; secrets?: Secrets }) => {
+      const t = await openTunnel(
+        [p.alias === ORCA ? await this.terminalAt(p.place) : await this.legTo(p.alias, p.secrets)],
+        { host: '127.0.0.1', port: 0 },
+        this.hostKeys,
+        15000
+      )
       t.close()
     },
     /** Reads .env files of local workspaces for connection URLs. Runs only when asked. */
@@ -1917,7 +2067,7 @@ export class Service {
   /** Connects with settings that may not be saved yet, for one question. */
   private async probe<T>(p: { source: DataSource; secrets?: Secrets }, ask: (c: Connection, d: Driver) => Promise<T>): Promise<T> {
     const { conn, driver, release } = await this.connect(clean(p.source), undefined, async () => {
-      const old = await this.stored(p.source),
+      const old = await this.stored(p.source, p.secrets, true),
         { secrets } = hideOptions(clean(p.source), p.secrets, old)
       return { ...old, ...Object.fromEntries(Object.entries(secrets).filter(([, v]) => v !== undefined)) }
     })
@@ -2562,6 +2712,7 @@ export class Service {
     await within(Promise.all(running.map((j) => j.ended)), 2000)
     await within(Promise.all([...this.imports.keys()].map((id) => this.endImport(id, false))), 2000)
     await this.sessions.closeAll()
+    await within(leave(), 2000)
     await within(this.saving, 2000)
     this.folder?.unfollow()
     this.folder = undefined
@@ -2731,7 +2882,7 @@ function clean(s: DataSource): DataSource {
   if (!name?.trim()) throw new DbError('Enter a name')
   if (
     jdbc?.url &&
-    (/(pass|passwd|password|passphrase|passcode|credentials?|pwd|token|secret|private[-_]?key|access[-_]?key|api[-_]?key)\s*=\s*(?!(true|false)([;&\s]|$))[^;&\s]+/i.test(
+    (/(pass|passwd|password|passphrase|passcode|credentials?|pwd|token|secret|(secret|private|access|api)[-_]?key)\s*=\s*(?!(true|false)([;&\s]|$))[^;&\s]+/i.test(
       jdbc.url
     ) ||
       /\/\/[^/@?;]*:[^/@?;]+@|:[^/@:?;]+\/[^/@?;]+@/.test(jdbc.url))
@@ -2763,6 +2914,8 @@ function clean(s: DataSource): DataSource {
     })
   ) as DataSource
 }
+/** The servers that get to see a secret of a source. The passphrase of a key goes to none. */
+const seenBy = (s: DataSource, f: keyof Secrets): string => (f === 'sshPassphrase' ? '' : goesTo(s)[f === 'sshPassword' ? 'ssh' : 'db'])
 /** Moves options that are secrets by their name out of the source, which is stored as plain text. */
 function hideOptions(source: DataSource, given: Secrets | undefined, old: Secrets): { source: DataSource; secrets: Secrets } {
   const before = old.options ? (JSON.parse(old.options) as Record<string, string>) : {},

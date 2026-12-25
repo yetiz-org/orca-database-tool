@@ -2,7 +2,7 @@
 import { build } from 'esbuild'
 import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { beside, workerOptions } from './bundle.mjs'
+import { beside, helper, workerOptions } from './bundle.mjs'
 
 const root = join(import.meta.dirname, '..'),
   dist = join(root, 'dist')
@@ -16,6 +16,7 @@ const worker = await build({
   minify: true,
   metafile: true
 })
+await build(helper(root, dist))
 const ui = await build({
   entryPoints: [join(root, 'src/ui/main.tsx')],
   bundle: true,

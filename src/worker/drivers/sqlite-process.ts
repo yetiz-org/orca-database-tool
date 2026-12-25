@@ -1,11 +1,19 @@
+import { existsSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads'
 import type { Column } from '../../shared/types.ts'
 import type { RunInfo, RunOptions } from './base.ts'
 import { LiteCore } from './sqlite-core.ts'
 
 export type ToLite =
-  | { do: 'open'; file: string; readOnly: boolean }
-  | { do: 'run'; sql: string; options: RunOptions }
+  | {
+      do: 'open'
+      file: string
+      readOnly: boolean
+      /** Makes a new one. */ create: boolean
+      /** The name of another machine. */ on?: string
+    }
+  | { do: 'run'; sql: string; options: RunOptions; /** Batches to send before the first of them is answered. */ ahead?: number }
   | { do: 'exec'; sql: string }
   | { do: 'more'; more: boolean }
   | { do: 'stop' }
@@ -35,13 +43,22 @@ const fail = (e: any) =>
   say({ error: { message: e.message, ...(e.code ? { code: String(e.code) } : {}), ...(e.pos ? { pos: e.pos } : {}) }, ...tx() })
 let db: LiteCore | undefined,
   stop = false,
-  more: ((v: boolean) => void) | undefined
+  more: ((v: boolean) => void) | undefined,
+  /** Batches that may go out unasked, or none are wanted any more. */ credit = 0,
+  enough = false
 const on = async (m: ToLite): Promise<void> => {
   try {
-    if (m.do === 'more') more?.(m.more)
-    else if (m.do === 'stop') stop = true
+    if (m.do === 'more') {
+      if (more) more(m.more)
+      else if (m.more) credit++
+      else enough = true
+      more = undefined
+    } else if (m.do === 'stop') stop = true
     else if (m.do === 'open') {
-      db = await LiteCore.open(m.file, m.readOnly, () => stop || (!!flag && Atomics.load(flag, 0) === 1))
+      const file = m.file.replace(/^~(?=[/\\])/, homedir())
+      if (file !== ':memory:' && !m.create && !existsSync(file))
+        throw new Error(`File not found${m.on ? ` on ${m.on}` : ''}: ${file}. Set the option create = true to make a new database.`)
+      db = await LiteCore.open(file, m.readOnly, () => stop || (!!flag && Atomics.load(flag, 0) === 1))
       say({ done: {} })
     } else if (m.do === 'close') {
       try {
@@ -55,7 +72,9 @@ const on = async (m: ToLite): Promise<void> => {
       db!.exec(m.sql)
       say({ done: {}, ...tx() })
     } else {
-      stop = false
+      stop = enough = false
+      credit = m.ahead ?? 0
+      more = undefined
       say({
         done: await db!.run(
           m.sql,
@@ -63,8 +82,14 @@ const on = async (m: ToLite): Promise<void> => {
             columns: (columns) => say({ columns }),
             rows: (rows) =>
               new Promise<boolean>((ok) => {
-                more = ok
                 say({ rows })
+                if (enough) ok(false)
+                else if (!credit) more = ok
+                else {
+                  credit--
+                  // What has come meanwhile is heard first.
+                  setImmediate(() => ok(!enough))
+                }
               })
           },
           m.options
