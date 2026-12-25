@@ -2731,7 +2731,7 @@ function clean(s: DataSource): DataSource {
   if (!name?.trim()) throw new DbError('Enter a name')
   if (
     jdbc?.url &&
-    (/(pass|passwd|password|passphrase|passcode|credentials?|pwd|token|secret|private_?key|access_?key|api_?key)\s*=\s*(?!(true|false)\b)[^;&\s]+/i.test(
+    (/(pass|passwd|password|passphrase|passcode|credentials?|pwd|token|secret|private[-_]?key|access[-_]?key|api[-_]?key)\s*=\s*(?!(true|false)([;&\s]|$))[^;&\s]+/i.test(
       jdbc.url
     ) ||
       /\/\/[^/@?;]*:[^/@?;]+@|:[^/@:?;]+\/[^/@?;]+@/.test(jdbc.url))

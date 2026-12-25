@@ -167,12 +167,14 @@ test('passwords: encrypted store, memory only without one, never in plain storag
     if (secrets) assert.match(h.host.secretData.get('a.options')!, /k3y.*t0k/)
     assert.ok(!JSON.stringify([...h.host.data]).includes(PW))
     assert.ok((await h.m['tree.schemas']({ ds: 'a' })).length)
-    for (const x of ['PASSWORD', 'passcode', 'credential'])
+    for (const x of [`PASSWORD=${PW}`, `passcode=${PW}`, `credential=${PW}`, 'password=true!x', 'access-key=k3y'])
       await assert.rejects(
-        h.m['ds.save']({ source: { id: 'b', name: 'x', kind: 'jdbc', jdbc: { url: `jdbc:h2:x;${x}=${PW}` } } }),
+        h.m['ds.save']({ source: { id: 'b', name: 'x', kind: 'jdbc', jdbc: { url: `jdbc:h2:x;${x}` } } }),
         /password field/
       )
-    await h.m['ds.save']({ source: { id: 'b', name: 'x', kind: 'jdbc', jdbc: { url: 'jdbc:h2:x;useCredentials=true' } } })
+    await h.m['ds.save']({
+      source: { id: 'b', name: 'x', kind: 'jdbc', jdbc: { url: 'jdbc:h2:x;useCredentials=true;storesPassword=false' } }
+    })
     await h.m['ds.delete']({ id: 'a' })
     assert.equal(h.host.secretData.size, 0)
     await h.service.stop()

@@ -132,6 +132,7 @@ export interface Draft {
   /** Whether it is saved now; if not, the form says why. */
   save: () => Promise<boolean>
 }
+export type Page = 'general' | 'security' | 'advanced'
 /** The settings of one connection. It stays while another one is shown, and so does what was typed. */
 export function Form({
   from,
@@ -139,6 +140,8 @@ export function Form({
   password,
   isNew,
   shown,
+  page: asked,
+  setPage,
   drafts,
   changed,
   saved,
@@ -150,6 +153,9 @@ export function Form({
   password: string | undefined
   isNew: boolean
   shown: boolean
+  /** The same for all forms. */
+  page: Page
+  setPage: (p: Page) => void
   drafts: Map<string, Draft>
   /** Its name, or whether it has changes. */
   changed: () => void
@@ -160,7 +166,6 @@ export function Form({
 }) {
   const [s, setS] = useState(from),
     [sec, setSec] = useState<Secrets>(password ? { password } : {}),
-    [page, setPage] = useState<'general' | 'security' | 'advanced'>('general'),
     [url, setUrl] = useState(''),
     [opts, setOpts] = useState(optionsText(from.options)),
     [base, setBase] = useState({ s, opts }),
@@ -405,7 +410,8 @@ export function Form({
     <input class="in" value={s[k] ?? ''} placeholder={ph} spellcheck={false} onInput={(e) => set({ [k]: e.currentTarget.value })} />
   )
   const net = s.kind !== 'sqlite' && s.kind !== 'jdbc',
-    sshable = byNetwork(s.kind)
+    sshable = byNetwork(s.kind),
+    page = asked === 'security' && !net && !sshable ? 'general' : asked
   return (
     <section class="edit" hidden={!shown}>
       <div class="body">
@@ -415,7 +421,7 @@ export function Form({
               ['general', t('一般', 'General')],
               ...(net || sshable ? [['security', net && sshable ? 'SSL / SSH' : net ? 'SSL' : 'SSH']] : []),
               ['advanced', t('進階', 'Advanced')]
-            ] as [typeof page, string][]
+            ] as [Page, string][]
           ).map(([k, l]) => (
             <button type="button" key={k} class={page === k ? 'on' : ''} onClick={() => setPage(k)}>
               {l}

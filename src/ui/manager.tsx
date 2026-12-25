@@ -18,7 +18,7 @@ import {
 } from './groups.tsx'
 import { t } from './i18n.ts'
 import { Btn, Dlg, Icon, type MenuItem, Spin, confirmBox, openDialog, openMenu, Tinted } from './kit.tsx'
-import { type Draft, Form, fresh } from './sources.tsx'
+import { type Draft, Form, type Page, fresh } from './sources.tsx'
 import { allSources, connected, failed, project, projects, refreshSources, useCell, within, exit, sourceOf } from './store.ts'
 import { idAt } from '../shared/places.ts'
 
@@ -100,6 +100,7 @@ function Manager({
     }),
     [seen, setSeen] = useState([first]),
     [cur, setCur] = useState(first.source.id),
+    [page, setPage] = useState<Page>('general'),
     drafts = useRef(new Map<string, Draft>()).current,
     [, changed] = useReducer((n: number) => n + 1, 0),
     [shut, setShut] = useState(new Set<string>()),
@@ -187,6 +188,7 @@ function Manager({
       folder = beside?.group ?? beside?.ds?.folder,
       to = beside?.project === undefined ? now : beside.project
     setSel(new Set())
+    setPage('general')
     show({ source: { ...s, id: idAt(s.id, place), ...(to ? { projects: [to] } : {}), ...(folder ? { folder } : {}) }, isNew: true })
   }
   const menu = (i: Item): MenuItem[] => {
@@ -349,6 +351,8 @@ function Manager({
             password={d.password}
             isNew={d.isNew}
             shown={d === shown}
+            page={page}
+            setPage={setPage}
             drafts={drafts}
             changed={() => changed(0)}
             saved={async (s) => {
