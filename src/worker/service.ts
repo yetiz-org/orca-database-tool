@@ -197,8 +197,6 @@ export class Service {
   private readonly kept = new Kept()
   /** Tabs for the main area of a workspace, until a workbench there takes them. */
   private waiting: { ws: string; tabs: unknown[] } | undefined
-  /** The workbenches that have asked for tabs since the worker started, by the name in their file. */
-  private readonly seen = new Set<string>()
   /** Workbench files being made on other machines, by workspace. */
   private readonly making = new Map<string, Promise<void>>()
   readonly files = new Files()
@@ -1906,17 +1904,17 @@ export class Service {
           return !p.tab || this.taken(5000)
         },
         homes = await this.homes()
-      // Asking first whether the file is still there takes a second or more. Orca goes on showing that one is not there, so otherwise it is made before.
-      if (p.tab && this.seen.delete(id) && (await show(benchFile(id)).catch(() => false))) return { opened: true }
       if (homes[id] !== w.id && Object.values(homes).includes(w.id)) {
         // One that was made with + before.
         if (await show('untitled.orcadb').catch(() => false)) return { opened: true }
-        const now = await this.homes()
-        await this.host.storage.set('workbenches', Object.fromEntries(Object.entries(now).filter(([, x]) => x !== w.id)))
+        await this.keepHomes((l) => Object.fromEntries(Object.entries(l).filter(([, x]) => x !== w.id)))
       }
       try {
+        // Each time: it may have been deleted, and Orca goes on showing that one it opened is not there.
         await this.benchAt(w)
       } catch (e) {
+        // One that was made before may still be there.
+        if (p.tab && homes[id] === w.id && (await show(benchFile(id)).catch(() => false))) return { opened: true }
         return { opened: false, reason: 'remote', why: (e as Error).message }
       }
       return (await show(benchFile(id)))
@@ -1925,14 +1923,12 @@ export class Service {
     },
     /** A workbench that is in sight asks for what is meant for it. Orca shows one of another workspace as in sight too, so it goes by where the file was first seen. */
     'workbench.take': async (p: { id: string }): Promise<unknown[]> => {
-      this.seen.add(p.id)
       let homes = await this.homes()
       if (!homes[p.id]) {
         const w = await this.focused()
         // One of another workspace can be loaded again while this one is in front. Here it can be told: the file is not there.
         if (!w || (w.local && !(await untitled(w.path)))) return []
-        homes = Object.fromEntries([...Object.entries(homes).slice(-199), [p.id, w.id]])
-        await this.host.storage.set('workbenches', homes)
+        homes = await this.keepHomes((l) => (l[p.id] ? l : Object.fromEntries([...Object.entries(l).slice(-199), [p.id, w.id]])))
         if (w.local) await ignoreUntitled(w.path).catch(() => {})
       }
       if (!this.waiting || this.waiting.ws !== homes[p.id]) return []
@@ -2071,8 +2067,8 @@ export class Service {
     }
     // One without a name is new, or of an earlier version.
     if (!made.id) await writeFile(file, JSON.stringify({ version: 1, tabs: [], ...made, id: (made.id = randomUUID()) }, null, 2) + '\n')
-    const homes = await this.homes()
-    if (homes[made.id] !== w.id) await this.host.storage.set('workbenches', { ...homes, [made.id]: w.id })
+    const { id } = made
+    await this.keepHomes((l) => (l[id] === w.id ? l : { ...l, [id]: w.id }))
   }
   /** Makes the workbench file of a workspace on another machine, the way its connections go, and notes which one it is. */
   private benchAt(w: { id: string; path: string; place?: string | undefined }): Promise<void> {
@@ -2102,11 +2098,20 @@ export class Service {
       })
     else if (this.found.get(place)?.at?.here) await makeBench(bench)
     else throw new DbError('It was set that connections of this workspace go out from this computer, so there is no way to that machine')
-    await this.host.storage.set('workbenches', { ...(await this.homes()), [bench.id]: home })
+    await this.keepHomes((l) => (l[bench.id] === home ? l : { ...l, [bench.id]: home }))
   }
   /** The workspace of each workbench file, by the name in it. */
   private async homes(): Promise<Record<string, string>> {
     return ((await this.host.storage.get('workbenches')) as Record<string, string> | null) ?? {}
+  }
+  private async keepHomes(change: (l: Record<string, string>) => Record<string, string>): Promise<Record<string, string>> {
+    let now = {}
+    await this.oneByOne(async () => {
+      const was = await this.homes()
+      now = change(was)
+      if (now !== was) await this.host.storage.set('workbenches', now)
+    })
+    return now
   }
   private async taken(ms: number): Promise<boolean> {
     for (let t = 0; this.waiting && t < ms; t += 25) await new Promise((ok) => setTimeout(ok, 25))

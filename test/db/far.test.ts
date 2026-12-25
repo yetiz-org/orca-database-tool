@@ -242,9 +242,15 @@ test('a workbench for the main area is made on the machine the workspace is on',
   writeFileSync(at, kept)
   const again = m['workbench.open']({ tab: { id: '3' } })
   await until(() => host.opened.length === 3)
-  assert.deepEqual([await m['workbench.take']({ id }), await again, s.started.length], [[{ id: '3' }], { opened: true }, 1])
+  assert.deepEqual([await m['workbench.take']({ id }), await again], [[{ id: '3' }], { opened: true }])
   assert.deepEqual(await m['workbench.open']({}), { opened: true })
   assert.equal(readFileSync(at, 'utf8'), kept)
+  // Its tab was closed and the file deleted: Orca would go on showing that it is not there.
+  rmSync(top, { recursive: true })
+  const back = m['workbench.open']({ tab: { id: '5' } })
+  await until(() => host.opened.length === 5)
+  assert.deepEqual(files(), [file])
+  assert.deepEqual([await m['workbench.take']({ id }), await back], [[{ id: '5' }], { opened: true }])
   // Deleted, it is made again.
   rmSync(top, { recursive: true })
   assert.deepEqual(await m['workbench.open']({}), { opened: true })
@@ -308,4 +314,33 @@ test('a workspace of another Orca on this computer needs no way there', async ()
   await see()
   assert.deepEqual(await m['workbench.open']({}), { opened: true })
   assert.equal(files().length, 1)
+})
+test('a workbench made before opens also when there is no way to its machine', async () => {
+  const s = await box(),
+    { root, files } = shop('no-way'),
+    { m, host, see } = await orca(machine, root)
+  await see()
+  assert.deepEqual(await m['workbench.open']({}), { opened: true })
+  const id = files()[0]!.split('/')[0]!
+  await m['route.set']({ place: 'A', alias: '' })
+  const late = m['workbench.open']({ tab: { id: '1' } })
+  await until(() => host.opened.length === 2)
+  assert.deepEqual([await m['workbench.take']({ id }), await late, s.started.length], [[{ id: '1' }], { opened: true }, 1])
+})
+test('workbenches noted at the same time are all kept', async () => {
+  await box()
+  const { root, files } = shop('at-once'),
+    { m, host, see } = await orca(machine, root),
+    { set } = host.storage
+  await host.storage.set('workbenches', { old: 'of before' })
+  await see()
+  // As slow as a disk can be.
+  host.storage.set = async (k, v) => {
+    await new Promise((ok) => setTimeout(ok, 200))
+    await set(k, v)
+  }
+  const made = m['workbench.open']({})
+  await until(() => files().length === 1)
+  await Promise.all([made, ...['a', 'b'].map((id) => m['workbench.take']({ id }))])
+  assert.deepEqual(await host.storage.get('workbenches'), { old: 'of before', a: 'w', b: 'w', [files()[0]!.split('/')[0]!]: 'w' })
 })
