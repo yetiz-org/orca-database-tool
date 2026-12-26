@@ -6,11 +6,11 @@ import { Accounts } from './admin.tsx'
 import { Console } from './console.tsx'
 import { Data } from './data.tsx'
 import { Diagram } from './diagram.tsx'
-import { Explorer } from './explorer.tsx'
+import { Explorer, sourceMenu } from './explorer.tsx'
 import { loadOutput } from './formats.tsx'
 import { t } from './i18n.ts'
 import { call } from './api.ts'
-import { Btn, Dialogs, Icon, Menu, Spin, Toasts, confirmBox, drag, openMenu } from './kit.tsx'
+import { Btn, Dialogs, Icon, Menu, type MenuItem, Spin, Toasts, confirmBox, drag, openMenu } from './kit.tsx'
 import {
   type Tab,
   badFile,
@@ -116,6 +116,7 @@ function Tag(p: {
   shut: () => unknown
   others: () => unknown
   all: () => unknown
+  more?: (() => MenuItem[]) | undefined
 }) {
   const box = useRef<HTMLDivElement>(null),
     shown = useCell(view)
@@ -142,7 +143,9 @@ function Tag(p: {
         openMenu(e, [
           { label: t('關閉', 'Close'), icon: 'x', run: p.shut },
           { label: t('關閉其他', 'Close others'), run: p.others },
-          { label: t('全部關閉', 'Close all'), run: p.all }
+          { label: t('全部關閉', 'Close all'), run: p.all },
+          null,
+          ...(p.more?.() ?? [])
         ])
       }
     >
@@ -225,6 +228,7 @@ function Tabs() {
                 shut={() => close(its)}
                 others={() => close(all.filter((x) => connOf(x) !== c))}
                 all={() => close(all)}
+                more={ds && (() => sourceMenu(ds))}
               />
             )
           })}

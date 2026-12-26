@@ -310,6 +310,12 @@ export function Menu({ onError }: { onError: (e: unknown) => void }) {
   }
   return <Items items={m.items} at={{ left: m.x, right: m.x, top: m.y, bottom: m.y }} run={run} close={close} />
 }
+interface Spot {
+  left: number
+  right: number
+  top: number
+  bottom: number
+}
 function Items({
   items: all,
   at,
@@ -319,25 +325,51 @@ function Items({
 }: {
   items: MenuItem[]
   /** The entry it belongs to, or a point. */
-  at: { left: number; right: number; top: number; bottom: number }
+  at: Spot
   /** Opened by pointing at it, so the focus stays where it was. */
   still?: boolean
   run: (f: () => unknown) => void
   close: () => void
 }) {
   const ref = useRef<HTMLDivElement>(null),
-    [sub, setSub] = useState<{ i: number; still: boolean; at: { left: number; right: number; top: number; bottom: number } }>()
+    ghost = useRef<HTMLDivElement>(null),
+    [sub, setSub] = useState<{ i: number; still: boolean; at: Spot }>()
   const buttons = () => [...ref.current!.querySelectorAll<HTMLElement>(':scope > button:not(:disabled)')]
   useLayoutEffect(() => {
     setSub(undefined)
-    const b = ref.current!.getBoundingClientRect(),
-      fits = (x: number) => x >= 4 && x + b.width <= innerWidth - 4,
-      point = at.left === at.right,
-      // With no room on either side it goes below or above, never under the pointer.
-      beside = point ? undefined : [at.right, at.left - b.width].find(fits),
-      top = point ? at.top : beside !== undefined ? at.top - 5 : at.bottom + b.height > innerHeight ? at.top - b.height : at.bottom
-    ref.current!.style.left = `${beside ?? Math.max(4, Math.min(at.left, innerWidth - b.width - 6))}px`
-    ref.current!.style.top = `${Math.max(4, Math.min(top, innerHeight - b.height - 6))}px`
+    const { style } = ref.current!,
+      size = (max?: number) => {
+        style.maxWidth = max === undefined ? '' : `${max}px`
+        style.minWidth = max === undefined ? '' : '0px'
+        return ref.current!.getBoundingClientRect()
+      }
+    // Near the right edge it would be measured narrower than it gets.
+    style.left = '0px'
+    let b = size(),
+      left: number,
+      top = at.top
+    if (at.left === at.right) {
+      const more = ghost.current?.offsetWidth ?? 0
+      left = Math.max(4, Math.min(at.left, innerWidth - b.width - 6))
+      // Room for a menu beside it is kept from the start: moved later, it would slip away under the pointer.
+      if (more && left + b.width + more > innerWidth - 4 && left - more < 4) {
+        if (b.width + more > innerWidth - 8) b = size(Math.max(120, Math.min(b.width, innerWidth - 8 - Math.min(more, 100))))
+        left = Math.max(4, innerWidth - 4 - b.width - more)
+      }
+    } else {
+      const room = innerWidth - 4 - at.right,
+        beside = [at.right, at.left - b.width].find((x) => x >= 4 && x + b.width <= innerWidth - 4)
+      left = beside ?? at.right
+      top -= 5
+      // Long names take more lines: it covers neither the other entries nor what is under the pointer.
+      if (beside === undefined && room >= 80) b = size(room)
+      else if (beside === undefined) {
+        left = Math.max(4, Math.min(at.left, innerWidth - b.width - 6))
+        top = at.bottom + b.height > innerHeight ? at.top - b.height : at.bottom
+      }
+    }
+    style.left = `${left}px`
+    style.top = `${Math.max(4, Math.min(top, innerHeight - b.height - 6))}px`
     if (!still) buttons()[0]?.focus()
   }, [all])
   const items = all.filter((x, i, a) => x || (i > 0 && a[i - 1] && i < a.length - 1)),
@@ -345,13 +377,20 @@ function Items({
       const r = e.getBoundingClientRect()
       setSub({ i, still, at: r })
     },
-    inner = sub && items[sub.i]?.items
+    inner = sub && items[sub.i]?.items,
+    face = (x: MenuItem & object) => (
+      <>
+        {x.icon ? <Icon n={x.icon} /> : <span style={{ width: 14, flex: 'none' }} />}
+        {x.label}
+        {(x.key || x.items) && <span class="k">{x.items ? <Icon n="right" /> : x.key}</span>}
+      </>
+    )
   return (
     <div
       class="menu"
       role="menu"
       ref={ref}
-      style={{ left: at.right, top: at.top }}
+      style={{ left: 0, top: 0 }}
       onKeyDown={(e) => {
         const f = buttons(),
           on = document.activeElement as HTMLElement,
@@ -381,13 +420,16 @@ function Items({
             onMouseEnter={(e) => (x.items ? open(i, e.currentTarget, true) : setSub(undefined))}
             onClick={(e) => (x.items ? open(i, e.currentTarget, false) : run(x.run))}
           >
-            {x.icon ? <Icon n={x.icon} /> : <span style={{ width: 14 }} />}
-            {x.label}
-            {(x.key || x.items) && <span class="k">{x.items ? <Icon n="right" /> : x.key}</span>}
+            {face(x)}
           </button>
         ) : (
           <hr key={i} />
         )
+      )}
+      {at.left === at.right && items.some((x) => x?.items) && (
+        <div class="ghost" ref={ghost} aria-hidden="true">
+          {items.flatMap((x) => x?.items ?? []).map((x, i) => x && <div key={i}>{face(x)}</div>)}
+        </div>
       )}
       {inner && <Items key={`${sub.i} ${sub.still}`} items={inner} at={sub.at} still={sub.still} run={run} close={close} />}
     </div>

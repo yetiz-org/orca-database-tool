@@ -105,6 +105,8 @@ const GROUPS: [ObjKind, () => string][] = [
 ]
 const BROWSE = new Set<ObjKind>(['table', 'view', 'matview', 'collection', 'key'])
 
+/** What the tree offers for a connection, for its tab. */
+export let sourceMenu: (s: DataSource) => MenuItem[] = () => []
 /** The project in view, where one would name an entry. */
 const HEAD = '^'
 export function Explorer() {
@@ -413,7 +415,8 @@ export function Explorer() {
   const connectRow = async (r: Row) => {
     setLoading((s) => new Set(s).add(r.key))
     await connectAll(r.members)
-    const bad = r.members.filter((s) => nodes.some((x) => x.ds === s && data.get(x.key) instanceof Error))
+    // Of the connection or anything in it, also where a closed group hides it.
+    const bad = r.members.filter((s) => [...data].some(([k, v]) => v instanceof Error && `/${k}/`.includes(`/${s.id}/`)))
     if (bad.length) await reload(bad.map((s) => s.id))
     setLoading((s) => new Set([...s].filter((k) => k !== r.key)))
   }
@@ -515,7 +518,8 @@ export function Explorer() {
       () => connectRow(r),
       () => disconnect(r.members)
     )
-  const menu = (n: Node): MenuItem[] => {
+  /** `tab`: for the tab of a connection, which may not be in sight in the tree. */
+  const menu = (n: Node, tab = false): MenuItem[] => {
     const s = n.ds,
       d = s && DIALECTS[s.kind],
       write = !!s && !s.readOnly,
@@ -562,10 +566,10 @@ export function Explorer() {
         { label: t('尋找物件…', 'Find object…'), icon: 'search', key: `${mod}⇧O`, run: () => findDialog(s!) },
         runFile,
         ...make,
-        { label: t('重新整理', 'Refresh'), icon: 'refresh', run: () => refresh(n) },
+        ...(tab ? [] : [{ label: t('重新整理', 'Refresh'), icon: 'refresh', run: () => refresh(n) }]),
         live.includes(s!.id)
           ? { label: t('中斷連線', 'Disconnect'), icon: 'unplug', run: () => disconnect([s!]) }
-          : { label: t('連線', 'Connect'), icon: 'plug', run: () => connect(n) },
+          : { label: t('連線', 'Connect'), icon: 'plug', run: () => (tab ? connectRow(n.row!) : connect(n)) },
         {
           label: t('使用者與權限', 'Users and permissions'),
           icon: 'key',
@@ -619,10 +623,14 @@ export function Explorer() {
           : []),
         groupItem([s!], n.row!.project ? list.filter((x) => within(x, n.row!.project!)) : list),
         { label: t('複製一份', 'Duplicate'), icon: 'copy', run: () => call('ds.duplicate', { id: s!.id }) },
-        {
-          label: system ? t('隱藏系統 schema', 'Hide system schemas') : t('顯示系統 schema', 'Show system schemas'),
-          run: () => setSystem(!system)
-        },
+        ...(tab
+          ? []
+          : [
+              {
+                label: system ? t('隱藏系統 schema', 'Hide system schemas') : t('顯示系統 schema', 'Show system schemas'),
+                run: () => setSystem(!system)
+              }
+            ]),
         null,
         { label: t('移除…', 'Remove…'), icon: 'trash', danger: true, run: () => removeSources([s!]) }
       ]
@@ -1056,6 +1064,19 @@ export function Explorer() {
     } else return
     e.preventDefault()
   }
+  sourceMenu = (s) =>
+    menu(
+      nodes.find((x) => x.type === 'source' && x.ds!.id === s.id) ?? {
+        key: s.id,
+        type: 'source',
+        name: s.name,
+        icon: 'db',
+        ds: s,
+        depth: 0,
+        row: { key: s.id, ds: s, members: [s], project: at ? undefined : (s.projects?.[0] ?? null) }
+      },
+      true
+    )
   const chosen = nodes[i],
     source = chosen?.type === 'source' ? chosen : undefined,
     // The project in view is picked by its name above the list.

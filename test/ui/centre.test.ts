@@ -103,6 +103,59 @@ describe('the main area, what is kept, submitting and formats', { concurrency: f
       under = () => p.locator('.tabs:not(.conns) .tab span').allInnerTexts(),
       conn = (n: string) => p.locator('.conns .tab', { hasText: n })
     assert.deepEqual([await conns(), await under()], [['甲'], ['t', '甲 1']])
+    // What the sidebar offers for it, also while the tree is put away.
+    const item = (name: string) => p.locator('.menu').last().getByRole('menuitem', { name, exact: true }),
+      right = () => conn('甲').click({ button: 'right' }),
+      /** Each page is told of connections by itself, and a menu shows what was so when it was opened. */
+      offered = async (name: string) => {
+        for (let i = 0; i < 40; i++) {
+          await right()
+          if (await item(name).count()) return
+          await p.keyboard.press('Escape')
+          await p.waitForTimeout(50)
+        }
+        assert.fail(`${name} is not offered`)
+      },
+      labels = async (q: Page) => {
+        const l = await q.locator('.menu > button').allInnerTexts()
+        await q.keyboard.press('Escape')
+        return l
+      }
+    await right()
+    await shot(p, 'conn-menu')
+    const [close, others, all, ...rest] = await labels(p)
+    await node(side, '甲').click({ button: 'right' })
+    assert.deepEqual([close, others, all], ['關閉', '關閉其他', '全部關閉'])
+    // Those two are about the tree itself.
+    assert.deepEqual(
+      rest,
+      (await labels(side)).filter((x) => !['重新整理', '顯示系統 schema'].includes(x))
+    )
+    await right()
+    await item('群組').click()
+    await item('新群組…').click()
+    await p.locator('.dlg input[aria-label=名稱]').fill('組')
+    await p.locator('.dlg').getByRole('button', { name: '儲存' }).click()
+    await node(side, '組').waitFor()
+    // It is in a group now that is closed in the tree of this page.
+    await offered('中斷連線')
+    await item('中斷連線').click()
+    await side.locator('.node .live').first().waitFor({ state: 'detached' })
+    await offered('連線')
+    await item('連線').click()
+    await node(side, '組').locator('.live').waitFor()
+    await right()
+    await item('群組').click()
+    await item('移出群組').click()
+    await node(side, '組').waitFor({ state: 'detached' })
+    await right()
+    await item('新增主控台').click()
+    await p.locator('.tabs:not(.conns) .tab').nth(2).getByRole('button', { name: '關閉' }).click()
+    await p.locator('.tabs:not(.conns) .tab').nth(2).waitFor({ state: 'detached' })
+    await p.locator('.tabs:not(.conns) .tab', { hasText: /^t$/ }).click()
+    await right()
+    await item('設定…').click()
+    await p.locator('.dlg').getByRole('button', { name: '取消' }).click()
     await node(side, '乙').click()
     await side.waitForFunction(() => [...document.querySelectorAll('.node .nm')].filter((x) => x.textContent === 'uc_m').length === 2)
     const last = (name: string) => side.locator('.node', { has: side.locator('.nm', { hasText: new RegExp(`^${name}$`) }) }).last()

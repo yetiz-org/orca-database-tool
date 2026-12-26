@@ -77,6 +77,77 @@ describe('groups, whole projects and the page of all connections', { concurrency
     await until(async () => !(await p.locator('.live').count()))
     await bar('連線').waitFor()
   })
+  test('connected again, it shows no error of before, wherever that is', async () => {
+    const q = await h.page('panel', { width: 1100 }),
+      conn = (n: string) => p.locator('.conns .tab', { hasText: n }),
+      fold = async (on: boolean) => {
+        if ((await node('PRD').getAttribute('aria-expanded')) !== String(on)) await node('PRD').locator('.tw').click()
+      }
+    let broken = '',
+      read: string[] = []
+    await node('PRD').click()
+    await bar('連線').click()
+    await node('PRD').locator('.live').waitFor()
+    await h.show(q, 'w1')
+    await q.locator('.node', { hasText: 'PRD' }).first().click()
+    await p.route('**/*', async (r) => {
+      const body = r.request().postData() ?? ''
+      if (/tree\./.test(body)) read.push(body)
+      if (broken && body.includes(broken)) await r.fulfill({ json: { error: { message: 'gone', code: 'action_failed' } } })
+      else await r.fallback()
+    })
+    for (const n of ['Shop_PRD', 'Shop_DEV']) {
+      await node(n).click({ button: 'right' })
+      await menu('新增主控台')
+    }
+    await node('Shop_PRD').click()
+    await node('public').click()
+    for (const layer of ['tree.schemas', 'tree.objects'])
+      for (const shown of [true, false])
+        for (const from of ['group', 'tab']) {
+          const about = `${layer} ${shown} ${from}`
+          await fold(true)
+          if ((await node('Shop_PRD').getAttribute('aria-expanded')) !== 'true') await node('Shop_PRD').locator('.tw').click()
+          await node('public').waitFor()
+          if ((await node('public').getAttribute('aria-expanded')) !== 'true') await node('public').locator('.tw').click()
+          broken = layer
+          await node('Shop_PRD').click({ button: 'right' })
+          await menu('重新整理')
+          await p.locator('.node .bad-t', { hasText: 'gone' }).waitFor()
+          broken = ''
+          // Elsewhere, so that it stays open here.
+          await q.locator('.node', { hasText: 'Shop_PRD' }).first().click({ button: 'right' })
+          await q.getByRole('menuitem', { name: '中斷連線', exact: true }).click()
+          await node('PRD').locator('.live').waitFor({ state: 'detached' })
+          await fold(shown)
+          read = []
+          if (from === 'group') {
+            await node('PRD').click({ button: 'right' })
+            await menu('全部連線')
+          } else {
+            await conn('Shop_PRD').click({ button: 'right' })
+            await menu('連線')
+          }
+          await node('PRD').locator('.live').waitFor()
+          await until(async () => !(await node('PRD').locator('.spin').count()))
+          await fold(true)
+          await node('Shop_PRD').waitFor()
+          await p.waitForTimeout(150)
+          assert.equal(await p.locator('.node .bad-t').count(), 0, about)
+          assert.deepEqual(
+            read.filter((x) => /"ds\W+bp/.test(x)),
+            [],
+            about
+          )
+        }
+    await p.unroute('**/*')
+    await q.close()
+    await conn('Shop_DEV').click({ button: 'right' })
+    await menu('全部關閉')
+    await p.locator('.proj').click({ button: 'right' })
+    await menu('全部中斷連線')
+    await until(async () => !(await p.locator('.live').count()))
+  })
   test('an open transaction in a group is not lost without a word', async () => {
     await node('PRD').click()
     await bar('連線').click()

@@ -760,12 +760,34 @@ textarea.in {
   max-width: 320px;
   max-height: 80vh;
   overflow: auto;
+  overflow-wrap: anywhere;
   background: var(--pop);
   color: var(--pop-fg);
   border: 1px solid var(--line);
   border-radius: 8px;
   padding: 4px;
   box-shadow: 0 8px 28px rgb(0 0 0 / 0.25);
+}
+/* Beside another one there is little room in a sidebar. */
+.menu .menu {
+  min-width: 90px;
+}
+/* The widest entry of the menus in a menu, to know how wide they get. */
+.ghost {
+  position: fixed;
+  left: 0;
+  top: 0;
+  visibility: hidden;
+  min-width: 90px;
+  max-width: 320px;
+  border: 1px solid;
+  padding: 4px;
+}
+.ghost > div {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 4px 9px;
 }
 .menu button {
   display: flex;
@@ -794,6 +816,7 @@ textarea.in {
   margin: 4px 0;
 }
 .menu .k {
+  flex: none;
   margin-left: auto;
   color: var(--dim);
   font-size: 11px;

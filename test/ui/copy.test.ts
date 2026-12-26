@@ -140,13 +140,64 @@ describe('order, DDL, SQL files and copies', { concurrency: false }, () => {
   test('a menu within a menu fits a narrow sidebar', async () => {
     const q = await h.page('panel', { width: 300, height: 600 })
     await q.locator('.node', { hasText: '甲' }).click()
+    // Beside its entry and over nothing, wherever that menu was opened and the pointer came in.
+    const beside = async (name: string, entry: string, width: number, x: number) => {
+      await q.setViewportSize({ width, height: 600 })
+      await q.locator('.node', { hasText: name }).first().click({ button: 'right', position: { x, y: 8 } })
+      const on = q.locator('.menu').first().getByRole('menuitem', { name: entry, exact: true })
+      for (const part of [0.05, 0.5, 0.97]) {
+        const e = (await on.boundingBox())!,
+          px = e.x + e.width * part
+        await q.mouse.move(px, e.y + e.height / 2)
+        await q.locator('.menu .menu').waitFor()
+        const main = (await q.locator('.menu').first().boundingBox())!,
+          its = (await q.locator('.menu .menu').boundingBox())!,
+          about = JSON.stringify({ entry, width, x, part, main, its })
+        assert.ok(main.x >= 0 && main.x + main.width <= width && its.x >= 0 && its.x + its.width <= width && its.y >= 0, about)
+        assert.ok(its.y + its.height <= 600, about)
+        assert.ok(its.x >= main.x + main.width - 6 || its.x + its.width <= main.x + 6, about)
+        assert.ok(px < its.x || px >= its.x + its.width, about)
+        assert.ok(its.y < e.y + e.height && its.y + its.height > e.y, about)
+        // Nothing sticks out of it.
+        assert.ok(await q.locator('.menu .menu').evaluate((m) => m.scrollWidth <= m.clientWidth), about)
+        if (part === 0.5) await shot(q, `submenu-${width}-${x}-${entry}`)
+        await q.keyboard.press('Escape')
+        await q.locator('.menu .menu').waitFor({ state: 'detached' })
+        await q.mouse.move(e.x + 5, 2)
+      }
+      await q.keyboard.press('Escape')
+      await q.locator('.menu').waitFor({ state: 'detached' })
+    }
+    const all = (await h.host.storage.get('dataSources')) as { id: string; folder?: string }[]
+    for (const folder of ['', '正式環境資料庫', 'Production 正式環境', 'Production-Reporting-Cluster-Asia-Pacific']) {
+      if (folder) await h.host.storage.set('dataSources', all.map((s) => (s.folder ? { ...s, folder } : s)))
+      await h.reload()
+      await q.reload()
+      await q.locator('.node', { hasText: '甲' }).waitFor()
+      for (const [width, x] of [
+        [240, 60],
+        [280, 150],
+        [300, 280],
+        [340, 60],
+        [440, 420],
+        [900, 60]
+      ] as const)
+        await beside('甲', '群組', width, x)
+    }
+    await h.host.storage.set('dataSources', all)
+    await h.reload()
+    await q.reload()
+    await q.locator('.node', { hasText: '甲' }).click()
+    await q.locator('.node .nm', { hasText: 'uc_a' }).waitFor()
+    for (const width of [280, 300, 340]) await beside('uc_a', '匯出與匯入', width, 60)
+    await q.setViewportSize({ width: 300, height: 600 })
     await q.locator('.node .nm', { hasText: 'uc_a' }).click({ button: 'right' })
     await q.locator('.menu button', { hasText: '匯出與匯入' }).click()
     await q.getByRole('menuitem', { name: '執行 SQL 檔…' }).waitFor()
     const b = (await q.locator('.menu').last().boundingBox())!
     assert.ok(b.x >= 0 && b.x + b.width <= 300, JSON.stringify(b))
     const on = (await q.locator('.menu button.on').boundingBox())!
-    assert.ok(b.y >= on.y + on.height - 1 || b.y + b.height <= on.y + 1, 'not over the entry that opened it')
+    assert.ok(b.x >= on.x + on.width - 1 || b.x + b.width <= on.x + 1, 'not over the entry that opened it')
     await shot(q, 'submenu-narrow')
     await q.getByRole('menuitem', { name: '執行 SQL 檔…' }).click()
     await q.locator('.dlg').waitFor()
