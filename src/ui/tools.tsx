@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'preact/hooks'
 import { DIALECTS } from '../shared/dialects.ts'
 import { type TableDiff, diffSchemas, diffScript } from '../shared/diff.ts'
-import type { Cell, Column, DataSource, HistoryItem, ObjRef } from '../shared/types.ts'
+import type { Cell, Column, DataSource, HistoryItem, ObjRef, TableInfo } from '../shared/types.ts'
 import { call, runJob } from './api.ts'
 import { DataCompare } from './datadiff.tsx'
 import { Grid } from './grid.tsx'
@@ -117,6 +117,9 @@ export function Compare() {
 function CompareTables() {
   const [a, setA] = useState<Side>({ ds: '', catalog: '', schema: '' }),
     [b, setB] = useState<Side>({ ds: '', catalog: '', schema: '' }),
+    /** The only one to compare; with none, all of them. */
+    [table, setTable] = useState(''),
+    [tables, setTables] = useState<string[]>([]),
     [diff, setDiff] = useState<TableDiff[]>(),
     [on, setOn] = useState(new Set<string>()),
     [busy, setBusy] = useState(false),
@@ -127,14 +130,37 @@ function CompareTables() {
     kin = (s?: DataSource) =>
       s ? (/^(postgres|greenplum|cockroachdb|redshift)$/.test(s.kind) ? 'pg' : /^(mysql|mariadb)$/.test(s.kind) ? 'my' : s.kind) : '',
     mix = sa && sb && kin(sa) !== kin(sb)
+  // Those of both sides: one that only one of them has is a difference, too.
+  useEffect(() => {
+    let on = true
+    setTables([])
+    Promise.all(
+      [a, b]
+        .filter((s) => s.ds && s.schema)
+        .map((s) => call('tree.objects', { ds: s.ds, ...(s.catalog ? { catalog: s.catalog } : {}), schema: s.schema }))
+    ).then((l) => {
+      if (!on) return
+      const all = [...new Set(l.flat().flatMap((x) => (x.kind === 'table' ? [x.name] : [])))].sort()
+      setTables(all)
+      // Compared on, one that neither side has would look like no difference.
+      if (l.length === 2) setTable((x) => (all.includes(x) ? x : ''))
+    }, failed)
+    return () => {
+      on = false
+    }
+  }, [a.ds, a.catalog, a.schema, b.ds, b.catalog, b.schema])
   const go = async () => {
     setBusy(true)
     setDiff(undefined)
     try {
-      const [x, y] = await Promise.all(
-        [a, b].map((s) => call('tree.model', { ds: s.ds, ...(s.catalog ? { catalog: s.catalog } : {}), schema: s.schema }))
-      )
-      const d = diffSchemas(sb!.kind, x!, y!, b.schema)
+      const read = async (s: Side): Promise<TableInfo[]> => {
+        const at = { ...(s.catalog ? { catalog: s.catalog } : {}), schema: s.schema }
+        if (!table) return call('tree.model', { ds: s.ds, ...at })
+        const x = await call('tree.table', { ds: s.ds, ref: { ...at, name: table, kind: 'table' } })
+        return x ? [x] : []
+      }
+      const [x, y] = await Promise.all([read(a), read(b)])
+      const d = diffSchemas(sb!.kind, x, y, b.schema)
       setDiff(d)
       setOn(new Set(d.filter((z) => z.status === 'added' || (z.status === 'changed' && !z.error)).map((z) => z.name)))
       setCur(d.find((z) => z.status !== 'same')?.name ?? '')
@@ -159,6 +185,12 @@ function CompareTables() {
         <Pick label={t('以', 'Make')} v={b} set={setB} />
         <Icon n="right" />
         <Pick label={t('變成與它相同：', 'match')} v={a} set={setA} />
+        <select class="sel" aria-label={t('資料表', 'Table')} value={table} onChange={(e) => setTable(e.currentTarget.value)}>
+          <option value="">{t('所有資料表', 'All tables')}</option>
+          {(table && !tables.includes(table) ? [table, ...tables] : tables).map((x) => (
+            <option key={x}>{x}</option>
+          ))}
+        </select>
         <Btn kind="go" label={t('比較', 'Compare')} disabled={!sa || !sb || !!mix || busy} onClick={go} />
         {busy && <Spin />}
       </div>
@@ -171,8 +203,8 @@ function CompareTables() {
         <div class="empty">
           <p>
             {t(
-              '選擇兩個 schema 來比較資料表結構，並產生讓左邊變成與右邊相同的 SQL。',
-              'Pick two schemas to compare their tables and get the SQL that makes the left one match the right.'
+              '選擇兩個 schema 來比較資料表結構，並產生讓左邊變成與右邊相同的 SQL。沒有選資料表時，會比較全部。',
+              'Pick two schemas to compare their tables and get the SQL that makes the left one match the right. All tables are compared unless you pick one.'
             )}
           </p>
         </div>

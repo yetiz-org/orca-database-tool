@@ -302,7 +302,7 @@ test('without a way out nothing connects, whatever is asked', async () => {
       // Any other that takes a source has to be thought of here.
       const known = new Set([...Object.keys(asks), 'hello', 'ddl', 'plan']),
         quiet =
-          /^(ds\.(save|assign|url|duplicate|move|delete|disconnect|forgetHost|detect)|folder\.|project\.|route\.|ssh\.|jdbc\.|tx\.|session\.|result\.|job\.|file\.|import\.(rows|close)|datadiff\.(page|sql|apply)|history\.|workbench\.|kept\.|tabs\.)/
+          /^(data\.stop$|ds\.(save|assign|url|duplicate|move|delete|disconnect|forgetHost|detect)|folder\.|project\.|route\.|ssh\.|jdbc\.|tx\.|session\.|result\.|job\.|file\.|import\.(rows|close)|datadiff\.(page|sql|apply)|history\.|workbench\.|kept\.|tabs\.)/
       assert.deepEqual(
         Object.keys(service.methods).filter((x) => !known.has(x) && !quiet.test(x)),
         []

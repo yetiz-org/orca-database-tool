@@ -1,5 +1,5 @@
 import type { Cell, CheckInfo, ColumnInfo, DbKind, ForeignKeyInfo, IndexInfo, ObjRef, RowChange, TableInfo, ValueKind } from './types.ts'
-import { baseType, DIALECTS, isCql, isMy, isPg, kindOfType, literal, paginate, qualify, quoteId } from './dialects.ts'
+import { baseType, DIALECTS, isCql, isMy, isPg, kindOfType, literal, paginate, qualify, quoteId, prettyRef } from './dialects.ts'
 
 export interface Bound {
   sql: string
@@ -534,6 +534,10 @@ export function truncateTable(kind: DbKind, ref: ObjRef): string {
   if (kind === 'keyspaces') throw new Error('Amazon Keyspaces cannot empty a table; drop it and create it again')
   return `TRUNCATE TABLE ${qualify(kind, ref)}`
 }
+export const refreshView = (kind: DbKind, ref: ObjRef): string =>
+  kind === 'oracle'
+    ? `BEGIN DBMS_MVIEW.REFRESH(${literal(kind, qualify(kind, ref))}); END;`
+    : `REFRESH MATERIALIZED VIEW ${prettyRef(kind, ref)}`
 export function renameObject(kind: DbKind, ref: ObjRef, name: string): string {
   if (kind === 'mongodb') return `${mongoColl(ref.name)}.renameCollection(${JSON.stringify(name)})`
   if (kind === 'sqlserver') return `EXEC sp_rename ${literal(kind, qualify(kind, ref))}, ${literal(kind, name)}`

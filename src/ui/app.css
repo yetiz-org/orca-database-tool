@@ -450,6 +450,8 @@ textarea.in {
   font: 12px/1 var(--mono);
   min-height: 0;
   contain: strict;
+  /* Cells are selected, never their text; copying goes by the cells. */
+  user-select: none;
 }
 .grid .head {
   position: sticky;

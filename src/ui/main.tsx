@@ -6,10 +6,11 @@ import { Accounts } from './admin.tsx'
 import { Console } from './console.tsx'
 import { Data } from './data.tsx'
 import { Diagram } from './diagram.tsx'
-import { Explorer, sourceMenu } from './explorer.tsx'
+import { Explorer, sourceMenu, tableMenu } from './explorer.tsx'
 import { loadOutput } from './formats.tsx'
 import { t } from './i18n.ts'
 import { call } from './api.ts'
+import { showSettings } from './manager.tsx'
 import { Btn, Dialogs, Icon, Menu, type MenuItem, Spin, Toasts, confirmBox, drag, openMenu } from './kit.tsx'
 import {
   type Tab,
@@ -25,10 +26,12 @@ import {
   narrow,
   openConsole,
   recall,
+  refreshSources,
   resolveDs,
   openHere,
   setDoc,
   sourceOf,
+  settingsAsked,
   sources,
   sqlFile,
   stuck,
@@ -256,6 +259,7 @@ function Tabs() {
               shut={() => close([x])}
               others={() => close(tabs.filter((y) => y !== x))}
               all={() => close(tabs)}
+              more={'ref' in x && resolveDs(x) ? () => tableMenu(x) : undefined}
             />
           ))}
         </div>
@@ -279,7 +283,14 @@ function App() {
     bad = useCell(badFile),
     sql = useCell(sqlFile),
     n = useCell(doc).tabs.filter(inView).length,
-    [width, setWidth] = useState(270)
+    [width, setWidth] = useState(270),
+    ask = useCell(settingsAsked)
+  useEffect(() => {
+    if (!ask) return
+    settingsAsked.set(null)
+    // It may have been made just before.
+    refreshSources().then(() => showSettings(resolveDs(ask)), failed)
+  }, [ask])
   if (bad)
     return (
       <div class="empty">

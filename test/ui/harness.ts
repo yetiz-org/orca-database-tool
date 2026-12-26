@@ -57,7 +57,7 @@ window.alert = window.confirm = window.prompt = () => undefined;
 Object.defineProperty(navigator, 'clipboard', { value: undefined });
 window.saved = []; window.docText = ${JSON.stringify(o.doc?.text ?? '')};
 (() => {
-  const on = {}; let seq = 0;
+  const on = {}; let seq = __SEQ__;
   const post = async (path, body) => { const r = await fetch(path, { method: 'POST', body: JSON.stringify(body) }); const j = await r.json(); if (j.error) throw Object.assign(new Error(j.error.message), j.error); return j.output };
   const poll = async () => { for (;;) { try { const l = await post('/events', { after: seq }); for (const e of l) { seq = e.n; for (const f of on[e.event] ?? []) f(e.payload) } } catch {} await new Promise((r) => setTimeout(r, 100)) } }; poll();
   const replace = [];
@@ -176,7 +176,8 @@ export async function open(paths: Record<string, string> = {}) {
       }
       res.setHeader('content-type', 'text/html; charset=utf-8')
       res.setHeader('content-security-policy', CSP)
-      res.end(html)
+      // Orca tells a page what happens from then on, and nothing of before.
+      res.end(html.replace('__SEQ__', String(events.length)))
     } catch (e: any) {
       res.end(JSON.stringify({ error: { message: e.message, code: 'action_failed' } }))
     }

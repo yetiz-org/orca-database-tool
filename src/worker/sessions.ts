@@ -244,8 +244,11 @@ class Session {
   get connected(): boolean {
     return !!this.opened?.conn.open
   }
+  get connecting(): boolean {
+    return !!this.opening
+  }
   private async connection(): Promise<Opened> {
-    if (this.closed) throw new DbError('This session was closed')
+    if (this.closed) throw new DbError('This session was closed', { code: 'CLOSED' })
     if (this.opened && !this.opened.conn.open) {
       const lost = this.inTx
       void this.drop(undefined, false)
@@ -254,16 +257,29 @@ class Session {
         throw new DbError('The connection was lost, and the open transaction with it. Nothing in it was saved.', { code: 'TX_LOST' })
     }
     if (this.opened) return this.opened
-    this.opening ??= this.open().finally(() => {
-      this.opening = undefined
-    })
-    this.opened = await this.opening
+    if (!this.opening) {
+      // One that is stopped while connecting leaves it to the next. Nobody may see it as neither connecting nor connected.
+      this.opening = this.open().then(
+        (o) => {
+          this.opened = o
+          this.opening = undefined
+          return o
+        },
+        (e) => {
+          this.opening = undefined
+          this.changed()
+          throw e
+        }
+      )
+      this.changed()
+    }
+    const o = await this.opening
     if (this.closed) {
       void this.drop(undefined, false)
-      throw new DbError('This session was closed')
+      throw new DbError('This session was closed', { code: 'CLOSED' })
     }
     this.changed()
-    return this.opened
+    return o
   }
   private async drop(why = 'This session was closed', running = true): Promise<void> {
     const o = this.opened,
@@ -408,6 +424,8 @@ class Session {
 
 export class Sessions {
   private readonly map = new Map<string, Session>()
+  /** Those being closed, by data source. */
+  private readonly ending = new Map<string, Promise<void>>()
   private readonly timer: NodeJS.Timeout
   readonly tunnels: Tunnels
   constructor(
@@ -429,7 +447,12 @@ export class Sessions {
     let s = this.map.get(key)
     if (!s) {
       const source = this.sourceOf(ds)
-      this.map.set(key, (s = new Session(source, catalog, () => this.open(source, catalog), this.changed)))
+      const open = async () => {
+        // Until the old ones are gone, a tunnel that no longer answers would be taken again.
+        await within(this.ending.get(ds) ?? Promise.resolve(), 3000)
+        return this.open(source, catalog)
+      }
+      this.map.set(key, (s = new Session(source, catalog, open, this.changed)))
     }
     return s
   }
@@ -441,7 +464,10 @@ export class Sessions {
       const [d, c, p] = JSON.parse(k) as [string, string, string]
       if (test(d, c, p)) {
         this.map.delete(k)
-        void s.close()
+        const all = Promise.allSettled([this.ending.get(d), s.close()]).then(() => {
+          if (this.ending.get(d) === all) this.ending.delete(d)
+        })
+        this.ending.set(d, all)
       }
     }
     this.changed()
@@ -455,14 +481,17 @@ export class Sessions {
       }
     }
   }
-  stats(): { connected: string[]; transactions: number } {
-    const connected = new Set<string>()
+  stats(): { connected: string[]; connecting: string[]; transactions: number } {
+    const connected = new Set<string>(),
+      connecting = new Set<string>()
     let transactions = 0
     for (const [k, s] of this.map) {
-      if (s.connected) connected.add((JSON.parse(k) as string[])[0]!)
+      const ds = (JSON.parse(k) as string[])[0]!
+      if (s.connected) connected.add(ds)
+      if (s.connecting) connecting.add(ds)
       if (s.inTx) transactions++
     }
-    return { connected: [...connected], transactions }
+    return { connected: [...connected], connecting: [...connecting], transactions }
   }
   inTx(test: (ds: string, purpose: string) => boolean): boolean {
     return [...this.map].some(([k, s]) => {

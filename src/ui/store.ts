@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'preact/hooks'
+import { useEffect, useRef, useState } from 'preact/hooks'
 import { type DataSource, type ObjRef, type Project, bareKey } from '../shared/types.ts'
 import { ApiError, call, host, uuid } from './api.ts'
 import { said, t } from './i18n.ts'
@@ -86,6 +86,8 @@ export const inView = (x: Tab): boolean =>
   !project.value ||
   ((!x.project || x.project === project.value.key || also.includes(x.project)) && (x.at ?? exit.value.place) === exit.value.place)
 export const connected = new Cell_<string[]>([])
+/** Those that may still be stopped before they are. */
+export const connecting = new Cell_<string[]>([])
 export const secretsKept = new Cell_(true)
 export const doc = new Cell_<Doc>({ version: 1, tabs: [] })
 /** The open file is a plain .sql script: one console, whose text is the file. */
@@ -145,9 +147,24 @@ export const centre = new Cell_(true)
 /** A tab that has no place there yet, as the workbench of a workspace on another machine did not open, and why. */
 export const stuck = new Cell_<{ tab: Tab; why: string } | null>(null)
 /** Shows the workbench in the main area, with `tab` in it. On another machine its file may have to be made first. */
-export function openMain(tab?: Tab): ReturnType<typeof call<'workbench.open'>> {
+export function openMain(tab?: Tab | Asked, once = false): ReturnType<typeof call<'workbench.open'>> {
   const slow = setTimeout(() => toast(t('正在中間開啟工作台…', 'Opening the workbench in the main area…')), 1500)
-  return call('workbench.open', tab ? { tab } : {}).finally(() => clearTimeout(slow))
+  return call('workbench.open', { ...(tab ? { tab } : {}), ...(once ? { once } : {}) }).finally(() => clearTimeout(slow))
+}
+/** Sent to the main area like a tab, but the settings are shown over what is there and never get into the file. */
+interface Asked {
+  kind: 'settings'
+  ds?: string
+}
+/** Settings the sidebar wants to have shown here. */
+export const settingsAsked = new Cell_<Asked | null>(null)
+/** Whether the main area shows the settings of `ds`, or of the first connection. */
+export async function settingsInMain(ds?: DataSource): Promise<boolean> {
+  if (mode !== 'panel' || !centre.value) return false
+  return openMain({ kind: 'settings', ...(ds ? { ds: ds.id } : {}) }, true).then(
+    (r) => r.opened,
+    () => false
+  )
 }
 export function openTab(tab: Tab): void {
   if (mode !== 'panel' || !centre.value) return openHere(tab)
@@ -192,6 +209,30 @@ export function openHere(tab: Tab): void {
     return have ? { ...d, active: have.id } : { ...d, tabs: [...d.tabs, tab], active: tab.id }
   })
   view.set('tabs')
+}
+/** Those that show this object. */
+export const tabsOf = (ds: DataSource, r: ObjRef): Tab[] =>
+  doc.value.tabs.filter((x) => 'ref' in x && connOf(x) === ds.id && JSON.stringify(ref(x.ref)) === JSON.stringify(ref(r)))
+/** The tabs of an object that was renamed go on with it. */
+export function renamed(ds: DataSource, r: ObjRef, name: string): void {
+  if (name !== r.name) for (const x of tabsOf(ds, r)) patchTab(x.id, { title: name, ref: { ...r, name } } as Partial<Tab>)
+}
+const readers = new Map<string, () => unknown>()
+/** `read`: shows a tab as it is in the database now. */
+export function useReader(id: string, read: () => unknown): void {
+  const now = useRef(read)
+  now.current = read
+  useEffect(() => {
+    readers.set(id, () => now.current())
+    return () => void readers.delete(id)
+  }, [id])
+}
+/** Brings a tab to the front and reads it again; one that was not drawn yet does so by itself. */
+export function readAgain(id: string): void {
+  if (!doc.value.tabs.some((x) => x.id === id)) return
+  setDoc((d) => ({ ...d, active: id }))
+  // Drawn first, in case it has another name now.
+  setTimeout(() => readers.get(id)?.())
 }
 export function patchTab(id: string, patch: Partial<Tab>): void {
   setDoc((d) => ({ ...d, tabs: d.tabs.map((x) => (x.id === id ? ({ ...x, ...patch } as Tab) : x)) }))
@@ -277,7 +318,7 @@ function parseDoc(text: string): Doc {
   if (!Array.isArray(d.tabs)) throw new Error('tabs')
   return {
     version: 1,
-    tabs: d.tabs.filter((x) => x && typeof x.id === 'string' && typeof x.kind === 'string'),
+    tabs: d.tabs.filter((x) => x && typeof x.id === 'string' && x.id && typeof x.kind === 'string'),
     ...(d.active ? { active: d.active } : {}),
     ...(typeof d.id === 'string' ? { id: d.id } : {}),
     ...(Array.isArray(d.last) ? { last: d.last } : {}),
@@ -363,6 +404,7 @@ async function readSources(): Promise<void> {
   else if (tries < 6 || lost) setTimeout(() => n === asked && void refreshSources().catch(() => {}), 500 * 2 ** Math.min(tries++, 5))
   secretsKept.set(h.secrets)
   connected.set(h.connected)
+  connecting.set(h.connecting)
   // Sessions live in the worker, so a new worker means none of the old ones exist.
   if (epoch.value && epoch.value !== h.epoch)
     toast(
@@ -450,9 +492,13 @@ async function bootWorkbench(file: NonNullable<typeof host.document>, first: str
     if (document.hidden) return
     const tabs = await call('workbench.take', { id: doc.value.id! })
     if (!tabs.length) return
-    for (const x of tabs as Tab[]) openHere(x)
+    const all = tabs as (Tab | Asked)[],
+      own = all.filter((x) => x.kind !== 'settings')
+    for (const x of own) openHere(x)
     // It was opened from the sidebar, which has the same tree.
-    setDoc((d) => ({ ...d, bare: true }))
+    if (own.length) setDoc((d) => ({ ...d, bare: true }))
+    const ask = all.findLast((x) => x.kind === 'settings')
+    if (ask) settingsAsked.set(ask)
   }
   host.plugin.on('show', () => void take().catch(failed))
   document.addEventListener('visibilitychange', () => void take().catch(failed))
@@ -528,7 +574,10 @@ export async function boot(): Promise<void> {
     }
   }
   host.plugin.on('sources', () => void refreshSources())
-  host.plugin.on('connections', (p: { connected: string[] }) => connected.set(p.connected))
+  host.plugin.on('connections', (p: { connected: string[]; connecting: string[] }) => {
+    connected.set(p.connected)
+    connecting.set(p.connecting)
+  })
   let known: string | null | undefined
   // Also told of every terminal that opens or closes; only another workspace matters.
   host.on?.('workspace.changed', (p) => {

@@ -149,6 +149,7 @@ class MongoConnection implements Connection {
   version = ''
   open = true
   private active: { close(): Promise<void> } | undefined
+  private stopper = new AbortController()
   constructor(
     readonly client: MongoClient,
     public database: string,
@@ -156,6 +157,10 @@ class MongoConnection implements Connection {
   ) {}
   get db(): Db {
     return this.client.db(this.database)
+  }
+  /** For reads: closing a cursor waits until the first rows are there, but this ends them at once, on the server too. */
+  get signal(): AbortSignal {
+    return this.stopper.signal
   }
   async run(sql: string, sink: Sink, o: RunOptions = {}): Promise<RunInfo> {
     const s = parseShell(sql)
@@ -192,7 +197,7 @@ class MongoConnection implements Connection {
           return {}
         }
         if (m.name === 'count' || m.name === 'itcount' || m.name === 'size') {
-          await show([{ count: m.name === 'itcount' ? (await cursor.toArray()).length : await c.countDocuments(a[0] ?? {}) }])
+          await show([{ count: m.name === 'itcount' ? (await cursor.toArray()).length : await c.countDocuments(a[0] ?? {}, { signal: this.signal }) }])
           return {}
         }
         if (
@@ -221,7 +226,8 @@ class MongoConnection implements Connection {
     const only = () => {
       if (rest.length) throw new DbError(`${first.name}() cannot be followed by ${rest[0]!.name}()`)
     }
-    const opts = { promoteValues: true, promoteLongs: false }
+    const { signal } = this,
+      opts = { promoteValues: true, promoteLongs: false, signal }
     if (this.readOnly && s.calls.some((x) => writes(x.args))) throw new DbError('This data source is read-only')
     switch (first.name) {
       case 'find':
@@ -237,7 +243,7 @@ class MongoConnection implements Connection {
       case 'countDocuments':
       case 'count':
         only()
-        await show([{ count: await c.countDocuments(a[0] ?? {}, a[1]) }])
+        await show([{ count: await c.countDocuments(a[0] ?? {}, { ...a[1], signal }) }])
         return {}
       case 'estimatedDocumentCount':
         only()
@@ -385,6 +391,9 @@ class MongoConnection implements Connection {
     throw new DbError(`Unsupported database method ${call.name}`)
   }
   async cancel(): Promise<void> {
+    const now = this.stopper
+    this.stopper = new AbortController()
+    now.abort(new DbError('Cancelled'))
     await this.active?.close()
   }
   async close(): Promise<void> {
@@ -553,10 +562,11 @@ export const mongodb: Driver = {
     return [planFromJson('explain', stage)]
   },
   async browse(c, ref, o) {
-    const coll = (c as MongoConnection).client.db(ref.schema).collection(ref.name)
+    const { client, signal } = c as MongoConnection,
+      coll = client.db(ref.schema).collection(ref.name)
     const filter = o.where?.trim() ? (parseValue(o.where) as Document) : {},
       sort = o.orderBy?.trim() ? (parseValue(o.orderBy) as any) : undefined
-    let cur = coll.find(filter, { promoteLongs: false })
+    let cur = coll.find(filter, { promoteLongs: false, signal })
     if (sort) cur = cur.sort(sort)
     const docs = await cur
       .skip(o.offset)

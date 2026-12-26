@@ -302,7 +302,7 @@ export function Diagram({ tab }: { tab: Extract<Tab, { kind: 'diagram' }> }) {
                         ...(tab.catalog ? { catalog: tab.catalog } : {}),
                         ...(tab.schema ? { schema: tab.schema } : {}),
                         name: b.t.name,
-                        kind: 'table'
+                        kind: b.t.kind
                       })
                     }
                   >

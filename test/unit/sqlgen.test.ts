@@ -4,7 +4,7 @@ import { DIALECTS, literal, prettyId, quoteId } from '../../src/shared/dialects.
 import { diffSchemas, diffScript } from '../../src/shared/diff.ts'
 import { createFormatter, formatRows, guessTypes, parseDelimited, parseJsonRows } from '../../src/shared/formats.ts'
 import { splitParts } from '../../src/shared/rpc.ts'
-import { alterTable, changeSql, createTable, dropObject } from '../../src/shared/sqlgen.ts'
+import { alterTable, changeSql, createTable, dropObject, refreshView } from '../../src/shared/sqlgen.ts'
 import type { Column, DbKind, TableInfo } from '../../src/shared/types.ts'
 import { parseUrl } from '../../src/shared/url.ts'
 import { splitStatements } from '../../src/shared/split.ts'
@@ -78,6 +78,14 @@ test('alter table', () => {
   ])
   assert.deepEqual(alterTable('postgres', table, { ...table, columns: table.columns.map((c) => ({ ...c, was: c.name })) }), [])
   assert.throws(() => alterTable('sqlite', table, { ...table, columns: table.columns.map((c) => ({ ...c, was: c.name, type: 'BLOB' })) }))
+})
+test('a name is never more than a name', () => {
+  const ref = { schema: 'S', name: "x'); EXECUTE IMMEDIATE 'DROP TABLE T'; END; --", kind: 'matview' as const }
+  assert.equal(
+    refreshView('oracle', ref),
+    `BEGIN DBMS_MVIEW.REFRESH('"S"."x''); EXECUTE IMMEDIATE ''DROP TABLE T''; END; --"'); END;`
+  )
+  assert.equal(refreshView('oracle', { ...ref, name: 'V' }), `BEGIN DBMS_MVIEW.REFRESH('"S"."V"'); END;`)
 })
 test('schema comparison', () => {
   const b = structuredClone(table)

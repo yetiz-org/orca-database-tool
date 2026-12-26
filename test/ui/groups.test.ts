@@ -159,7 +159,7 @@ describe('groups, whole projects and the page of all connections', { concurrency
     await p.locator('.cm-content:visible').click()
     await p.keyboard.insertText('create temp table odbt_g(i int)')
     await p.keyboard.press('Control+Enter')
-    await p.getByRole('button', { name: '提交', exact: true }).waitFor()
+    await p.getByRole('button', { name: '提交', exact: true, disabled: false }).waitFor()
     await node('PRD').click()
     await bar('中斷連線').click()
     await dlg().getByText('中斷 Billing_PRD？').waitFor()
@@ -170,6 +170,11 @@ describe('groups, whole projects and the page of all connections', { concurrency
     await menu('全部中斷連線')
     await press('中斷並復原')
     await until(async () => !(await p.locator('.live').count()))
+    // Loaded again, it would connect by itself.
+    await p.locator('.tabs:not(.conns) .tab.on').getByRole('button', { name: '關閉' }).click()
+    await press('捨棄並關閉')
+    await p.locator('.tabs:not(.conns) .tab').waitFor({ state: 'detached' })
+    await until(async () => !((await h.host.storage.get('panel')) as { tabs: unknown[] }).tabs.length)
   })
   test('so does the project, and tells which could not', async () => {
     const good = await one('sd')
@@ -264,6 +269,9 @@ describe('groups, whole projects and the page of all connections', { concurrency
   })
   test('those picked together connect together', async () => {
     await ent('blog').click()
+    // One of them was opened in the tree, so that comes first.
+    assert.equal(await ent('blog').locator('.live').count(), 0)
+    await dlg().locator('aside .btn[title=中斷連線]').click()
     await dlg().locator('aside .btn[title=連線]').click()
     await ent('blog').locator('.live').waitFor()
     await dlg().locator('aside .btn[title=中斷連線]').click()

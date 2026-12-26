@@ -161,7 +161,7 @@ describe('a project on several machines', { concurrency: false }, () => {
     await form.locator('label:text-is("密碼") + .row input').fill('for box')
     await press('儲存')
     await node('Shop_LOCAL').waitFor()
-    assert.equal(await p.locator('.dlg').count(), 0)
+    await p.locator('.dlg').waitFor({ state: 'detached' })
     const made = ((await h.host.storage.get('dataSources')) as DataSource[]).find((s) => s.name === 'New there')!
     assert.deepEqual(
       [await h.host.secrets.get(`${made.id}@box.password`), await h.host.secrets.get(`${made.id}.password`)],
@@ -187,7 +187,7 @@ describe('a project on several machines', { concurrency: false }, () => {
     await press('儲存')
     await node('Straight').click()
     assert.match(await node('Straight').innerText(), /從這台電腦/)
-    await p.locator('.side .bar .btn[title=連線]').click()
+    // Opening it connects; the button would end that.
     await node('Straight').locator('.live').waitFor()
     assert.equal(ssh.forwards.length, n)
     const s = ((await h.host.storage.get('dataSources')) as DataSource[]).find((x) => x.name === 'Straight')!

@@ -1,17 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
-import { DIALECTS, isCql, prettyId, prettyRef, quoteId, fromThere } from '../shared/dialects.ts'
+import { DIALECTS, isCql, prettyId, prettyRef, fromThere } from '../shared/dialects.ts'
 import { hasAccounts, recompile, toggleTrigger, toggles } from '../shared/admin.ts'
-import { createSchema, dropObject, mongoColl, renameObject, truncateTable } from '../shared/sqlgen.ts'
+import { createSchema, dropObject, mongoColl, refreshView, renameObject, truncateTable } from '../shared/sqlgen.ts'
 import type { DataSource, ObjInfo, ObjKind, ObjRef, Project, TableInfo } from '../shared/types.ts'
 import { call, copyText, host } from './api.ts'
 import { said, t } from './i18n.ts'
 import { Btn, Icon, type MenuItem, Spin, mod, openMenu, promptBox, Tinted } from './kit.tsx'
-import { detectDialog, sourceDialog } from './manager.tsx'
+import { detectDialog, settingsClosed, sourceDialog } from './manager.tsx'
 import { databasesDialog, fresh, listable, othersDialog } from './sources.tsx'
 import {
+  type Tab,
   allSources,
   centre,
+  closeTab,
   connected,
+  connecting,
+  dirty,
   failed,
   project,
   mode,
@@ -20,9 +24,14 @@ import {
   openDdl as openDdlOf,
   openMain,
   openTab,
+  readAgain,
   refreshSources,
+  renamed,
+  resolveDs,
+  settingsInMain,
   sourceOf,
   sources,
+  tabsOf,
   toast,
   uid,
   useCell,
@@ -45,6 +54,7 @@ import {
   move as moveRows,
   removeSources,
   rowMenu,
+  someOn,
   useRowDrag,
   colorOf
 } from './groups.tsx'
@@ -61,6 +71,7 @@ interface Node {
   icon: string
   color?: string
   /** Behind the icon. */ tint?: string | undefined
+  /** Asked for on this tab, which then shows what became of it. */ tab?: string
   ds?: DataSource
   catalog?: string
   schema?: string
@@ -103,13 +114,19 @@ const GROUPS: [ObjKind, () => string][] = [
   ['type', () => t('型別', 'Types')],
   ['synonym', () => t('同義詞', 'Synonyms')]
 ]
+/** How the keys of all that is in the schema of `r` go on after the project and the like. */
+const schemaKey = (s: DataSource, r: ObjRef) => `${s.id}${r.catalog ? `/c:${r.catalog}` : ''}/s:${r.schema ?? ''}`
 const BROWSE = new Set<ObjKind>(['table', 'view', 'matview', 'collection', 'key'])
 
 /** What the tree offers for a connection, for its tab. */
 export let sourceMenu: (s: DataSource) => MenuItem[] = () => []
+/** The same for the tab of a table or another object. */
+export let tableMenu: (x: ObjTab) => MenuItem[] = () => []
+type ObjTab = Extract<Tab, { ref: ObjRef }>
 /** The project in view, where one would name an entry. */
 const HEAD = '^'
 export function Explorer() {
+  useCell(connecting)
   const out = useCell(exit),
     via = out.by,
     joined = useCell(joins),
@@ -379,6 +396,12 @@ export function Explorer() {
   }, [list, open, data, loading, filter, system, at])
 
   const refresh = (n: Node) => {
+    if (n.tab !== undefined) {
+      const at = `/${schemaKey(n.ds!, n.ref!)}/`
+      renew((k) => `/${k}/`.includes(at))
+      readAgain(n.tab)
+      return
+    }
     const root =
       n.type === 'group' || n.type === 'object' || n.type === 'column'
         ? (nodes.find((x) => x.type === 'schema' && n.key.startsWith(x.key + '/')) ?? n)
@@ -387,16 +410,36 @@ export function Explorer() {
     void load(root, true)
     for (const x of nodes) if (x.key.startsWith(root.key + '/') && open.has(x.key) && x.type !== 'group') void load(x, true)
   }
-  /** Reads them again: after their settings changed, or once they can be reached. */
-  const reload = async (ids: string[]) => {
-    await refreshSources()
-    const about = (k: string) => ids.some((id) => k.includes(id)),
-      seen = nodes.filter((x) => about(x.key) && open.has(x.key))
+  /** Reads again what is about something that changed. */
+  const renew = (about: (key: string) => boolean) => {
+    const seen = nodes.filter((x) => about(x.key) && open.has(x.key))
     setData((m) => new Map([...m].filter(([k]) => !about(k))))
     // What is out of sight is read when it is opened.
     setOpen((o) => new Set([...o].filter((k) => !about(k) || seen.some((x) => x.key === k))))
     for (const x of seen) if (x.type !== 'group') void load({ ...x, ds: sourceOf(x.ds!.id) ?? x.ds! }, true)
   }
+  /** Reads them again: after their settings changed, or once they can be reached. */
+  const reload = async (ids: string[]) => {
+    await refreshSources()
+    renew_.current((k) => ids.some((id) => k.includes(id)))
+  }
+  const renew_ = useRef(renew)
+  renew_.current = renew
+  // Also those that were saved in the main area; of settings that are open here, once they are closed.
+  useEffect(() => {
+    const saved = new Set<string>(),
+      on = host.plugin.on('saved', (p: { id: string }) => {
+        saved.add(p.id)
+        void settingsClosed()
+          .then(() => {
+            const l = [...saved]
+            saved.clear()
+            return l.length ? reload(l) : undefined
+          })
+          .catch(failed)
+      })
+    return () => on.dispose()
+  }, [])
   const way = useRef(out)
   useEffect(() => {
     // The same names may lead to other servers now.
@@ -422,8 +465,7 @@ export function Explorer() {
   }
   const add = () => sourceDialog(undefined, { source: fresh('postgres') })
   const edit = async (s?: DataSource) => {
-    const saved = await sourceDialog(s)
-    if (saved?.length) await reload(saved)
+    if (!(await settingsInMain(s))) await sourceDialog(s)
   }
   /** Those listed together with it, among which the keys move it. */
   const beside = (n: Node) =>
@@ -445,15 +487,25 @@ export function Explorer() {
   }
   const openDdl = (n: Node) => openDdlOf(n.ds!, n.ref!)
   const ctx = (n: Node) => ({ ...(n.catalog ? { catalog: n.catalog } : {}), ...(n.schema ? { schema: n.schema } : {}) })
-  const exec = async (n: Node, sql: string[], title: string, danger = false) => {
+  /** `then`: for its tabs, before they are read again. */
+  const exec = async (n: Node, sql: string[], title: string, danger = false, then?: () => void) => {
+    // A tab may come with a file of someone else. What tells routines apart is SQL, so only what the database itself says is taken.
+    if (n.tab !== undefined && n.ref!.detail !== undefined) {
+      const { kind, name, detail } = n.ref!,
+        all = await call('tree.objects', { ds: n.ds!.id, ...(n.catalog ? { catalog: n.catalog } : {}), schema: n.schema ?? '' })
+      if (!all.some((x) => x.kind === kind && x.name === name && (x.detail ?? '') === detail))
+        throw new Error(t(`資料庫裡找不到「${name}」`, `${name} is not in the database`))
+    }
     if (
-      await runSql(n.ds!, n.catalog, sql, {
+      !(await runSql(n.ds!, n.catalog, sql, {
         title,
         danger,
         ...(n.schema && n.ds!.kind === 'mongodb' ? { schema: n.schema } : n.schema && n.ds!.kind === 'redis' ? { schema: n.schema } : {})
-      })
+      }))
     )
-      refresh(n)
+      return
+    if (n.tab !== undefined) then?.()
+    refresh(n)
   }
   const generate = async (n: Node, kind: 'select' | 'insert' | 'update' | 'delete') => {
     const k = n.ds!.kind,
@@ -567,7 +619,7 @@ export function Explorer() {
         runFile,
         ...make,
         ...(tab ? [] : [{ label: t('重新整理', 'Refresh'), icon: 'refresh', run: () => refresh(n) }]),
-        live.includes(s!.id)
+        someOn([s!])
           ? { label: t('中斷連線', 'Disconnect'), icon: 'unplug', run: () => disconnect([s!]) }
           : { label: t('連線', 'Connect'), icon: 'plug', run: () => (tab ? connectRow(n.row!) : connect(n)) },
         {
@@ -875,7 +927,9 @@ export function Explorer() {
                         label: t('匯入檔案…', 'Import file…'),
                         icon: 'up',
                         disabled: !write,
-                        run: () => importDialog({ ds: s!, ref: n.ref!, schema: n.schema ?? '' })
+                        run: async () => {
+                          if ((await importDialog({ ds: s!, ref: n.ref!, schema: n.schema ?? '' })) && n.tab !== undefined) refresh(n)
+                        }
                       },
                       { label: t('複製到其他資料庫…', 'Copy to another database…'), icon: 'copy', run: () => copyTableDialog(s!, n.ref!) }
                     ]
@@ -893,7 +947,10 @@ export function Explorer() {
               disabled: !write,
               run: async () => {
                 const i = await call('tree.table', { ds: s!.id, ref: n.ref! })
-                if (i && (await tableDialog(s!, n.catalog, i))) refresh(n)
+                const name = i && (await tableDialog(s!, n.catalog, i))
+                if (!name) return
+                if (n.tab !== undefined) renamed(s!, n.ref!, name)
+                refresh(n)
               }
             }
           ]
@@ -906,11 +963,7 @@ export function Explorer() {
               run: () =>
                 exec(
                   n,
-                  [
-                    s!.kind === 'oracle'
-                      ? `BEGIN DBMS_MVIEW.REFRESH('${quoteId('oracle', n.schema!)}.${quoteId('oracle', n.name)}'); END;`
-                      : `REFRESH MATERIALIZED VIEW ${prettyRef(s!.kind, n.ref!)}`
-                  ],
+                  [refreshView(s!.kind, n.ref!)],
                   t('重新整理', 'Refresh')
                 )
             }
@@ -983,7 +1036,8 @@ export function Explorer() {
                   value: n.name,
                   ok: t('下一步', 'Next')
                 })
-                if (v && v !== n.name) await exec(n, [renameObject(s!.kind, n.ref!, v)], t('重新命名', 'Rename'))
+                if (v && v !== n.name)
+                  await exec(n, [renameObject(s!.kind, n.ref!, v)], t('重新命名', 'Rename'), false, () => renamed(s!, n.ref!, v))
               }
             }
           ]
@@ -1011,7 +1065,11 @@ export function Explorer() {
                   n,
                   [dropObject(s!.kind, n.ref!)],
                   t(`刪除 ${n.name}？此動作無法復原。`, `Drop ${n.name}? This cannot be undone.`),
-                  true
+                  true,
+                  () => {
+                    // What was typed there may be the only copy now.
+                    for (const x of tabsOf(s!, n.ref!)) if (!dirty.has(x.id)) closeTab(x.id)
+                  }
                 )
             }
           ]
@@ -1077,11 +1135,27 @@ export function Explorer() {
       },
       true
     )
+  tableMenu = (x) => {
+    const { ref } = x
+    return menu({
+      key: '',
+      type: 'object',
+      name: ref.name,
+      icon: ICON[ref.kind],
+      ds: resolveDs(x)!,
+      ref,
+      kind: ref.kind,
+      schema: ref.schema ?? '',
+      ...(ref.catalog ? { catalog: ref.catalog } : {}),
+      depth: 0,
+      tab: x.id
+    })
+  }
   const chosen = nodes[i],
     source = chosen?.type === 'source' ? chosen : undefined,
     // The project in view is picked by its name above the list.
     row: Row | undefined = sel === HEAD ? { key: HEAD, members: list } : chosen?.row,
-    linked = !!row && allLive(row.members, live),
+    linked = !!row && someOn(row.members),
     pickedDs = chosen?.ds ?? (list.length === 1 ? list[0] : undefined)
   const seek = () => {
       if (pickedDs) void findDialog(pickedDs, chosen?.catalog)
@@ -1142,10 +1216,14 @@ export function Explorer() {
         <Btn
           icon={linked ? 'unplug' : 'plug'}
           title={linked ? t('中斷連線', 'Disconnect') : t('連線', 'Connect')}
-          disabled={!row?.members.length || loading.has(row.key)}
-          onClick={() =>
-            linked ? void disconnect(row!.members).catch(failed) : source ? connect(source) : void connectRow(row!).catch(failed)
-          }
+          disabled={!row?.members.length}
+          onClick={(e) => {
+            // The second press of a double click would undo the first.
+            if (e.detail > 1) return
+            if (linked) void disconnect(row!.members).catch(failed)
+            else if (source) connect(source)
+            else void connectRow(row!).catch(failed)
+          }}
         />
         <Btn icon="gear" title={t('設定', 'Properties')} onClick={() => void edit(row?.members[0] ?? chosen?.ds).catch(failed)} />
         <Btn icon="refresh" title={t('重新整理', 'Refresh')} disabled={!chosen?.ds} onClick={() => chosen && refresh(chosen)} />

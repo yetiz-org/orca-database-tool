@@ -6,7 +6,7 @@ import { call, copyText, follow, uuid } from './api.ts'
 import { SqlEditor } from './editor.tsx'
 import { t, said } from './i18n.ts'
 import { Btn, Dlg, Icon, Spin, confirmBox, openDialog } from './kit.tsx'
-import { type Tab, failed, openConsole, openData, resolveDs, sources, toast, useCell } from './store.ts'
+import { type Tab, failed, openConsole, openData, renamed, resolveDs, sources, toast, useCell, useReader } from './store.ts'
 
 /** Runs statements one by one on a connection of their own, after showing them. */
 export async function runSql(
@@ -79,7 +79,8 @@ export function Ddl({ tab }: { tab: Extract<Tab, { kind: 'ddl' }> }) {
     call('ddl', { ds: ds.id, ref: tab.ref }).then(setDdl, (e) => setError(e.message))
     call('tree.table', { ds: ds.id, ref: tab.ref }).then(setInfo, () => setInfo(null))
   }
-  useEffect(load, [ds?.id])
+  useEffect(load, [ds?.id, tab.ref.name])
+  useReader(tab.id, load)
   if (!ds)
     return (
       <div class="empty">
@@ -101,7 +102,9 @@ export function Ddl({ tab }: { tab: Extract<Tab, { kind: 'ddl' }> }) {
             label={t('修改', 'Modify')}
             disabled={!info}
             onClick={async () => {
-              if (await tableDialog(ds, tab.ref.catalog, info!)) load()
+              const name = await tableDialog(ds, tab.ref.catalog, info!)
+              if (name === tab.ref.name) load()
+              else if (name) renamed(ds, tab.ref, name)
             }}
           />
         )}
@@ -260,12 +263,13 @@ export function Ddl({ tab }: { tab: Extract<Tab, { kind: 'ddl' }> }) {
 
 type Col = ColumnInfo & { was?: string }
 /** Makes a new table, or changes one; the SQL is always on screen before it runs. */
+/** Resolves to the name the table has now, when it was saved. */
 export function tableDialog(
   ds: DataSource,
   catalog: string | undefined,
   from: TableInfo | { schema?: string }
-): Promise<boolean | undefined> {
-  return openDialog<boolean>((close) => <TableForm ds={ds} catalog={catalog} from={from} close={close} />)
+): Promise<string | undefined> {
+  return openDialog<string>((close) => <TableForm ds={ds} catalog={catalog} from={from} close={close} />)
 }
 function TableForm({
   ds,
@@ -276,7 +280,7 @@ function TableForm({
   ds: DataSource
   catalog: string | undefined
   from: TableInfo | { schema?: string }
-  close: (v?: boolean) => void
+  close: (v?: string) => void
 }) {
   const old = 'columns' in from ? from : undefined,
     d = DIALECTS[ds.kind],
@@ -357,8 +361,11 @@ function TableForm({
   const go = async () => {
     setBusy(true)
     const ok = await runSql(ds, catalog, sql, { title: '', quiet: true })
+    // Where some statements were run before one failed, the new name may not be among them.
+    const ref = { ...(catalog ? { catalog } : {}), ...(from.schema ? { schema: from.schema } : {}), name, kind: 'table' as const },
+      kept = ok && old && name !== old.name && !(await call('tree.table', { ds: ds.id, ref }).catch(() => null))
     setBusy(false)
-    if (ok) close(true)
+    if (ok) close(kept ? old.name : name)
   }
   return (
     <Dlg

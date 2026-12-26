@@ -4,7 +4,7 @@ import { ApiError, call } from './api.ts'
 import { baseId } from '../shared/places.ts'
 import { t } from './i18n.ts'
 import { Btn, Dlg, type MenuItem, Swatches, confirmBox, openDialog } from './kit.tsx'
-import { closeTab, connected, doc, failed, refreshSources, toast } from './store.ts'
+import { closeTab, connected, connecting, doc, failed, refreshSources, toast } from './store.ts'
 
 /** A project, a group or a data source in a list of them. */
 export interface Row {
@@ -24,13 +24,16 @@ export async function move(p: Move): Promise<void> {
 export const groupsOf = (l: DataSource[]): string[] => [...new Set(l.flatMap((s) => (s.folder ? [s.folder] : [])))]
 export const colorOf = (r: Row): string | undefined =>
   r.ds ? r.ds.color : r.group === undefined ? undefined : r.members.find((s) => s.folderColor)?.folderColor
+/** Whether there is something to disconnect; one that is still connecting counts. */
+export const someOn = (l: DataSource[]): boolean => l.some((s) => connected.value.includes(s.id) || connecting.value.includes(s.id))
 export const allLive = (l: DataSource[], live: string[]): boolean => l.length > 0 && l.every((s) => live.includes(s.id))
 
 // ---- connections ---------------------------------------------------------
 export async function connectAll(l: DataSource[]): Promise<void> {
   const off = l.filter((s) => !connected.value.includes(s.id)),
     r = await Promise.allSettled(off.map((s) => call('tree.schemas', { ds: s.id })))
-  const bad = r.flatMap((x, i) => (x.status === 'rejected' ? [`${off[i]!.name}: ${String(x.reason?.message).split('\n')[0]}`] : []))
+  // One that was disconnected meanwhile is no news.
+  const bad = r.flatMap((x, i) => (x.status === 'rejected' && x.reason?.code !== 'CLOSED' ? [`${off[i]!.name}: ${String(x.reason?.message).split('\n')[0]}`] : []))
   if (bad.length) toast(`${t('沒有連上：', 'Not connected:')}\n${bad.join('\n')}`, 'error')
 }
 export function loseTx(l: DataSource[]): Promise<boolean> {
@@ -173,7 +176,7 @@ export const rowMenu = (
   {
     label: t('全部中斷連線', 'Disconnect all'),
     icon: 'unplug',
-    disabled: !r.members.some((s) => connected.value.includes(s.id)),
+    disabled: !someOn(r.members),
     run: disconnect
   },
   ...(r.group === undefined

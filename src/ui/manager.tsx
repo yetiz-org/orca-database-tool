@@ -1,4 +1,4 @@
-import { useEffect, useReducer, useRef, useState } from 'preact/hooks'
+import { useEffect, useLayoutEffect, useReducer, useRef, useState } from 'preact/hooks'
 import { DIALECTS } from '../shared/dialects.ts'
 import type { DataSource, Project } from '../shared/types.ts'
 import { call, uuid } from './api.ts'
@@ -14,27 +14,39 @@ import {
   groupsOf,
   removeSources,
   rowMenu,
+  someOn,
   useRowDrag
 } from './groups.tsx'
 import { t } from './i18n.ts'
 import { Btn, Dlg, Icon, type MenuItem, Spin, confirmBox, openDialog, openMenu, Tinted } from './kit.tsx'
 import { type Draft, Form, type Page, fresh } from './sources.tsx'
-import { allSources, connected, failed, project, projects, refreshSources, useCell, within, exit, sourceOf } from './store.ts'
+import { allSources, connected, connecting, failed, project, projects, refreshSources, useCell, within, exit, sourceOf } from './store.ts'
 import { idAt } from '../shared/places.ts'
 
 interface Added {
   source: DataSource
   password?: string | undefined
 }
-/** The settings of all connections: of `at` first, or of a new one. Resolves to the ids of those that were saved. */
-export function sourceDialog(at?: DataSource, add?: Added): Promise<string[] | undefined> {
-  const saved: string[] = [],
-    ask = { leave: async () => true }
-  return openDialog<void>(
-    (close) => <Manager at={at} add={add} saved={saved} ask={ask} close={() => close()} />,
-    () => ask.leave()
-  ).then(() => saved)
+/** Picks a connection in the settings that are open already. */
+let turnTo: ((s: DataSource) => void) | undefined
+/** What another part of Orca asked for: never a second one over the first, which may have changes that are not saved. */
+export function showSettings(s?: DataSource): void {
+  if (!turnTo) void sourceDialog(s)
+  else if (s) turnTo(s)
 }
+/** The settings of all connections: of `at` first, or of a new one. */
+export function sourceDialog(at?: DataSource, add?: Added): Promise<void> {
+  const ask = { leave: async () => true },
+    done = openDialog<void>(
+      (close) => <Manager at={at} add={add} ask={ask} close={() => close()} />,
+      () => ask.leave()
+    )
+  showing = done
+  return done
+}
+let showing: Promise<void> = Promise.resolve()
+/** Done when no settings are open here. */
+export const settingsClosed = (): Promise<void> => showing
 interface Item extends Row {
   name: string
   depth: number
@@ -78,16 +90,15 @@ function itemsOf(all: DataSource[], open: Project[], now: Project | null, shut: 
 function Manager({
   at,
   add,
-  saved,
   ask,
   close
 }: {
   at: DataSource | undefined
   add: Added | undefined
-  saved: string[]
   ask: { leave: () => Promise<boolean> }
   close: () => void
 }) {
+  useCell(connecting)
   // Another workspace may come in view meanwhile; what was typed here stays.
   const [{ place, by, machine }] = useState(exit.value),
     all = useCell(allSources).map((s) => sourceOf(idAt(s.id, place))!),
@@ -115,7 +126,7 @@ function Manager({
     anchor = useRef([...sel][0])
   const picked = items.filter((i) => sel.has(i.key)),
     members = [...new Set(picked.flatMap((i) => i.members))],
-    linked = allLive(members, live),
+    linked = someOn(members),
     /** What a new connection or group is put beside. */
     beside = picked[0],
     among = (i: Row | undefined) =>
@@ -175,6 +186,18 @@ function Manager({
     }
     if (i.ds) show({ source: i.ds, isNew: false })
   }
+  const turn = useRef((_: DataSource) => {})
+  turn.current = (s) => {
+    const i = items.find((x) => x.ds?.id === s.id)
+    if (i) pick(i)
+    else show({ source: s, isNew: false })
+  }
+  useLayoutEffect(() => {
+    turnTo = (s) => turn.current(s)
+    return () => {
+      turnTo = undefined
+    }
+  }, [])
   const fold = (i: Item, on = !shut.has(i.key)) =>
     setShut((o) => {
       const n = new Set(o)
@@ -201,7 +224,7 @@ function Manager({
       keys = sel.has(i.key) ? [...sel] : [i.key]
     return [
       { label: t('連線', 'Connect'), icon: 'plug', disabled: allLive(l, live), run: () => link(l, keys) },
-      { label: t('中斷連線', 'Disconnect'), icon: 'unplug', disabled: !l.some((s) => live.includes(s.id)), run: () => disconnectAll(l) },
+      { label: t('中斷連線', 'Disconnect'), icon: 'unplug', disabled: !someOn(l), run: () => disconnectAll(l) },
       null,
       groupItem(l, among(i)),
       null,
@@ -257,8 +280,10 @@ function Manager({
               <Btn
                 icon={linked ? 'unplug' : 'plug'}
                 title={linked ? t('中斷連線', 'Disconnect') : t('連線', 'Connect')}
-                disabled={!members.length || busy.size > 0}
-                onClick={() => void (linked ? disconnectAll(members) : link(members, [...sel])).catch(failed)}
+                disabled={!members.length}
+                onClick={(e) => {
+                  if (e.detail < 2) void (linked ? disconnectAll(members) : link(members, [...sel])).catch(failed)
+                }}
               />
               <Btn
                 icon="trash"
@@ -360,7 +385,6 @@ function Manager({
             drafts={drafts}
             changed={() => changed(0)}
             saved={async (s) => {
-              saved.push(s.id)
               await refreshSources()
               setSeen((l) => l.map((x) => (x.source.id === s.id ? { source: s, isNew: false } : x)))
             }}

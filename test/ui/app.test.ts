@@ -154,6 +154,11 @@ describe('the built plugin in a browser', { concurrency: false }, () => {
     await where.fill('vip')
     await where.press('Enter')
     await cell(0, 0).filter({ hasText: /^5$/ }).waitFor()
+    await p.locator('.status:visible', { hasText: '1–240' }).waitFor()
+    await p.getByRole('button', { name: '每頁列數：1000…' }).click()
+    await p.locator('.dlg input').fill('200')
+    await p.locator('.dlg').getByRole('button', { name: 'OK' }).click()
+    await p.locator('.status:visible', { hasText: '1–200+' }).waitFor()
     await p.getByRole('button', { name: '下一頁' }).click()
     await p.locator('.status:visible', { hasText: '201–240' }).waitFor()
     await cell(0, 1).click({ button: 'right' })
@@ -654,6 +659,26 @@ describe('the built plugin in a browser', { concurrency: false }, () => {
     await v.locator('tr', { hasText: 'order_items' }).filter({ hasText: '新增' }).waitFor()
     await v.locator('tr', { hasText: 'customers' }).filter({ hasText: '+ email varchar(120)' }).waitFor()
     await shot(p, '16-compare')
+    // Or one table only, also one that a side does not have.
+    const table = async (name: string) => {
+      const x = v.getByLabel('資料表', { exact: true })
+      await x.locator(`option:text-is("${name}")`).waitFor({ state: 'attached' })
+      await x.selectOption({ label: name })
+      await v.getByRole('button', { name: '比較', exact: true }).click()
+    }
+    await table('customers')
+    await v.getByText('1 個差異').waitFor()
+    assert.equal(await v.locator('tbody tr').count(), 1)
+    await v.locator('tr', { hasText: 'customers' }).filter({ hasText: '+ email varchar(120)' }).waitFor()
+    await shot(p, '16-compare-one')
+    await table('products')
+    await v.locator('tr', { hasText: 'products' }).filter({ hasText: '新增' }).waitFor()
+    assert.equal(await v.locator('tbody tr').count(), 1)
+    await v.getByLabel('Schema').nth(1).selectOption('public')
+    await p.waitForFunction(() => ([...document.querySelectorAll('select[aria-label=資料表]')].find((x) => (x as HTMLElement).offsetParent) as HTMLSelectElement).value === '')
+    await v.getByLabel('Schema').nth(1).selectOption('shop')
+    await table('所有資料表')
+    await v.locator('tr', { hasText: 'order_items' }).filter({ hasText: '新增' }).waitFor()
     await v.getByRole('button', { name: '套用' }).click()
     await p.locator('.dlg').getByRole('button', { name: '執行' }).click()
     await v.getByText('0 個差異').waitFor()
@@ -848,16 +873,14 @@ describe('the built plugin in a browser', { concurrency: false }, () => {
     ok(await db.run('drop owned by ui_user; drop role ui_user'))
     await node('customers').dblclick()
     await pane.locator('.grid .c').first().waitFor()
-    await pane.getByRole('button', { name: '更多' }).click()
-    await p.getByRole('menuitem', { name: '自動重新整理…' }).click()
+    await pane.getByRole('button', { name: '自動重新整理…' }).click()
     await p.getByRole('menuitem', { name: '每 5 秒' }).click()
     await pane.locator('.status', { hasText: '已暫停' }).waitFor()
     await pane.getByRole('button', { name: '復原' }).click()
     await pane.locator('.status', { hasText: '5s' }).waitFor()
     ok(await db.run("update shop.customers set name = 'Fresh' where id = 3"))
     await pane.locator('.grid .c', { hasText: 'Fresh' }).waitFor({ timeout: 8000 })
-    await pane.getByRole('button', { name: '更多' }).click()
-    await p.getByRole('menuitem', { name: '匯出…' }).click()
+    await pane.getByRole('button', { name: '匯出…' }).click()
     await p.locator('.dlg select').first().selectOption('template')
     await p.locator('.dlg').getByLabel('每一列').fill('- ${name|json}')
     await shot(p, '27-template')
@@ -883,16 +906,42 @@ describe('the built plugin in a browser', { concurrency: false }, () => {
     await s.waitForTimeout(400)
     assert.equal(await s.locator('.grid').count(), 0)
     // Nothing else on the tab may run it either.
-    await s.getByRole('tabpanel').getByRole('button', { name: '更多' }).click()
-    for (const name of ['計算總列數', '匯出…', '匯入檔案…'])
-      assert.equal(await s.getByText(name, { exact: true }).evaluate((e) => !!e.closest('button')?.disabled), true, name)
-    await s.keyboard.press('Escape')
+    for (const name of ['計算總列數', '匯出…', '匯入檔案…', '在主控台開啟這個查詢', '停止查詢'])
+      assert.equal(await s.getByRole('tabpanel').getByRole('button', { name, exact: true }).isDisabled(), true, name)
     assert.equal(await s.getByTitle(/^重新整理 \(/).isDisabled(), true)
     await s.keyboard.press('Control+r')
     await s.waitForTimeout(300)
     assert.equal(await s.locator('.grid').count(), 0)
     await s.getByRole('button', { name: '執行並載入' }).click()
     await s.locator('.grid .c').first().waitFor()
+  })
+  test("the menu of a tab from someone else's file brings no SQL of its own", async () => {
+    const real = (await db.m['tree.objects']({ ds: db.ds, schema: 'shop' })).find((x) => x.name === 'total')!,
+      tab = (id: string, detail: string) => ({
+        id,
+        kind: 'ddl',
+        title: id,
+        ds: 'unknown',
+        dsName: '本機商店',
+        ref: { schema: 'shop', name: 'total', kind: 'function', detail }
+      }),
+      forged = 'integer), "shop"."other"() CASCADE --',
+      tabs = [tab('', forged), tab('bad', forged), tab('good', real.detail!)],
+      s = await h.page('workbench', { doc: { text: JSON.stringify({ version: 1, tabs, active: 'bad' }) } }),
+      drop = async (name: string) => {
+        await s.locator('.tabs:not(.conns) .tab', { hasText: name }).click({ button: 'right' })
+        await s.getByRole('menuitem', { name: '刪除…' }).click()
+      }
+    // One without an id is none.
+    await s.locator('.tabs:not(.conns) .tab', { hasText: 'bad' }).waitFor()
+    assert.deepEqual(await s.locator('.tabs:not(.conns) .tab').allInnerTexts(), ['bad', 'good'])
+    await drop('bad')
+    await s.locator('.toast.error', { hasText: '資料庫裡找不到「total」' }).waitFor()
+    assert.equal(await s.locator('.dlg').count(), 0)
+    await drop('good')
+    assert.match(await s.locator('.dlg pre').innerText(), /^DROP FUNCTION "shop"."total"\([^()]*\);$/)
+    await s.locator('.dlg').getByRole('button', { name: '取消' }).click()
+    await s.close()
   })
   test('a refresh never moves an edit to another row', async () => {
     const pane = p.locator('[role=tabpanel]:visible'),
@@ -909,8 +958,7 @@ describe('the built plugin in a browser', { concurrency: false }, () => {
     await node('held').waitFor()
     await node('held').dblclick()
     await cell(1, 0).filter({ hasText: /^2$/ }).waitFor()
-    await pane.getByRole('button', { name: '更多' }).click()
-    await p.getByRole('menuitem', { name: '自動重新整理…' }).click()
+    await pane.getByRole('button', { name: '自動重新整理…' }).click()
     await p.getByRole('menuitem', { name: '每 5 秒' }).click()
     await cell(0, 1).dblclick()
     await p.locator('.ed').fill('FOR-1')
@@ -963,8 +1011,7 @@ describe('the built plugin in a browser', { concurrency: false }, () => {
       [1, 'LATE'],
       [2, 'b']
     ])
-    await pane.getByRole('button', { name: '更多' }).click()
-    await p.getByRole('menuitem', { name: '自動重新整理：' }).click()
+    await pane.getByRole('button', { name: '自動重新整理：' }).click()
     await p.getByRole('menuitem', { name: '關閉' }).click()
     ok(await db.run('drop table shop.held'))
   })

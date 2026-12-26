@@ -1,13 +1,27 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { DIALECTS, literal, numbered, prettyId } from '../shared/dialects.ts'
 import type { Cell, Column, PageResult, RowChange, TableInfo } from '../shared/types.ts'
-import { call, copyText, uuid } from './api.ts'
+import { type ApiError, call, copyText, uuid } from './api.ts'
 import { FormatPick } from './formats.tsx'
 import { geoDialog, isGeo } from './geo.tsx'
 import { Grid, type Range, summarize } from './grid.tsx'
 import { t } from './i18n.ts'
 import { Btn, Icon, type MenuItem, Spin, confirmBox, mac, mod, openMenu, promptBox } from './kit.tsx'
-import { type Tab, failed, keep, openConsole, openData, opened, patchTab, resolveDs, setDirty, sources, toast, useCell } from './store.ts'
+import {
+  type Tab,
+  failed,
+  keep,
+  openConsole,
+  openData,
+  opened,
+  patchTab,
+  resolveDs,
+  setDirty,
+  sources,
+  toast,
+  useCell,
+  useReader
+} from './store.ts'
 import { exportDialog, exportSelection, importDialog } from './transfer.tsx'
 import { valueDialog } from './value.tsx'
 
@@ -35,10 +49,15 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
   const ds = resolveDs(tab),
     [page, setPage] = useState<PageResult | undefined>(kept['edits'] ? kept['page'] : undefined),
     [offset, setOffset] = useState<number>(kept['at']?.offset ?? 0),
-    [limit, setLimit] = useState<number>(kept['at']?.limit ?? 200),
+    [limit, setLimit] = useState<number>(kept['at']?.limit ?? 1000),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(''),
-    [total, setTotal] = useState<number | null>()
+    [total, setTotal] = useState<number | null>(),
+    /** The rows shown, if any, are not what was asked for last. */
+    [halted, setHalted] = useState(false),
+    /** What the database works on for this tab: its rows, or their number. */
+    [reads, setReads] = useState<string[]>([]),
+    reading = useRef<string[]>([])
   const [where, setWhere] = useState(tab.where ?? ''),
     [order, setOrder] = useState(tab.orderBy ?? ''),
     [edits, setEdits] = useState<Edits>(() => (kept['edits'] ? thaw(kept['edits']) : none())),
@@ -67,6 +86,45 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
     waits.current = n > 0
   }, [edits])
 
+  /** The query ends in the database too, and not only here. */
+  const stop = async () => {
+      // It would only run again in a moment.
+      setEvery(0)
+      const runs = reading.current,
+        done = await Promise.all(runs.map((run) => call('data.stop', { run })))
+      if (done.every(Boolean)) return
+      const sure = await confirmBox({
+        title: t('停止查詢？', 'Stop the query?'),
+        text: t(
+          '這個連線有未提交的交易，和這個查詢在同一個工作階段。停止可能會讓交易的變更全部失效。',
+          'This connection has an open transaction in the same session as this query. Stopping may lose all of its changes.'
+        ),
+        ok: t('仍要停止', 'Stop anyway'),
+        danger: true
+      })
+      if (sure) await Promise.all(runs.map((run) => call('data.stop', { run, force: true })))
+    },
+    /** Nobody waits for these any more. */
+    leaveOff = (runs: string[]) => {
+      for (const run of runs) void call('data.stop', { run }).catch(() => {})
+    }
+  useEffect(() => () => leaveOff(reading.current), [])
+  const read = async <T,>(f: (run: string) => Promise<T>): Promise<T> => {
+    const run = uuid(),
+      mark = (l: string[]) => setReads((reading.current = l))
+    mark([...reading.current, run])
+    try {
+      return await f(run)
+    } catch (e) {
+      // After waiting too long nobody asks for the answer any more.
+      leaveOff([run])
+      throw e
+    } finally {
+      mark(reading.current.filter((x) => x !== run))
+    }
+  }
+  const last = useRef(''),
+    starts = useRef<number[]>(kept['at']?.starts ?? [])
   const load = async (o: { offset?: number; limit?: number; where?: string; orderBy?: string; fresh?: boolean; quiet?: boolean } = {}) => {
     if (!ds) return
     const q = {
@@ -79,15 +137,22 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
       before = live.current.edits
     setBusy(true)
     setError('')
+    setHalted(false)
+    // This one would have to wait for the end of the one before, which nobody wants any more.
+    if (reading.current.includes(last.current)) leaveOff([last.current])
     try {
-      const p = await call('data.page', {
-        ds: ds.id,
-        ref: tab.ref,
-        offset: q.offset,
-        limit: q.limit,
-        ...(q.where ? { where: q.where } : {}),
-        ...(q.orderBy ? { orderBy: q.orderBy } : {}),
-        ...(o.fresh ? { fresh: true } : {})
+      const p = await read((run) => {
+        last.current = run
+        return call('data.page', {
+          ds: ds.id,
+          ref: tab.ref,
+          offset: q.offset,
+          limit: q.limit,
+          run,
+          ...(q.where ? { where: q.where } : {}),
+          ...(q.orderBy ? { orderBy: q.orderBy } : {}),
+          ...(o.fresh ? { fresh: true } : {})
+        })
       })
       if (mine !== run.current) return
       // Edits, menus and the cell editor name a row by its place, and the new page may have another row there.
@@ -114,15 +179,19 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
           ? { ...p, columns: stays ? old.columns : [...old.columns] }
           : p
       })
+      // A page of wide rows has fewer than its limit, so where those before it begin is not to be reckoned.
+      starts.current = [...starts.current, offset].filter((x, i, l) => x < q.offset && l.indexOf(x) === i)
       setOffset(q.offset)
       setLimit(q.limit)
-      keep(tab.id, 'at', { offset: q.offset, limit: q.limit })
+      keep(tab.id, 'at', { offset: q.offset, limit: q.limit, starts: starts.current })
       setEdits(none())
       undo.current = []
       if (q.where !== (tab.where ?? '') || q.orderBy !== (tab.orderBy ?? ''))
         patchTab(tab.id, { where: q.where, orderBy: q.orderBy } as Partial<Tab>)
     } catch (e) {
-      if (mine === run.current) setError((e as Error).message)
+      if (mine !== run.current) return
+      if ((e as ApiError).code === 'STOPPED') setHalted(true)
+      else setError((e as Error).message)
     } finally {
       if (mine === run.current) setBusy(false)
     }
@@ -156,6 +225,7 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
     if (o?.where !== undefined || o?.orderBy !== undefined || o?.fresh) setTotal(undefined)
     await load(o)
   }
+  useReader(tab.id, () => go({ fresh: true }))
   const onEnter = (e: KeyboardEvent) => {
     if (e.key !== 'Enter' || e.isComposing) return
     e.stopPropagation()
@@ -537,6 +607,22 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
     e.preventDefault()
     e.stopPropagation()
   }
+  const bring = async () => {
+    if (!(await importDialog({ ds: ds!, ref: tab.ref, schema: tab.ref.schema ?? '' }))) return
+    setTotal(undefined)
+    await load()
+  }
+  const countAll = () =>
+    read((run) => call('data.count', { ds: ds!.id, ref: tab.ref, run, ...(tab.where ? { where: tab.where } : {}) })).then(
+      setTotal,
+      (e) => {
+        if (e.code !== 'STOPPED') throw e
+      }
+    )
+  const size = async () => {
+    const v = Number(await promptBox({ title: t('每頁列數', 'Rows per page'), label: '1–5000', value: String(limit), ok: 'OK' }))
+    if (v >= 1 && v <= 5000) await go({ limit: Math.floor(v), offset: 0 })
+  }
   if (!ds)
     return (
       <div class="empty">
@@ -556,6 +642,13 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
     <div class="col" ref={pane} onKeyDown={onKey}>
       <div class="bar">
         <Btn icon="refresh" title={`${t('重新整理', 'Refresh')} (${mod}R)`} onClick={() => go({ fresh: true })} disabled={busy || held} />
+        <Btn
+          icon="stop"
+          kind={reads.length ? 'warn' : ''}
+          title={t('停止查詢', 'Stop the query')}
+          disabled={!reads.length}
+          onClick={() => stop().catch(failed)}
+        />
         <span class="div" />
         <Btn icon="plus" title={t('新增一列', 'Add row')} disabled={!canInsert || !page} onClick={() => addRow()} />
         <Btn
@@ -587,7 +680,7 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
           </>
         )}
         <span class="sp" />
-        {busy && <Spin />}
+        {(busy || reads.length > 0) && <Spin />}
         <FormatPick
           canUpdate={!!page?.key.length}
           onExport={sel && !flip ? () => exportSelection(ds, tab.ref.name, taken, tab.ref, page?.key) : undefined}
@@ -596,94 +689,74 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
         {hidden.size > 0 && (
           <Btn label={t(`顯示 ${hidden.size} 個隱藏欄位`, `Show ${hidden.size} hidden`)} onClick={() => setHidden(new Set())} />
         )}
+        <span class="div" />
         <Btn
-          icon="more"
-          title={t('更多', 'More')}
+          icon="save"
+          title={t('匯出…', 'Export…')}
+          disabled={held}
+          onClick={() =>
+            void exportDialog({
+              ds,
+              name: tab.ref.name,
+              ref: tab.ref,
+              key: page?.key ?? [],
+              from: {
+                type: 'table',
+                ref: tab.ref,
+                ...(tab.where ? { where: tab.where } : {}),
+                ...(tab.orderBy ? { orderBy: tab.orderBy } : {})
+              }
+            })
+          }
+        />
+        <Btn icon="up" title={t('匯入檔案…', 'Import file…')} disabled={!canInsert || held} onClick={() => void bring().catch(failed)} />
+        <Btn
+          icon="sum"
+          title={t('計算總列數', 'Count all rows')}
+          disabled={held || reads.length > 0}
+          onClick={() => void countAll().catch(failed)}
+        />
+        <Btn
+          icon="term"
+          title={t('在主控台開啟這個查詢', 'Open query in console')}
+          disabled={!page}
+          onClick={() =>
+            openConsole(ds, {
+              sql: page!.sql,
+              ...(tab.ref.catalog ? { catalog: tab.ref.catalog } : {}),
+              ...(tab.ref.schema ? { schema: tab.ref.schema } : {})
+            })
+          }
+        />
+        <Btn
+          icon="copy"
+          title={t('複製查詢', 'Copy query')}
+          disabled={!page}
+          onClick={() => {
+            if (copyText(page!.sql)) toast(t('已複製', 'Copied'))
+          }}
+        />
+        <Btn
+          icon="clock"
+          on={every > 0}
+          title={every ? t(`自動重新整理：每 ${every} 秒`, `Refresh every ${every} s`) : t('自動重新整理…', 'Refresh automatically…')}
           onClick={(e) =>
             openMenu(
               e,
-              [
-                {
-                  label: t('匯出…', 'Export…'),
-                  icon: 'save',
-                  disabled: held,
-                  run: () =>
-                    exportDialog({
-                      ds,
-                      name: tab.ref.name,
-                      ref: tab.ref,
-                      key: page?.key ?? [],
-                      from: {
-                        type: 'table',
-                        ref: tab.ref,
-                        ...(tab.where ? { where: tab.where } : {}),
-                        ...(tab.orderBy ? { orderBy: tab.orderBy } : {})
-                      }
-                    })
-                },
-                {
-                  label: t('匯入檔案…', 'Import file…'),
-                  icon: 'up',
-                  disabled: !canInsert || held,
-                  run: async () => {
-                    if (await importDialog({ ds, ref: tab.ref, schema: tab.ref.schema ?? '' })) {
-                      setTotal(undefined)
-                      await load()
-                    }
-                  }
-                },
-                null,
-                {
-                  label: t('計算總列數', 'Count all rows'),
-                  disabled: held,
-                  run: async () =>
-                    setTotal(await call('data.count', { ds: ds.id, ref: tab.ref, ...(tab.where ? { where: tab.where } : {}) }))
-                },
-                {
-                  label: t('在主控台開啟這個查詢', 'Open query in console'),
-                  icon: 'term',
-                  run: () =>
-                    openConsole(ds, {
-                      sql: page?.sql ?? '',
-                      ...(tab.ref.catalog ? { catalog: tab.ref.catalog } : {}),
-                      ...(tab.ref.schema ? { schema: tab.ref.schema } : {})
-                    })
-                },
-                {
-                  label: t('複製查詢', 'Copy query'),
-                  icon: 'copy',
-                  run: () => {
-                    copyText(page?.sql ?? '')
-                  }
-                },
-                {
-                  label: every
-                    ? t(`自動重新整理：每 ${every} 秒`, `Refresh every ${every} s`)
-                    : t('自動重新整理…', 'Refresh automatically…'),
-                  icon: every ? 'check' : 'clock',
-                  run: () =>
-                    openMenu(
-                      { clientX: innerWidth / 2, clientY: 80, preventDefault() {} },
-                      [0, 5, 15, 60, 300].map((s) => ({
-                        label: s ? t(`每 ${s} 秒`, `Every ${s} s`) : t('關閉', 'Off'),
-                        icon: s === every ? 'check' : '',
-                        run: () => setEvery(s)
-                      }))
-                    )
-                },
-                {
-                  label: t('每頁列數…', 'Rows per page…'),
-                  run: async () => {
-                    const v = Number(
-                      await promptBox({ title: t('每頁列數', 'Rows per page'), label: '1–5000', value: String(limit), ok: 'OK' })
-                    )
-                    if (v >= 1 && v <= 5000) await go({ limit: Math.floor(v), offset: 0 })
-                  }
-                }
-              ],
+              [0, 5, 15, 60, 300].map((s) => ({
+                label: s ? t(`每 ${s} 秒`, `Every ${s} s`) : t('關閉', 'Off'),
+                icon: s === every ? 'check' : '',
+                run: () => setEvery(s)
+              })),
               e.currentTarget
             )
           }
+        />
+        <Btn
+          icon="rows"
+          title={t(`每頁列數：${limit}…`, `Rows per page: ${limit}…`)}
+          disabled={busy || held}
+          onClick={() => void size().catch(failed)}
         />
       </div>
       {filterable && (
@@ -701,6 +774,13 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
       {error && (
         <div class="note bad-t" style={{ margin: 8 }}>
           {error}
+        </div>
+      )}
+      {halted && (
+        <div class="note" style={{ margin: 8 }}>
+          {page
+            ? t('查詢已停止，下面還是之前的資料。', 'The query was stopped; these are still the rows from before.')
+            : t('查詢已停止。', 'The query was stopped.')}
         </div>
       )}
       {held ? (
@@ -768,7 +848,7 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
           label="‹"
           title={t('上一頁', 'Previous page')}
           disabled={!offset || busy}
-          onClick={() => go({ offset: Math.max(0, offset - limit) })}
+          onClick={() => go({ offset: starts.current.at(-1) ?? Math.max(0, offset - limit) })}
         />
         <span>
           {base ? `${(offset + 1).toLocaleString()}–${(offset + base).toLocaleString()}` : '0'}

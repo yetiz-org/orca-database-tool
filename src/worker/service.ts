@@ -197,6 +197,8 @@ export class Service {
   private readonly kept = new Kept()
   /** Tabs for the main area of a workspace, until a workbench there takes them. */
   private waiting: { ws: string; tabs: unknown[] } | undefined
+  /** Reads of a table that can still be stopped, by the name the page gave them. */
+  private readonly reads = new Map<string, (force?: boolean) => Promise<boolean>>()
   /** Workbench files being made on other machines, by workspace. */
   private readonly making = new Map<string, Promise<void>>()
   readonly files = new Files()
@@ -256,7 +258,7 @@ export class Service {
   private last = ''
   private announce(): void {
     if (this.late.size) void this.pull()
-    const s = this.sessions?.stats() ?? { connected: [], transactions: 0 }
+    const s = this.sessions?.stats() ?? { connected: [], connecting: [], transactions: 0 }
     const key = JSON.stringify(s)
     if (key === this.last) return
     this.last = key
@@ -749,6 +751,7 @@ export class Service {
       const kept = await this.keepSecrets(source, names, secrets)
       if (!same) this.sessions.closeWhere((d) => baseId(d) === s.id)
       this.host.post('sources', {})
+      this.host.post('saved', { id: s.id })
       return { source: { ...s, id: source.id }, kept }
     },
     /** The projects a source belongs to, or the databases it lists; none of them means all. */
@@ -1181,10 +1184,12 @@ export class Service {
     },
 
     // ---- table data ------------------------------------------------------
-    'data.page': (p: PageRequest & { ds: string }) =>
-      this.sessions.get(p.ds, p.ref.catalog, 'data').use((c, d) => this.page(this.source(p.ds), c, d, p), undefined),
-    'data.count': (p: { ds: string; ref: ObjRef; where?: string }) =>
-      this.sessions.get(p.ds, p.ref.catalog, 'data').use(async (c, d) => {
+    'data.page': (p: PageRequest & { ds: string; run?: string }) =>
+      this.read(p, (c, d, going) => this.page(this.source(p.ds), c, d, p, going)),
+    /** Ends a read, also one that waits for its turn. The others on the same connection go on. False when it goes on, too, as an open transaction could be lost with it; `force` says to do it all the same. */
+    'data.stop': async (p: { run: string; force?: boolean }): Promise<boolean> => (await this.reads.get(p.run)?.(p.force)) ?? true,
+    'data.count': (p: { ds: string; ref: ObjRef; where?: string; run?: string }) =>
+      this.read(p, async (c, d) => {
         const s = this.source(p.ds)
         if (s.kind === 'mongodb')
           return countOf(
@@ -1883,43 +1888,17 @@ export class Service {
       this.history = []
       await this.host.storage.delete('history')
     },
-    /** Opens the wide view in the focused workspace, with `tab` in it. */
-    'workbench.open': async (p: { tab?: unknown }) => {
-      const w = await this.focused()
-      if (!w) return { opened: false, reason: 'no-workspace' }
-      if (w.local) await this.workbenchOf(w)
-      if (p.tab) {
-        if (this.waiting?.ws !== w.id) this.waiting = { ws: w.id, tabs: [] }
-        this.waiting.tabs.push(p.tab)
-        this.host.post('show', {})
-        if (await this.taken(300)) return { opened: true }
-      }
-      if (w.local) {
-        await this.host.openFile(w.id, `${WORKBENCH}/workbench.orcadb`)
-        return { opened: true }
-      }
-      const id = benchOf(w.id),
-        show = async (path: string) => {
-          await this.host.openFile(w.id, path)
-          return !p.tab || this.taken(5000)
-        },
-        homes = await this.homes()
-      if (homes[id] !== w.id && Object.values(homes).includes(w.id)) {
-        // One that was made with + before.
-        if (await show('untitled.orcadb').catch(() => false)) return { opened: true }
-        await this.keepHomes((l) => Object.fromEntries(Object.entries(l).filter(([, x]) => x !== w.id)))
-      }
+    /** Opens the wide view in the focused workspace, with `tab` in it. `once`: it is only wanted now, so it is not kept for a page that comes later. */
+    'workbench.open': async (p: { tab?: unknown; once?: boolean }) => {
       try {
-        // Each time: it may have been deleted, and Orca goes on showing that one it opened is not there.
-        await this.benchAt(w)
-      } catch (e) {
-        // One that was made before may still be there.
-        if (p.tab && homes[id] === w.id && (await show(benchFile(id)).catch(() => false))) return { opened: true }
-        return { opened: false, reason: 'remote', why: (e as Error).message }
+        return await this.bench(p.tab, !!p.once)
+      } finally {
+        // Once it was taken, it is not in there.
+        if (p.once && this.waiting) {
+          this.waiting.tabs = this.waiting.tabs.filter((x) => x !== p.tab)
+          if (!this.waiting.tabs.length) this.waiting = undefined
+        }
       }
-      return (await show(benchFile(id)))
-        ? { opened: true }
-        : { opened: false, reason: 'remote', why: 'The file is there, but Orca has not loaded it yet; if its tab shows an error, press Retry there' }
     },
     /** A workbench that is in sight asks for what is meant for it. Orca shows one of another workspace as in sight too, so it goes by where the file was first seen. */
     'workbench.take': async (p: { id: string }): Promise<unknown[]> => {
@@ -1975,6 +1954,43 @@ export class Service {
       at = in_(s),
       mate = this.raw.find((x) => x.id !== s.id && x.folder === s.folder && x.folderColor && in_(x).some((k) => at.includes(k)))
     return mate ? { ...bare, folderColor: mate.folderColor! } : bare
+  }
+  private async bench(tab: unknown, once: boolean): Promise<{ opened: boolean; reason?: string; why?: string }> {
+    const w = await this.focused()
+    if (!w) return { opened: false, reason: 'no-workspace' }
+    if (w.local) await this.workbenchOf(w)
+    if (tab) {
+      if (this.waiting?.ws !== w.id) this.waiting = { ws: w.id, tabs: [] }
+      this.waiting.tabs.push(tab)
+      this.host.post('show', {})
+      if (await this.taken(300)) return { opened: true }
+    }
+    if (w.local) {
+      await this.host.openFile(w.id, `${WORKBENCH}/workbench.orcadb`)
+      return !once || (await this.taken(5000)) ? { opened: true } : { opened: false, reason: 'late' }
+    }
+    const id = benchOf(w.id),
+      show = async (path: string) => {
+        await this.host.openFile(w.id, path)
+        return !tab || this.taken(5000)
+      },
+      homes = await this.homes()
+    if (homes[id] !== w.id && Object.values(homes).includes(w.id)) {
+      // One that was made with + before.
+      if (await show('untitled.orcadb').catch(() => false)) return { opened: true }
+      await this.keepHomes((l) => Object.fromEntries(Object.entries(l).filter(([, x]) => x !== w.id)))
+    }
+    try {
+      // Each time: it may have been deleted, and Orca goes on showing that one it opened is not there.
+      await this.benchAt(w)
+    } catch (e) {
+      // One that was made before may still be there.
+      if (tab && homes[id] === w.id && (await show(benchFile(id)).catch(() => false))) return { opened: true }
+      return { opened: false, reason: 'remote', why: (e as Error).message }
+    }
+    return (await show(benchFile(id)))
+      ? { opened: true }
+      : { opened: false, reason: 'remote', why: 'The file is there, but Orca has not loaded it yet; if its tab shows an error, press Retry there' }
   }
   /** The workspaces; with a folder also what names their projects on every computer, if that is known within `patience` ms. */
   private async spaces(patience = this.folder ? 1000 : 0) {
@@ -2469,7 +2485,57 @@ export class Service {
     for (const k of this.shapes.keys()) if (baseId((JSON.parse(k) as string[])[0]!) === baseId(ds)) this.shapes.delete(k)
   }
 
-  private async page(s: DataSource, c: Connection, d: Driver, p: PageRequest): Promise<PageResult> {
+  /** `going` throws once the read was stopped, for work between two queries. */
+  private async read<T>(
+    p: { ds: string; ref: ObjRef; run?: string },
+    f: (c: Connection, d: Driver, going: () => void) => Promise<T>
+  ): Promise<T> {
+    const s = this.sessions.get(p.ds, p.ref.catalog, 'data')
+    let mine = false,
+      stopped = false,
+      ending: Promise<void> | undefined,
+      out: (e: Error) => void = () => {}
+    const halt = () => new DbError('Cancelled', { code: 'STOPPED' }),
+      going = () => {
+        if (stopped) throw halt()
+      },
+      early = new Promise<never>((_, fail) => (out = fail))
+    const stop = async (force?: boolean) => {
+      // Tables can share the session of the consoles, where an error may end the transaction.
+      if (mine && !force && s.inTx) return false
+      stopped = true
+      if (mine) await (ending = s.cancel())
+      else out(halt())
+      return true
+    }
+    if (p.run) this.reads.set(p.run, stop)
+    const work = s.use(
+      async (c, d) => {
+        try {
+          going()
+          const v = await f(c, d, going)
+          going()
+          return v
+        } finally {
+          // Sent late, it would hit the next query on this connection.
+          await ending?.catch(() => {})
+        }
+      },
+      undefined,
+      () => {
+        mine = true
+      }
+    )
+    try {
+      return await Promise.race([work, early])
+    } catch (e: any) {
+      // That its connection had to be closed is worth telling.
+      throw stopped && e.code !== 'CLOSED' ? halt() : e
+    } finally {
+      if (p.run) this.reads.delete(p.run)
+    }
+  }
+  private async page(s: DataSource, c: Connection, d: Driver, p: PageRequest, going = () => {}): Promise<PageResult> {
     const t0 = performance.now(),
       limit = Math.min(Math.max(1, p.limit), 5000),
       ms = () => Math.round(performance.now() - t0)
@@ -2494,6 +2560,7 @@ export class Service {
     }
     for (const part of [p.where, p.orderBy]) if (part) checkFragment(s, part)
     const table = await this.shape(s, c, d, p.ref, !!p.fresh)
+    going()
     let key = keyOf(table),
       rowId: string | undefined,
       reason: string | undefined
