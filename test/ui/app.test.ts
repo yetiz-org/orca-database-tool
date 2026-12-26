@@ -401,6 +401,53 @@ describe('the built plugin in a browser', { concurrency: false }, () => {
     assert.equal(await p.locator('.erd path.fk').count(), 3)
     await p.waitForTimeout(200)
     await shot(p, '10-diagram')
+    const box = p.locator('.erd .tb', { has: p.locator('text', { hasText: /^products$/ }) }),
+      at = async () => (await box.boundingBox())!,
+      drag = async (x: number, y: number) => {
+        await p.mouse.move(x, y)
+        await p.mouse.down()
+        await p.mouse.move(x + 30, y + 40, { steps: 4 })
+        await p.mouse.up()
+      },
+      // The one that was pressed has a thicker line around it.
+      moved = (a: { x: number; y: number }, b: { x: number; y: number }) =>
+        assert.ok(Math.abs(b.x - a.x - 30) < 2 && Math.abs(b.y - a.y - 40) < 2, JSON.stringify([a, b]))
+    // By its name it is moved, by the ground between them all are.
+    const a = await at()
+    await drag(a.x + 20, a.y + 8)
+    const b = await at()
+    moved(a, b)
+    const ground = (await p.locator('.erd:visible').boundingBox())!
+    await drag(ground.x + 3, ground.y + 3)
+    const c = await at()
+    moved(b, c)
+    // It stays where it was let go.
+    await p.mouse.move(c.x + 20, c.y + 8)
+    await p.mouse.move(c.x + 90, c.y + 60, { steps: 5 })
+    assert.deepEqual(await at(), c)
+    // From the edge outwards, where the first move is outside already, and after one that was let go there too soon.
+    await p.mouse.move(ground.x + 200, ground.y + 1)
+    await p.mouse.down()
+    await p.mouse.move(ground.x + 200, ground.y - 2)
+    await p.mouse.up()
+    for (const [x, y, dx, dy] of [
+      [ground.x + 8, ground.y + 200, -40, 0],
+      [ground.x + 200, ground.y + 8, 0, -40]
+    ] as const) {
+      const from = await at()
+      await p.mouse.move(x, y)
+      await p.mouse.down()
+      await p.mouse.move(x + dx / 2, y + dy / 2)
+      await p.mouse.move(x + dx, y + dy)
+      await p.mouse.up()
+      const to = await at()
+      assert.ok(Math.abs(to.x - from.x - dx) < 2 && Math.abs(to.y - from.y - dy) < 2, JSON.stringify([from, to, dx, dy]))
+    }
+    assert.equal(await p.evaluate(() => getSelection()!.toString()), '')
+    const d = await at()
+    await p.mouse.dblclick(d.x + 20, d.y + 8)
+    await p.locator('.tabs:not(.conns) .tab.on', { hasText: /^products$/ }).waitFor({ timeout: 4000 })
+    await p.locator('.tabs:not(.conns) .tab.on').getByRole('button', { name: '關閉' }).click()
     await p.getByRole('button', { name: 'SVG' }).click()
     await p.waitForFunction(() => (window as any).saved.some((s: any) => s.name === 'shop.svg' && s.text.includes('<svg')))
   })

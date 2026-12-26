@@ -1012,6 +1012,8 @@ pre.code {
   overflow: hidden;
   position: relative;
   touch-action: none;
+  /* Marked text would be dragged instead of the picture. */
+  user-select: none;
   cursor: grab;
 }
 .erd svg.canvas {

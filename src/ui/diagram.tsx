@@ -121,21 +121,32 @@ export function Diagram({ tab }: { tab: Extract<Tab, { kind: 'diagram' }> }) {
       y = e.clientY,
       b = name ? { ...boxes.get(name)! } : undefined,
       c = cam
-    el.setPointerCapture(e.pointerId)
+    let going = false
     const move = (m: PointerEvent) => {
+      if (m.pointerId !== e.pointerId) return
       const dx = m.clientX - x,
         dy = m.clientY - y
+      // Let go where it could not be seen.
+      if (!m.buttons) return up()
+      if (!going) {
+        if (Math.hypot(dx, dy) < 4) return
+        going = true
+        // Not before: a captured pointer gives its clicks to the whole picture, and none to a table.
+        el.setPointerCapture(e.pointerId)
+      }
       if (b) setMoved((o) => new Map(o).set(name!, { x: b.x + dx / c.k, y: b.y + dy / c.k }))
       else setCam({ ...c, x: c.x + dx, y: c.y + dy })
     }
-    const up = () => {
-      el.removeEventListener('pointermove', move)
-      el.removeEventListener('pointerup', up)
-      el.removeEventListener('pointercancel', up)
+    const up = (m?: PointerEvent) => {
+      if (m && m.pointerId !== e.pointerId) return
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', up)
+      window.removeEventListener('pointercancel', up)
     }
-    el.addEventListener('pointermove', move)
-    el.addEventListener('pointerup', up)
-    el.addEventListener('pointercancel', up)
+    // From its edge the first move may end outside the picture already.
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', up)
+    window.addEventListener('pointercancel', up)
   }
   const zoom = (f: number, cx?: number, cy?: number) =>
     setCam((c) => {
