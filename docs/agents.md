@@ -7,7 +7,7 @@ The plugin is also an MCP server, so that an agent such as Claude Code or Codex 
 | Tool | What it does |
 |---|---|
 | `list_connections` | The connections open to agents: those of the project the agent works in, and those for all projects. An agent in a folder Orca does not know sees all that are open |
-| `find_objects` | Finds databases, schemas, tables, columns, indexes and routines by name, and shows tables and views with their columns, keys and indexes on request |
+| `search_objects` | Finds databases, schemas, tables, columns, indexes and routines by name, and shows tables and views with their columns, keys and indexes on request |
 | `execute_query` | Runs statements that only read, up to 1000 rows and 30 seconds each time |
 | `explain_query` | Shows the plan of a query without running it |
 
