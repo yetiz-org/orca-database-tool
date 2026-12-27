@@ -23,6 +23,7 @@ import {
   patchTab,
   readOnlyDoc,
   resolveDs,
+  saveSql,
   setDirty,
   sources,
   sqlFile,
@@ -227,37 +228,50 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
         keep(tab.id, 'job', null)
       })
   }, [])
-  const execute = async (list: { text: string; start: number; repeat?: number }[], base: number, keepGoing = false) => {
+  /** From the first question to the end, so that nothing is asked or run twice at a time. */
+  const busy = useRef(false)
+  const execute = async (...x: Parameters<typeof carryOut>) => {
+    if (busy.current) return
+    busy.current = true
+    try {
+      await carryOut(...x)
+    } finally {
+      busy.current = false
+    }
+  }
+  const carryOut = async (list: { text: string; start: number; repeat?: number }[], base: number, keepGoing = false) => {
     if (!ds || !at || run) return
     if (!list.length) {
       toast(t('沒有可執行的敘述', 'Nothing to run'), 'warn')
       return
     }
-    const risky = list.map((s) => [s, classify(s.text, ds.kind).danger] as const).filter(([, x]) => x)
+    // With their values, so that what is shown is what will run.
+    const statements = await fillParams(list, ds)
+    if (!statements) return
+    const risky = statements.map((s) => [s, classify(s.text, ds.kind).danger] as const).filter(([, x]) => x)
     if (risky.length) {
+      const danger = risky.some(([, x]) => x !== 'write')
       const why = {
         drop: t('會刪除物件', 'drops an object'),
         truncate: t('會清空資料表', 'empties a table'),
         'update-all': t('沒有 WHERE，會更新所有資料列', 'has no WHERE and updates every row'),
         'delete-all': t('沒有 WHERE，會刪除所有資料列', 'has no WHERE and deletes every row'),
-        flush: t('會清空整個資料庫', 'empties the database')
+        flush: t('會清空整個資料庫', 'empties the database'),
+        delete: t('可能會刪除資料', 'may delete data'),
+        write: t('會新增或修改資料', 'inserts or updates data')
       }
       if (
         !(await confirmBox({
           title: t(`在 ${ds.name} 執行？`, `Run on ${ds.name}?`),
           text: [...new Set(risky.map(([, x]) => why[x!]))].join(t('；', '; ')),
-          sql: risky
-            .map(([s]) => s.text)
-            .join(';\n')
-            .slice(0, 3000),
+          sql: risky.map(([s]) => s.text).join(';\n'),
           ok: t('執行', 'Run'),
-          danger: true
+          danger,
+          enter: !danger
         }))
       )
         return
     }
-    const statements = await fillParams(list, ds)
-    if (!statements) return
     editor.current?.mark(list.length === 1 ? { now: [base + list[0]!.start, base + list[0]!.start + list[0]!.text.length] } : null)
     // Results of the last run make room.
     const kept = outs.filter((o) => o.type === 'result' && o.pin),
@@ -524,10 +538,7 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
                         label: t('存成 .sql 檔…', 'Save as a .sql file…'),
                         icon: 'save',
                         disabled: !tab.sql.trim(),
-                        run: () =>
-                          host
-                            .files!.saveAs({ suggestedName: `${tab.title}.sql`, mimeType: 'application/sql', data: tab.sql })
-                            .catch(failed)
+                        run: () => saveSql(tab)
                       }
                     ]
                   : []),
@@ -660,7 +671,7 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
           kind={ds?.kind ?? 'postgres'}
           handle={editor}
           readOnly={locked}
-          onChange={(sql) => patchTab(tab.id, { sql } as Partial<Tab>)}
+          onChange={(sql) => patchTab(tab.id, { sql, safe: undefined } as Partial<Tab>)}
           onRun={runCurrent}
           onRunAll={() => runAll()}
           onFormat={tidy}

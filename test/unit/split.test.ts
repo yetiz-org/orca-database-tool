@@ -105,12 +105,117 @@ test('read-only: writes never pass as reads', () => {
 test('dangerous statements are flagged', () => {
   const f = (s: string, k: DbKind = 'postgres') => classify(s, k).danger
   assert.equal(f('delete from t'), 'delete-all')
-  assert.equal(f('delete from t where a = 1'), undefined)
+  assert.equal(f('delete from t where a = 1'), 'delete')
   assert.equal(f("update t set a = 'where'"), 'update-all')
   assert.equal(f('drop table t'), 'drop')
   assert.equal(f('truncate t'), 'truncate')
   assert.equal(f('db.a.deleteMany({})', 'mongodb'), 'delete-all')
   assert.equal(f('FLUSHALL', 'redis'), 'flush')
+})
+test('what changes rows is told from what does not, and what may delete from what only adds or changes', () => {
+  const f = (s: string, k: DbKind) => classify(s, k).danger
+  const writes: [string, DbKind][] = [
+    ['insert into t values (1)', 'postgres'],
+    ['-- a note\nupdate t set a = 1 where b = 2', 'mysql'],
+    ['replace into t values (1)', 'mysql'],
+    ['insert into t values (1) on duplicate key update a = 1', 'mysql'],
+    ["load data infile 'x' into table t", 'mysql'],
+    ['copy t (a) from program $$x$$', 'postgres'],
+    ['merge into t using s on (t.a = s.a) when matched then update set b = 1', 'oracle'],
+    ['with a as (insert into t values (1) returning *) select * from a', 'postgres'],
+    ['set nocount on\nupdate t set a = 1 where b = 2', 'sqlserver'],
+    ['grant select on t to u with grant option insert into t values (1)', 'sqlserver'],
+    ['db.runCommand({ insert: "a", documents: [{ a: 1 }] })', 'mongodb'],
+    ['db.runCommand({ "update": "a", updates: [] })', 'mongodb'],
+    ['db.a.renameCollection("b")', 'mongodb'],
+    ['with s as (select id from acl where grant) insert into t select * from s', 'postgres'],
+    ['XADD a * f 1', 'redis'],
+    ['HSET a deleted 1', 'redis'],
+    ['update t set removed = 1, is_deleted = 0 where b = 2', 'postgres'],
+    ['explain analyze insert into t values (1)', 'postgres'],
+    ['if exists (select 1 from t) update t set a = 1 where b = 2', 'sqlserver'],
+    ['create table #t (a int) insert into #t values (1)', 'sqlserver'],
+    ['create table t (id int, [rule] int) insert into t values (1, 1)', 'sqlserver'],
+    ['create table t (id int, rule int) insert into t values (1, 1)', 'sqlserver'],
+    ['alter table t add policy int update t set a = 1 where b = 2', 'sqlserver'],
+    ['BEGIN BATCH INSERT INTO t (a) VALUES (1); APPLY BATCH', 'cassandra'],
+    ['UPSERT INTO b (KEY, VALUE) VALUES ("a", {})', 'couchbase'],
+    ["INSERT INTO t VALUE {'id': 1}", 'dynamodb'],
+    ['db.a.insertOne({ a: 1 })', 'mongodb'],
+    ['db.a.findOneAndUpdate({ a: 1 }, { $set: { a: 2 } })', 'mongodb'],
+    ['db.a.aggregate([{ $out: "b" }])', 'mongodb'],
+    ['SET a 1', 'redis']
+  ]
+  for (const [s, k] of writes) assert.equal(f(s, k), 'write', s)
+  const deletes: [string, DbKind][] = [
+    ['set nocount on\ndelete from t where id = 1', 'sqlserver'],
+    ['set nocount on delete from t', 'sqlserver'],
+    ['set nocount on\ndrop table t', 'sqlserver'],
+    // A column or a variable may have the name of a statement.
+    ['with s as (select id from acl where deny) delete from t using s where t.id = s.id', 'postgres'],
+    ['with s as (select id from acl where revoke) delete from t using s where t.id = s.id', 'postgres'],
+    ['with s as (select deny, id from acl) delete from t where id in (select id from s)', 'mysql'],
+    ['do $$ declare deny int := 4; begin delete from t where id = deny; end $$', 'postgres'],
+    ['declare grant_ int := 1; deny int; begin delete from t where id = deny; end;', 'oracle'],
+    ['explain analyze with s as (select 1 from acl where deny) delete from t where a = 1', 'postgres'],
+    ['grant select, insert (a, b) on t to u delete from t where a = 1', 'sqlserver'],
+    ['db.a.renameCollection("b", true)', 'mongodb'],
+    ['XADD a MAXLEN 1 * f 1', 'redis'],
+    ['select 1 truncate table t', 'sqlserver'],
+    ['do $$ begin delete from t where a = 1; end $$', 'postgres'],
+    ["begin execute immediate 'delete from t where a = 1'; end;", 'oracle'],
+    ['with a as (delete from t where a = 1 returning *) select * from a', 'postgres'],
+    ['merge into t using s on t.a = s.a when matched then delete', 'sqlserver'],
+    ['alter table event delete where a = 1', 'clickhouse'],
+    ['alter table t delete where a = 1', 'clickhouse'],
+    ['alter table event drop partition tuple()', 'clickhouse'],
+    ['alter table t truncate partition p', 'oracle'],
+    ['db.a.deleteOne({ a: 1 })', 'mongodb'],
+    ['db.a.findOneAndDelete({ a: 1 })', 'mongodb'],
+    ['db.a.bulkWrite([{ deleteOne: { filter: { a: 1 } } }])', 'mongodb'],
+    ['db.runCommand({ delete: "a", deletes: [] })', 'mongodb'],
+    ...['del a', 'HDEL a b', 'UNLINK a', 'SREM a b', 'ZREM a b', 'LPOP a', 'GETDEL a', 'LTRIM a 0 1', 'EXPIRE a 1', 'EVAL "x" 0'].map(
+      (x): [string, DbKind] => [x, 'redis']
+    )
+  ]
+  for (const [s, k] of deletes) assert.match(f(s, k) ?? '', /^delete/, s)
+  const others: [string, DbKind][] = [
+    ["select 'delete from t'", 'postgres'],
+    ['select * from t for update', 'postgres'],
+    ['select * from t for no key update', 'postgres'],
+    ["select insert('abc', 1, 2, 'x')", 'mysql'],
+    ['explain delete from t where a = 1', 'postgres'],
+    ['explain plan for delete from t where a = 1', 'oracle'],
+    ['create table t (a int references s on delete cascade on update cascade)', 'postgres'],
+    ['create trigger g after insert or update on t for each row execute function f()', 'postgres'],
+    ['create or replace procedure p as begin delete from t; end;', 'oracle'],
+    ['create or replace noneditionable package body p as procedure q is begin delete from t; end; end;', 'oracle'],
+    ['create or replace type body p as member procedure q is begin delete from t; end; end;', 'oracle'],
+    ['create or alter proc p as delete from t', 'sqlserver'],
+    ['create definer = `root`@`localhost` procedure p() delete from t', 'mysql'],
+    ['create definer=root@localhost event e on schedule every 1 day do delete from t', 'mysql'],
+    ['create temp trigger g after insert on t begin delete from s; end', 'sqlite'],
+    ['create constraint trigger g after update on t for each row execute function f()', 'postgres'],
+    ['create policy p on t for delete using (true)', 'postgres'],
+    ['grant insert, update on t to u', 'postgres'],
+    ['alter default privileges grant delete on tables to u', 'postgres'],
+    ['revoke grant option for delete on t from u', 'postgres'],
+    ['revoke insert (a), update (a, b), delete on t from u', 'postgres'],
+    ['deny delete on t to u', 'sqlserver'],
+    ['create temp table t (a int) on commit delete rows', 'postgres'],
+    ['GEOSEARCH a FROMMEMBER b BYRADIUS 1 km', 'redis'],
+    ['begin', 'postgres'],
+    ['set search_path to a', 'postgres'],
+    ['db.a.createIndex({ update: 1 })', 'mongodb'],
+    ['db.runCommand({ ping: 1 })', 'mongodb'],
+    ['create table t (a timestamp default now() on update current_timestamp)', 'mysql'],
+    ['create table t (a int references s on delete set null)', 'postgres'],
+    ['XREAD STREAMS a 0', 'redis'],
+    ['db.a.find({ a: "x.deleteOne(" })', 'mongodb'],
+    ['GET a', 'redis'],
+    ['MULTI', 'redis']
+  ]
+  for (const [s, k] of others) assert.equal(f(s, k), undefined, s)
 })
 test('parameters, not casts', () => {
   assert.deepEqual(

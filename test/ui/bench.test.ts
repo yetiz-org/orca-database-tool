@@ -258,6 +258,7 @@ describe('a table in the main area', { concurrency: false }, () => {
     await p.locator('.cm-content:visible').click()
     await p.keyboard.insertText('start transaction; update uc_bench.big set n = 5 where id = 5')
     await p.keyboard.press('Control+Shift+Enter')
+    await dlg(p).getByRole('button', { name: '執行' }).click()
     await pane().locator('.log', { hasText: 'update' }).first().waitFor()
     await node(side, '乙').click()
     const last = (name: string) => side.locator('.node', { has: side.locator('.nm', { hasText: new RegExp(`^${name}$`) }) }).last()

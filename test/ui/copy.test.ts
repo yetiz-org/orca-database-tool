@@ -408,6 +408,7 @@ describe('order, DDL, SQL files and copies', { concurrency: false }, () => {
     await p.locator('.cm-content:visible').click()
     await p.keyboard.insertText("update p set n = 'x' where id = 1")
     await p.keyboard.press('Control+Enter')
+    await press('執行')
     await p.getByRole('button', { name: '提交', exact: true }).waitFor()
     await node('甲').click()
     await p.locator('.btn[title=中斷連線]').click()

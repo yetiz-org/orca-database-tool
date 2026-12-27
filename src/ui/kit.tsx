@@ -141,7 +141,9 @@ export function Dialogs() {
   )
 }
 function DialogFrame({ d }: { d: Dialog }) {
-  const ref = useRef<HTMLDivElement>(null)
+  const ref = useRef<HTMLDivElement>(null),
+    /** Enter was pressed while it was there. */
+    pressed = useRef(false)
   const close = (v?: unknown) => {
     dialogs.update((l) => l.filter((x) => x !== d))
     d.resolve(v)
@@ -149,9 +151,9 @@ function DialogFrame({ d }: { d: Dialog }) {
   // Before the first paint: a key pressed right after the dialog appears belongs to it.
   useLayoutEffect(() => {
     const before = document.activeElement as HTMLElement | null
-    const first = ref.current?.querySelector<HTMLElement>(
-      '[autofocus], .body input, .body select, .body textarea, footer .btn.go, footer .btn'
-    )
+    const first =
+      ref.current?.querySelector<HTMLElement>('[autofocus]') ??
+      ref.current?.querySelector<HTMLElement>('.body input, .body select, .body textarea, footer .btn.go, footer .btn')
     ;(first ?? ref.current)?.focus()
     // When the focused control goes away, the keys (Esc above all) would go to the page behind.
     const kept = new MutationObserver(() => {
@@ -168,6 +170,10 @@ function DialogFrame({ d }: { d: Dialog }) {
       class="over"
       ref={ref}
       tabIndex={-1}
+      onKeyPress={(e) => {
+        // The press that brought it up goes on here, and must not answer it.
+        if (e.key === 'Enter' && !pressed.current) e.preventDefault()
+      }}
       onKeyDown={(e) => {
         if (e.key === 'Escape' && !e.defaultPrevented) {
           e.stopPropagation()
@@ -176,6 +182,9 @@ function DialogFrame({ d }: { d: Dialog }) {
         }
         // Shortcuts of the view behind stay out of reach.
         else e.stopPropagation()
+        // The press that closed it would go on in the editor that has the focus next.
+        if (e.key === 'Enter' && !dialogs.value.includes(d)) e.preventDefault()
+        if (e.key === 'Enter' && !e.repeat) pressed.current = true
         if (e.key === 'Tab') {
           const f = [
             ...ref.current!.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select, textarea, [tabindex="0"]')
@@ -211,27 +220,37 @@ export function Dlg({
     </div>
   )
 }
+/** More than anyone reads, and drawing megabytes would freeze the page. */
+const SQL_MAX = 20_000
 export async function confirmBox(o: {
   title: string
   text?: ComponentChildren
   sql?: string
   ok: string
   danger?: boolean
+  /** Enter says yes. */ enter?: boolean
+  /** Another way out, which counts as a yes once it is done. */
+  other?: { label: string; run: () => Promise<boolean> } | undefined
 }): Promise<boolean> {
   return !!(await openDialog<boolean>((close) => (
     <Dlg
       title={o.title}
       footer={
         <>
-          <Btn kind="line" label={t('取消', 'Cancel')} onClick={() => close()} autofocus={!!o.danger} />
-          <Btn kind={o.danger ? 'bad' : 'go'} label={o.ok} onClick={() => close(true)} autofocus={!o.danger} />
+          <Btn kind="line" label={t('取消', 'Cancel')} onClick={() => close()} autofocus={!o.enter} />
+          {o.other && <Btn kind="line" label={o.other.label} onClick={async () => (await o.other!.run()) && close(true)} />}
+          <Btn kind={o.danger ? 'bad' : 'go'} label={o.ok} onClick={() => close(true)} autofocus={!!o.enter} />
         </>
       }
     >
       {o.text && <p style={{ margin: '0 0 8px' }}>{o.text}</p>}
       {o.sql && (
         <div class="note" style={{ maxHeight: 260, overflow: 'auto' }}>
-          <pre class="code">{o.sql}</pre>
+          <pre class="code">
+            {o.sql.length > SQL_MAX
+              ? `${o.sql.slice(0, SQL_MAX)}\n… ${t(`還有 ${(o.sql.length - SQL_MAX).toLocaleString()} 個字元`, `${(o.sql.length - SQL_MAX).toLocaleString()} more characters`)}`
+              : o.sql}
+          </pre>
         </div>
       )}
     </Dlg>

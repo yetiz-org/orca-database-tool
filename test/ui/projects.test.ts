@@ -170,6 +170,7 @@ describe('each project has its own connections', { concurrency: false }, () => {
     await h.show(p, 'w3')
     await p.locator('.cm-content:visible', { hasText: 'select 7' }).waitFor()
     await p.locator('.tabs:not(.conns) .x').first().click()
+    await p.locator('.dlg').getByRole('button', { name: '捨棄並關閉' }).click()
     await p.locator('.tabs:not(.conns) .tab').waitFor({ state: 'detached' })
     await h.show(p, 'w1')
     await p.locator('.grid:visible .c', { hasText: '42' }).waitFor()
@@ -287,7 +288,12 @@ describe('each project has its own connections', { concurrency: false }, () => {
       dlg = p.locator('.dlg'),
       group = p.getByRole('group', { name: '顯示的資料庫' }),
       box = (x: string) => group.getByLabel(new RegExp(`^${x}`)),
-      shown = async () => (await p.locator('.node[aria-level="2"] .nm').allInnerTexts()).filter((x) => x.startsWith('odbt_'))
+      // The list is read again after a change, and is empty meanwhile.
+      shows = async (want: string[]) => {
+        const now = async () => (await p.locator('.node[aria-level="2"] .nm').allInnerTexts()).filter((x) => x.startsWith('odbt_'))
+        for (let n = 0; n < 40 && String(await now()) !== String(want); n++) await p.waitForTimeout(100)
+        assert.deepEqual(await now(), want)
+      }
     try {
       for (const n of ['odbt_one', 'odbt_three', 'odbt_two']) ok(await db.run(`create database if not exists ${n}`))
       await p.locator('.side .btn[title=新增資料來源]').click()
@@ -305,7 +311,7 @@ describe('each project has its own connections', { concurrency: false }, () => {
       await dlg.waitFor({ state: 'detached' })
       await node('多庫').click()
       await node('odbt_three').waitFor()
-      assert.deepEqual(await shown(), ['odbt_one', 'odbt_three'])
+      await shows(['odbt_one', 'odbt_three'])
       // And from the menu.
       await node('多庫').click({ button: 'right' })
       await menu('選擇資料庫').click()
@@ -314,7 +320,7 @@ describe('each project has its own connections', { concurrency: false }, () => {
       await shot(p, 'databases-menu')
       await dlg.getByRole('button', { name: '儲存' }).click()
       await node('odbt_two').waitFor()
-      assert.deepEqual(await shown(), ['odbt_one', 'odbt_two'])
+      await shows(['odbt_one', 'odbt_two'])
       await node('多庫').click({ button: 'right' })
       await menu('設定').click()
       await dlg.locator('.cut', { hasText: 'odbt_two' }).waitFor()
@@ -323,7 +329,7 @@ describe('each project has its own connections', { concurrency: false }, () => {
       await dlg.getByRole('button', { name: '儲存' }).click()
       await dlg.waitFor({ state: 'detached' })
       await node('odbt_three').waitFor()
-      assert.deepEqual(await shown(), ['odbt_one', 'odbt_three', 'odbt_two'])
+      await shows(['odbt_one', 'odbt_three', 'odbt_two'])
       await node('多庫').click({ button: 'right' })
       await menu('移除…').click()
       await dlg.getByRole('button', { name: '移除' }).click()

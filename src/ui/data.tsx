@@ -332,29 +332,37 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
       .map(([r, values]): RowChange => ({ type: 'update', key: keyOf(r), values })),
     ...edits.added.map((values): RowChange => ({ type: 'insert', values }))
   ]
-  const submit = async (preview: boolean) => {
+  const submit = async () => {
     // As of now: the cell being typed in was finished by the same key.
     const { edits, page } = live.current,
       n = count(edits)
     if (!ds || !n || !page || live.current.sending) return
     const p = { ds: ds.id, ref: tab.ref, changes: changes(edits), types: Object.fromEntries(cols.map((c) => [c.name, c.type])) }
+    // From here on, so that a second press sends nothing twice and nothing is typed that would not go along.
+    live.current.sending = true
     try {
-      if (preview || edits.deleted.size) {
-        const sql = await call('data.changes', { ...p, dryRun: true })
-        if (
-          !(await confirmBox({
-            title: preview
-              ? t('待送出的變更', 'Pending changes')
-              : t(`刪除 ${edits.deleted.size} 列？`, `Delete ${edits.deleted.size} row(s)?`),
-            sql: sql.join(';\n'),
-            ok: t('送出', 'Submit'),
-            danger: edits.deleted.size > 0
-          }))
-        )
-          return
+      const sql = await call('data.changes', { ...p, dryRun: true }),
+        of = (type: RowChange['type']) => p.changes.filter((c) => c.type === type).length
+      if (
+        !(await confirmBox({
+          title: t(`送出 ${n} 個變更到 ${tab.ref.name}？`, `Submit ${n} change(s) to ${tab.ref.name}?`),
+          text: [
+            of('insert') && t(`新增 ${of('insert')} 列`, `${of('insert')} row(s) added`),
+            of('update') && t(`修改 ${of('update')} 列`, `${of('update')} changed`),
+            of('delete') && t(`刪除 ${of('delete')} 列`, `${of('delete')} deleted`)
+          ]
+            .filter(Boolean)
+            .join(t('、', ', ')),
+          sql: sql.join(';\n'),
+          ok: t('送出', 'Submit'),
+          danger: edits.deleted.size > 0,
+          enter: !edits.deleted.size
+        }))
+      ) {
+        live.current.sending = false
+        return
       }
       setBusy(true)
-      live.current.sending = true
       await call('data.changes', p)
       // They are saved, whatever becomes of the next page, and are seen until it is there.
       setPage({
@@ -598,7 +606,7 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
     const m = mac ? e.metaKey : e.ctrlKey,
       k = e.key.toLowerCase(),
       typing = (e.target as HTMLElement).tagName === 'INPUT' || (e.target as HTMLElement).tagName === 'TEXTAREA'
-    if (m && k === 'enter') void submit(false)
+    if (m && k === 'enter') void submit()
     else if (m && k === 'z' && !typing) {
       const u = undo.current.pop()
       if (u) setEdits(u)
@@ -668,14 +676,14 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
         />
         {n > 0 && (
           <>
-            <Btn icon="view" label={t('預覽', 'Preview')} onClick={() => submit(true)} />
+            <Btn icon="view" label={t('預覽', 'Preview')} onClick={submit} />
             <Btn
               icon="up"
               kind="go"
               label={t(`送出 ${n} 個變更`, `Submit ${n}`)}
               title={`${mod}Enter`}
               disabled={busy}
-              onClick={() => submit(false)}
+              onClick={submit}
             />
           </>
         )}

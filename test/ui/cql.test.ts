@@ -85,6 +85,7 @@ describe('Amazon Keyspaces and Cassandra in the window', { concurrency: false },
       await p.locator('.ed').fill('["a","b","c"]')
       await p.keyboard.press('Enter')
       await p.getByRole('button', { name: /送出 1 個變更/ }).click()
+      await dlg().getByRole('button', { name: '送出' }).click()
       await p.locator('.grid:visible .c', { hasText: '["a","b","c"]' }).waitFor()
       await p.locator('.toast', { hasText: '已送出' }).waitFor()
       assert.deepEqual((await send(`SELECT tags FROM "odbt.grid" WHERE pk = '${pk}'`)).Items, [{ tags: { SS: ['a', 'b', 'c'] } }])
@@ -209,6 +210,7 @@ describe('Amazon Keyspaces and Cassandra in the window', { concurrency: false },
       await p.keyboard.press('Enter')
     }
     await p.getByRole('button', { name: /送出 1 個變更/ }).click()
+    await dlg().getByRole('button', { name: '送出' }).click()
     await p.locator('.toast', { hasText: '已送出' }).waitFor()
     await cell(1).filter({ hasText: '台北店' }).waitFor()
     await shot(p, 'cql-3-grid')

@@ -367,7 +367,8 @@ export function hasComment(sql: string, kind: DbKind): boolean {
 
 interface Classified {
   /** Certainly reads only. */ read: boolean
-  /** Why the statement deserves a question first. */ danger?: 'drop' | 'truncate' | 'update-all' | 'delete-all' | 'flush'
+  /** Why the statement deserves a question first. */ danger?:
+    'drop' | 'truncate' | 'update-all' | 'delete-all' | 'flush' | 'delete' | 'write'
 }
 
 const MONGO_READ =
@@ -378,6 +379,59 @@ const REDIS_READ = new Set(
   )
 )
 
+/** They change no rows, though not all of them are certain to be reads. */
+const REDIS_CONTROL = new Set(
+  'MULTI EXEC DISCARD WATCH UNWATCH AUTH HELLO CLIENT CONFIG ACL SUBSCRIBE PSUBSCRIBE UNSUBSCRIBE PUBLISH SLOWLOG LATENCY SAVE BGSAVE XREAD LPOS SMISMEMBER ZMSCORE HRANDFIELD ZRANDMEMBER ZREVRANK BITPOS HSTRLEN ZLEXCOUNT ZRANGEBYLEX ZREVRANGEBYLEX SINTERCARD ZINTERCARD ZDIFF ZINTER ZUNION GEOSEARCH GEOHASH GEORADIUS_RO GEORADIUSBYMEMBER_RO XPENDING EXPIRETIME PEXPIRETIME HTTL HPTTL HEXPIRETIME HPEXPIRETIME SORT_RO BITFIELD_RO EVAL_RO EVALSHA_RO FCALL_RO PUBSUB JSON.GET JSON.MGET JSON.TYPE JSON.STRLEN JSON.ARRLEN JSON.ARRINDEX JSON.OBJKEYS JSON.OBJLEN LCS TOUCH WAIT ROLE'.split(
+    ' '
+  )
+)
+/** Those that take nothing away but a value they replace. */
+const REDIS_WRITE = new Set(
+  'SET SETEX PSETEX SETNX MSET MSETNX APPEND SETRANGE SETBIT INCR INCRBY INCRBYFLOAT DECR DECRBY HSET HMSET HSETNX HINCRBY HINCRBYFLOAT LPUSH RPUSH LPUSHX RPUSHX LINSERT LSET SADD ZADD ZINCRBY PFADD GEOADD XADD'.split(
+    ' '
+  )
+)
+
+/** Only by the kind that is named first: a table can have a column of such a name, and T-SQL needs nothing before the next statement. */
+const MAKES_CODE =
+  /^(CREATE|ALTER)( OR (REPLACE|ALTER))?( DEFINER ?=.*?)?( ((NON)?EDITIONABLE|AGGREGATE|CONSTRAINT|TEMP|TEMPORARY))* (PROC|PROCEDURE|FUNCTION|TRIGGER|PACKAGE|TYPE BODY|EVENT|RULE|POLICY)\b/
+/** Words that stand for no statement: what foreign keys, columns and temporary tables do, locks, and lists of permissions. Only what cannot be anything else: a column may be called `deny`. */
+const NO_CHANGE =
+  /\bON\s+(UPDATE|DELETE)\s+(CASCADE|RESTRICT|NO\s+ACTION|SET\s+(NULL|DEFAULT)|CURRENT_TIMESTAMP|NOW|LOCALTIME|LOCALTIMESTAMP)\b|\bON\s+COMMIT\s+DELETE\s+ROWS\b|\bFOR\s+(NO\s+KEY\s+)?UPDATE\b|\b(GRANT|REVOKE|DENY)\s+(GRANT\s+OPTION\s+FOR\s+)?(SELECT|INSERT|UPDATE|DELETE|TRUNCATE|REFERENCES|TRIGGER|EXECUTE|USAGE|ALTER|INDEX|ALL|MERGE)(\s*\([^()]*\))?(\s*,\s*(SELECT|INSERT|UPDATE|DELETE|TRUNCATE|REFERENCES|TRIGGER|EXECUTE|USAGE|ALTER|INDEX|MERGE|[A-Z]+(\s+[A-Z]+)?)(\s*\([^()]*\))?)*\s+(ON|TO)\b/g
+
+/** Whether it inserts, updates or deletes rows, as far as the text tells: what a procedure does is not known. `up`: its code, in capitals. */
+function changesRows(sql: string, up: string, first: string): 'write' | 'delete' | undefined {
+  if (/^(REPLACE|LOAD)$/.test(first) || /^COPY\b[^()]*(\([^()]*\))?\s*FROM\b/.test(up)) return 'write'
+  if (first === 'EXPLAIN' && !/\bANALY[SZ]E\b/.test(up)) return undefined
+  // Made now, and run some other time.
+  if (MAKES_CODE.test(up)) return undefined
+  // What a block runs may be in a string.
+  const text = (/^(DO|BEGIN|DECLARE|EXEC|EXECUTE|PREPARE)$/.test(first) ? sql.toUpperCase() : up).replace(NO_CHANGE, ' ')
+  if (
+    /\bDELETE\b|\bTRUNCATE\s+TABLE\b|\bDROP\s+(TABLE|SCHEMA|DATABASE)\b|\b(DROP|DETACH|TRUNCATE|REPLACE|MOVE|EXCHANGE)\s+(SUB)?(PART|PARTITIONS?)\b/.test(
+      text
+    )
+  )
+    return 'delete'
+  return /\b(INSERT|UPDATE|MERGE|UPSERT)\b/.test(text) ? 'write' : undefined
+}
+/** The same for the shell of MongoDB. `code`: without what is in quotes. */
+function changesDocs(sql: string, code: string): 'write' | 'delete' | undefined {
+  // These name what they do in their argument.
+  const listed = /\.\s*(runCommand|adminCommand|bulkWrite|findAndModify)\s*\(/.test(code)
+  if (
+    /\.\s*(delete|remove|findOneAndDelete)\w*\s*\(/.test(code) ||
+    // With `true` it takes the place of one that is there.
+    /\.\s*renameCollection\s*\([^)]*,\s*true/.test(code) ||
+    (listed && /\b(delete|deleteOne|deleteMany|remove|drop\w*)\b/.test(sql))
+  )
+    return 'delete'
+  return /\.\s*(insert|update|replace|save|bulkWrite|findOneAnd|findAndModify|aggregate|renameCollection)\w*\s*\(/.test(code) ||
+    (listed && /\b(insert|update|aggregate|mapReduce|renameCollection)\b/.test(sql))
+    ? 'write'
+    : undefined
+}
+
 export function classify(sql: string, kind: DbKind): Classified {
   const family = familyOf(kind)
   const code = codeOnly(sql, kind).trim()
@@ -387,14 +441,20 @@ export function classify(sql: string, kind: DbKind): Classified {
     const read = MONGO_READ.test(sql) && !/\$(out|merge)\b/.test(sql.replace(/\\(?:u0024|u\{0*24\}|x24)/gi, '$'))
     if (/\.\s*drop(Database)?\s*\(/.test(code)) return { read: false, danger: 'drop' }
     if (/\.\s*deleteMany\s*\(\s*(\{\s*\}\s*)?\)/.test(code)) return { read: false, danger: 'delete-all' }
-    return { read }
+    const danger = read ? undefined : changesDocs(sql, code)
+    return { read, ...(danger ? { danger } : {}) }
   }
   if (family === 'redis') {
     const w = code.split(/\s+/),
       c = (w[0] ?? '').toUpperCase()
     if (c === 'FLUSHALL' || c === 'FLUSHDB') return { read: false, danger: 'flush' }
+    const read =
+      REDIS_READ.has(c) || (c === 'CONFIG' && w[1]?.toUpperCase() === 'GET') || (c === 'CLIENT' && w[1]?.toUpperCase() === 'LIST')
     return {
-      read: REDIS_READ.has(c) || (c === 'CONFIG' && w[1]?.toUpperCase() === 'GET') || (c === 'CLIENT' && w[1]?.toUpperCase() === 'LIST')
+      read,
+      ...(c && !read && !REDIS_CONTROL.has(c)
+        ? { danger: REDIS_WRITE.has(c) && !(c === 'XADD' && /\s(MAXLEN|MINID)\s/i.test(code)) ? 'write' : 'delete' }
+        : {})
     }
   }
   const up = code.toUpperCase().replace(/\s+/g, ' ')
@@ -431,7 +491,8 @@ export function classify(sql: string, kind: DbKind): Classified {
       ))
   )
     read = false
-  return { read }
+  const danger = read ? undefined : changesRows(sql, up, first)
+  return { read, ...(danger ? { danger } : {}) }
 }
 
 interface ParamRef {

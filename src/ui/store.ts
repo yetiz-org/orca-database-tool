@@ -3,6 +3,7 @@ import { type DataSource, type ObjRef, type Project, bareKey } from '../shared/t
 import { ApiError, call, host, uuid } from './api.ts'
 import { said, t } from './i18n.ts'
 import { NOWHERE, baseId, idAt, placeIn } from '../shared/places.ts'
+import { splitStatements } from '../shared/split.ts'
 
 /** A value components can watch. */
 export class Cell_<T> {
@@ -36,7 +37,17 @@ export type Tab = {
   /** Side panel only: the project it was opened in. */ project?: string
   /** Side panel only: the place it was opened in, and goes out from. */ at?: string
 } & (
-  | { id: string; kind: 'console'; title: string; ds?: string; dsName?: string; catalog?: string; schema?: string; sql: string }
+  | {
+      id: string
+      kind: 'console'
+      title: string
+      ds?: string
+      dsName?: string
+      catalog?: string
+      schema?: string
+      sql: string
+      /** The text can be had again: it was made here and not touched since, or saved to a file. */ safe?: true
+    }
   | { id: string; kind: 'data'; title: string; ds: string; dsName?: string; ref: ObjRef; where?: string; orderBy?: string }
   | { id: string; kind: 'ddl'; title: string; ds: string; dsName?: string; ref: ObjRef }
   | { id: string; kind: 'diagram'; title: string; ds: string; dsName?: string; catalog?: string; schema: string; table?: string }
@@ -306,9 +317,36 @@ export function openConsole(ds: DataSource | undefined, o: { catalog?: string; s
     kind: 'console',
     title: o.title ?? '',
     sql: o.sql ?? '',
+    ...(o.sql ? { safe: true } : {}),
     ...(ds ? { ds: ds.id, dsName: ds.name } : {}),
     ...(o.catalog ? { catalog: o.catalog } : {}),
     ...(o.schema ? { schema: o.schema } : {})
+  })
+}
+
+type ConsoleTab = Extract<Tab, { kind: 'console' }>
+/** Whether it was saved. */
+export async function saveSql(tab: ConsoleTab): Promise<boolean> {
+  const r = await host.files!.saveAs({ suggestedName: `${tab.title}.sql`, mimeType: 'application/sql', data: tab.sql })
+  if (r.status !== 'saved') return false
+  // It may have been typed on meanwhile.
+  setDoc((d) => ({
+    ...d,
+    tabs: d.tabs.map((x) => (x.id === tab.id && x.kind === 'console' && x.sql === tab.sql ? { ...x, safe: true } : x))
+  }))
+  return true
+}
+/** Those whose text would be gone with them: it is in no file, and not all of it in the history. */
+export async function unsavedSql(tabs: Tab[]): Promise<ConsoleTab[]> {
+  const l = tabs.filter((x): x is ConsoleTab => x.kind === 'console' && !x.safe && !!x.sql.trim())
+  if (!l.length) return []
+  const ran = new Set((await call('history.list').catch(() => [])).map((h) => h.sql))
+  return l.filter((x) => {
+    const left = splitStatements(x.sql, resolveDs(x)?.kind ?? 'postgres').reduceRight(
+      (s, y) => (ran.has(y.text) ? s.slice(0, y.start) + s.slice(y.end) : s),
+      x.sql
+    )
+    return /[^\s;]/.test(left)
   })
 }
 

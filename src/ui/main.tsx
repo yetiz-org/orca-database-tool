@@ -9,7 +9,7 @@ import { Diagram } from './diagram.tsx'
 import { Explorer, sourceMenu, tableMenu } from './explorer.tsx'
 import { loadOutput } from './formats.tsx'
 import { t } from './i18n.ts'
-import { call } from './api.ts'
+import { call, host } from './api.ts'
 import { showSettings } from './manager.tsx'
 import { Btn, Dialogs, Icon, Menu, type MenuItem, Spin, Toasts, confirmBox, drag, openMenu } from './kit.tsx'
 import {
@@ -28,6 +28,8 @@ import {
   recall,
   refreshSources,
   resolveDs,
+  saveSql,
+  unsavedSql,
   openHere,
   setDoc,
   sourceOf,
@@ -94,14 +96,23 @@ async function close(tabs: Tab[]): Promise<void> {
 }
 async function closeAsked(tabs: Tab[]): Promise<void> {
   await recall(tabs).catch(failed)
-  const bad = tabs.filter((x) => dirty.has(x.id))
+  const typed = await unsavedSql(tabs),
+    why = (x: Tab) =>
+      [dirty.get(x.id), typed.some((y) => y.id === x.id) && t('有未儲存的 SQL', 'has SQL that was not saved')]
+        .filter(Boolean)
+        .join(t('、', ', ')),
+    bad = tabs.filter(why)
   if (
     bad.length &&
     !(await confirmBox({
       title: t('關閉分頁？', 'Close tab?'),
-      text: bad.map((x) => `${x.title}${t('：', ': ')}${dirty.get(x.id)}`).join('\n') + t('。關閉後會捨棄。', '. Closing discards it.'),
+      text: bad.map((x) => `${x.title}${t('：', ': ')}${why(x)}`).join('\n') + t('。關閉後會捨棄。', '. Closing discards it.'),
       ok: t('捨棄並關閉', 'Discard and close'),
-      danger: true
+      danger: true,
+      // Of one, when that is all there is to lose.
+      ...(host.files && bad.length === 1 && typed.length === 1 && !dirty.has(bad[0]!.id)
+        ? { other: { label: t('存成 .sql 檔…', 'Save as a .sql file…'), run: () => saveSql(typed[0]!).catch((e) => (failed(e), false)) } }
+        : {})
     }))
   )
     return

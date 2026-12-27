@@ -143,6 +143,7 @@ describe('the built plugin in a browser', { concurrency: false }, () => {
     await cell(0, 1).click()
     await p.keyboard.press('Delete')
     await p.getByRole('button', { name: /送出 1 個變更/ }).click()
+    await p.locator('.dlg').getByRole('button', { name: '送出' }).click()
     await p.locator('.toast.error', { hasText: 'null value' }).waitFor()
     assert.equal(await p.locator('.c.chg').count(), 1)
     await p.locator('.toast.error').click()
@@ -218,9 +219,53 @@ describe('the built plugin in a browser', { concurrency: false }, () => {
     await p.locator('.log .bad-t', { hasText: '已取消' }).waitFor()
     await p.getByRole('button', { name: '自動提交' }).click()
     await menu('手動提交')
+    // Asked with the values in place; what is refused does not run, and a key still held does not answer.
+    await sql('delete from order_items where order_id = :one')
+    await p.keyboard.press('Control+Enter')
+    await p.locator('.dlg input').fill('1')
+    await p.locator('.dlg').getByRole('button', { name: '執行' }).click()
+    await p.locator('.dlg', { hasText: '可能會刪除資料' }).locator('pre', { hasText: 'order_id = 1' }).waitFor()
+    // Nor does it ask again, however it is told to run.
+    await p.evaluate(() => [...document.querySelectorAll<HTMLElement>('.btn.go')].find((x) => x.textContent === '執行' && x.offsetParent)!.click())
+    await p.waitForTimeout(200)
+    assert.equal(await p.locator('.dlg').count(), 1)
+    await p.locator('.dlg').getByRole('button', { name: '取消' }).click()
+    // The press that ends the values is no answer to the question it brings up, neither yes nor no.
+    for (const [text, why] of [
+      ['update order_items set qty = 9 where order_id = :one', '會新增或修改資料'],
+      ['delete from order_items where order_id = :one', '可能會刪除資料']
+    ] as const) {
+      await sql(text)
+      await p.keyboard.press('Control+Enter')
+      await p.locator('.dlg input').press('Enter')
+      await p.waitForTimeout(200)
+      assert.equal(await p.locator('.dlg', { hasText: why }).count(), 1, text)
+      assert.equal(await p.locator('.log .good-t', { hasText: '影響' }).count(), 0, text)
+      await p.locator('.dlg').getByRole('button', { name: '取消' }).click()
+    }
+    await sql('update order_items set qty = 9 where order_id = 1')
+    await p.keyboard.down('Control')
+    await p.keyboard.down('Enter')
+    await p.locator('.dlg', { hasText: '會新增或修改資料' }).waitFor()
+    await p.keyboard.up('Control')
+    await p.keyboard.down('Enter')
+    await p.keyboard.up('Enter')
+    await p.waitForTimeout(200)
+    assert.equal(await p.locator('.dlg').count(), 1)
+    assert.equal(await p.locator('.log .good-t', { hasText: '影響' }).count(), 0)
+    await p.keyboard.press('Enter')
+    await p.locator('.log .good-t', { hasText: '影響 1 列' }).waitFor()
+    // Enter alone deletes nothing.
     await sql('delete from order_items where order_id = 1')
     await p.keyboard.press('Control+Enter')
-    await p.locator('.log .good-t', { hasText: '影響 1 列' }).waitFor()
+    await p.locator('.dlg').waitFor()
+    await p.keyboard.press('Enter')
+    await p.locator('.dlg').waitFor({ state: 'detached' })
+    await p.waitForTimeout(200)
+    assert.equal(await p.locator('.log .good-t', { hasText: '影響' }).count(), 1)
+    await p.keyboard.press('Control+Enter')
+    await p.locator('.dlg').getByRole('button', { name: '執行' }).click()
+    await p.waitForFunction(() => [...document.querySelectorAll('.log .good-t')].filter((x) => x.textContent!.includes('影響')).length === 2)
     assert.deepEqual(await db.rows('select count(*) from shop.order_items'), [[3000]])
     await p.getByRole('button', { name: '回復' }).click()
     await p.locator('.log', { hasText: '已回復' }).waitFor()
@@ -234,6 +279,7 @@ describe('the built plugin in a browser', { concurrency: false }, () => {
     await p.locator('.dlg input').fill('7')
     await p.keyboard.press('Enter')
     await cell(0, 0).filter({ hasText: /^7$/ }).waitFor()
+    assert.equal(await p.locator('.cm-content:visible .cm-line').count(), 1, 'the press does not go on in the editor')
   })
   test('console: what a name is, short forms, a chart, two results side by side', async () => {
     const dlg = p.locator('.dlg'),
@@ -514,6 +560,7 @@ describe('the built plugin in a browser', { concurrency: false }, () => {
     assert.equal((await saved()).text, '王\n二')
     await dlg.getByRole('button', { name: '套用' }).click()
     await p.getByRole('button', { name: /送出 1 個變更/ }).click()
+    await p.locator('.dlg').getByRole('button', { name: '送出' }).click()
     await cell(0, 2).filter({ hasText: '王' }).waitFor()
     for (let n = 0; n < 50 && !(await db.rows('select doc from shop.files'))[0]![0]; n++) await p.waitForTimeout(100)
     assert.deepEqual(await db.rows('select doc, note from shop.files'), [[`0x${png.toString('hex')}`, '王\n二']])
@@ -530,6 +577,8 @@ describe('the built plugin in a browser', { concurrency: false }, () => {
     await dlg.getByText('這裡只顯示開頭').waitFor()
     await dlg.getByRole('button', { name: '套用' }).click()
     await p.getByRole('button', { name: /送出 1 個變更/ }).click()
+    await dlg.getByText(/還有 [\d,]+ 個字元/).waitFor()
+    await p.locator('.dlg').getByRole('button', { name: '送出' }).click()
     await p.getByRole('button', { name: /送出/ }).waitFor({ state: 'detached' })
     assert.deepEqual(
       await db.rows(
@@ -597,6 +646,90 @@ describe('the built plugin in a browser', { concurrency: false }, () => {
     await p.keyboard.press('Escape')
     await p.locator('.dlg').waitFor({ state: 'detached' })
     await p.locator('.tabs:not(.conns) .tab.on', { hasText: 'customers' }).waitFor()
+  })
+  test('closing a console asks first when its text would be gone', async () => {
+    const tab = p.locator('.tabs:not(.conns) .tab.on'),
+      dlg = p.locator('.dlg'),
+      name = async () => (await tab.locator('span').first().innerText()).trim(),
+      fresh = async () => {
+        await node('shop').click({ button: 'right' })
+        await menu('新增主控台')
+        await p.locator('.col[role=tabpanel]:visible .cm-content').waitFor()
+        return name()
+      },
+      gone = async (n: string) => {
+        await p.locator('.tabs:not(.conns) .tab', { hasText: n }).waitFor({ state: 'detached' })
+        assert.equal(await dlg.count(), 0)
+      }
+    // Nothing in it.
+    let n = await fresh()
+    await tab.locator('.x').click()
+    await gone(n)
+    // Typed and never run, whatever way it is closed.
+    n = await fresh()
+    await sql('select 1 as typed_only')
+    for (const how of [() => tab.locator('.x').click(), () => tab.click({ button: 'middle' })]) {
+      await how()
+      await dlg.getByText(`${n}：有未儲存的 SQL`).waitFor()
+      await dlg.getByRole('button', { name: '取消' }).click()
+      assert.equal(await name(), n)
+    }
+    // Run, it is in the history; what was added since is not, nor is a remark.
+    await p.locator('.cm-content:visible').press('Control+Enter')
+    await p.locator('.grid:visible .hc', { hasText: 'typed_only' }).waitFor()
+    for (const more of [';\nselect 2 as added', '\n-- a remark']) {
+      await sql('select 1 as typed_only' + more)
+      await tab.locator('.x').click()
+      await dlg.getByText('有未儲存的 SQL').waitFor()
+      await dlg.getByRole('button', { name: '取消' }).click()
+    }
+    await sql('select 1 as typed_only;')
+    await tab.locator('.x').click()
+    await gone(n)
+    // Saved from the question, which then closes it.
+    n = await fresh()
+    await sql('select 3 as to_a_file')
+    await tab.locator('.x').click()
+    await shot(p, '11d-unsaved')
+    await dlg.getByRole('button', { name: '存成 .sql 檔…' }).click()
+    await gone(n)
+    assert.equal(await p.evaluate(() => (window as any).saved.at(-1).text), 'select 3 as to_a_file')
+    // Discarded.
+    n = await fresh()
+    await sql('select 4 as let_go')
+    await tab.locator('.x').click()
+    await dlg.getByRole('button', { name: '捨棄並關閉' }).click()
+    await gone(n)
+    // Written by the plugin, and not touched.
+    await node('orders').click({ button: 'right' })
+    await menu('產生 SQL')
+    await menu('INSERT')
+    await p.locator('.col[role=tabpanel]:visible .cm-content', { hasText: 'INSERT INTO' }).waitFor()
+    n = await name()
+    await tab.locator('.x').click()
+    await gone(n)
+  })
+  test('a second press while the question is on its way sends nothing twice', async () => {
+    ok(await db.run('create table shop.twice(id serial primary key, n text)'))
+    await node('shop').click({ button: 'right' })
+    await menu('重新整理')
+    await node('twice').dblclick()
+    await p.locator('.tabs:not(.conns) .tab.on', { hasText: 'twice' }).waitFor()
+    await p.getByRole('button', { name: '新增一列' }).click()
+    await cell(0, 1).dblclick()
+    await p.locator('.ed').fill('once')
+    await p.keyboard.press('Enter')
+    await p.locator('.grid:visible').press('Control+Enter')
+    await p.locator('.grid:visible').press('Control+Enter')
+    await p.locator('.dlg', { hasText: '新增 1 列' }).locator('pre', { hasText: "'once'" }).waitFor()
+    await p.waitForTimeout(300)
+    assert.equal(await p.locator('.dlg').count(), 1)
+    assert.deepEqual(await db.rows('select count(*) from shop.twice'), [[0]])
+    await p.keyboard.press('Enter')
+    await p.locator('.toast', { hasText: '已送出 1 個變更' }).waitFor()
+    assert.deepEqual(await db.rows('select n from shop.twice'), [['once']])
+    await p.locator('.tabs:not(.conns) .tab.on .x').click()
+    ok(await db.run('drop table shop.twice'))
   })
   test('narrow panel, dark, English; a .sql file; a broken file', async () => {
     await h.host.storage.set('centre', false)
@@ -677,6 +810,7 @@ describe('the built plugin in a browser', { concurrency: false }, () => {
     await m.locator('.ed').fill('Zed')
     await m.keyboard.press('Enter')
     await m.getByRole('button', { name: /送出 1 個變更/ }).click()
+    await m.locator('.dlg').getByRole('button', { name: '送出' }).click()
     await m.locator('.toast', { hasText: '已送出' }).waitFor()
     await m.locator('.grid:visible .c', { hasText: 'Zed' }).waitFor()
     await shot(m, '15-mongo-dark')
@@ -685,6 +819,7 @@ describe('the built plugin in a browser', { concurrency: false }, () => {
     await m.locator('.cm-content:visible').click()
     await m.keyboard.insertText('HSET user:1 name Zoë\nHGETALL user:1')
     await m.keyboard.press('Control+Shift+Enter')
+    await m.locator('.dlg').getByRole('button', { name: '執行' }).click()
     await m.locator('.grid:visible .c', { hasText: 'Zoë' }).waitFor()
   })
   test('compare two schemas and apply the difference', async () => {
@@ -1053,6 +1188,7 @@ describe('the built plugin in a browser', { concurrency: false }, () => {
     await p.locator('.toast', { hasText: '保留目前的頁面' }).waitFor()
     await cell(0, 1).filter({ hasText: 'LATE' }).waitFor()
     await pane.getByRole('button', { name: /送出 1 個變更/ }).click()
+    await p.locator('.dlg').getByRole('button', { name: '送出' }).click()
     await p.waitForTimeout(500)
     assert.deepEqual(await db.rows('select id, n from shop.held order by id'), [
       [1, 'LATE'],
