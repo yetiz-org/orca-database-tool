@@ -259,9 +259,12 @@ class Session {
     if (this.opened && !this.opened.conn.open) {
       const lost = this.inTx
       void this.drop(undefined, false)
-      // Going on silently would run the rest of a transaction without its beginning.
+      // Going on silently would run the rest of a transaction without its beginning. Whether a COMMIT that was typed got there, nobody knows.
       if (lost)
-        throw new DbError('The connection was lost, and the open transaction with it. Nothing in it was saved.', { code: 'TX_LOST' })
+        throw new DbError(
+          'The connection was lost, and what was not committed with it. If a commit was running, check the data before doing it again.',
+          { code: 'TX_LOST' }
+        )
     }
     if (this.opened) return this.opened
     if (!this.opening) {

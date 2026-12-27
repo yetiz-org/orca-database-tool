@@ -931,6 +931,8 @@ export default {
   '{0} row': '{0} ligne',
   'The target data source is read-only': 'La source de données cible est en lecture seule',
   '\nNothing was saved.': '\nRien n’a été enregistré.',
+  '\nThe connection was lost while saving. Check the data before doing it again.':
+    '\nLa connexion a été perdue pendant l’enregistrement. Vérifiez les données avant de recommencer.',
   '\nThe first $1 changes were saved.': '\nModifications enregistrées avant cela : $1.',
   '\n$1 rows before this were saved.': '\nLignes enregistrées avant cela : $1.',
   Cancelled: 'Annulé',
@@ -988,8 +990,8 @@ export default {
     'La colonne $1 a la collation $2, qui ne peut pas contenir ces caractères : ',
   'This row was changed or deleted by someone else: ': 'Quelqu’un d’autre a modifié ou supprimé cette ligne : ',
   'This would change $1 rows: ': 'Lignes qui seraient modifiées ($1) : ',
-  'The connection was lost, and the open transaction with it. Nothing in it was saved.':
-    'La connexion a été perdue, et la transaction ouverte avec elle. Rien de son contenu n’a été enregistré.',
+  'The connection was lost, and what was not committed with it. If a commit was running, check the data before doing it again.':
+    'La connexion a été perdue, et avec elle ce qui n’était pas validé. Si une validation était en cours, vérifiez les données avant de recommencer.',
   'A statement in this transaction had failed, so the database rolled everything back':
     'Une instruction de cette transaction avait échoué, la base de données a donc effectué un rollback complet',
   'This result is no longer in memory; run the query again': 'Ce résultat n’est plus en mémoire ; exécutez à nouveau la requête',

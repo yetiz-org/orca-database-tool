@@ -920,6 +920,8 @@ export default {
   '{0} row': '{0} строка',
   'The target data source is read-only': 'Целевой источник данных доступен только для чтения',
   '\nNothing was saved.': '\nНичего не сохранено.',
+  '\nThe connection was lost while saving. Check the data before doing it again.':
+    '\nПодключение потеряно во время сохранения. Проверьте данные, прежде чем повторять.',
   '\nThe first $1 changes were saved.': '\nДо этого сохранено изменений: $1.',
   '\n$1 rows before this were saved.': '\nДо этого сохранено строк: $1.',
   Cancelled: 'Отменено',
@@ -974,8 +976,8 @@ export default {
     'У столбца $1 параметры сортировки (collation) $2, в которых нельзя сохранить эти символы: ',
   'This row was changed or deleted by someone else: ': 'Эту строку изменил или удалил кто-то другой: ',
   'This would change $1 rows: ': 'Будет изменено строк — $1: ',
-  'The connection was lost, and the open transaction with it. Nothing in it was saved.':
-    'Подключение потеряно, а вместе с ним и открытая транзакция. Ничего из неё не сохранено.',
+  'The connection was lost, and what was not committed with it. If a commit was running, check the data before doing it again.':
+    'Подключение потеряно, а вместе с ним и всё незафиксированное. Если в этот момент выполнялась фиксация, проверьте данные, прежде чем повторять.',
   'A statement in this transaction had failed, so the database rolled everything back':
     'Одна из инструкций этой транзакции завершилась ошибкой, поэтому база данных откатила всё',
   'This result is no longer in memory; run the query again': 'Этого результата больше нет в памяти; выполните запрос ещё раз',

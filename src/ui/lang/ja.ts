@@ -919,6 +919,8 @@ export default {
   '{0} row': '{0} 行',
   'The target data source is read-only': '対象のデータソースは読み取り専用です',
   '\nNothing was saved.': '\n何も保存されていません。',
+  '\nThe connection was lost while saving. Check the data before doing it again.':
+    '\n保存中に接続が切れました。やり直す前にデータを確認してください。',
   '\nThe first $1 changes were saved.': '\n最初の $1 件の変更は保存されました。',
   '\n$1 rows before this were saved.': '\nこれより前の $1 行は保存されました。',
   Cancelled: 'キャンセルしました',
@@ -974,8 +976,8 @@ export default {
   'Column $1 has the collation $2, which cannot hold these characters: ': '列 $1 の照合順序は $2 で、次の文字を保存できません: ',
   'This row was changed or deleted by someone else: ': 'この行はほかのユーザーによって変更または削除されました: ',
   'This would change $1 rows: ': '$1 行が変更されます: ',
-  'The connection was lost, and the open transaction with it. Nothing in it was saved.':
-    '接続が切れ、未コミットのトランザクションも失われました。その変更は何も保存されていません。',
+  'The connection was lost, and what was not committed with it. If a commit was running, check the data before doing it again.':
+    '接続が切れ、コミットされていない変更は失われました。コミット中だった場合は、やり直す前にデータを確認してください。',
   'A statement in this transaction had failed, so the database rolled everything back':
     'このトランザクションのステートメントが失敗したため、データベースがすべてロールバックしました',
   'This result is no longer in memory; run the query again': 'この結果はもうメモリにありません。クエリをもう一度実行してください',

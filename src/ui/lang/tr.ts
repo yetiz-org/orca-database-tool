@@ -919,6 +919,8 @@ export default {
   '{0} row': '{0} satır',
   'The target data source is read-only': 'Hedef veri kaynağı salt okunur',
   '\nNothing was saved.': '\nHiçbir şey kaydedilmedi.',
+  '\nThe connection was lost while saving. Check the data before doing it again.':
+    '\nKaydederken bağlantı koptu. Tekrarlamadan önce verileri kontrol edin.',
   '\nThe first $1 changes were saved.': '\nİlk $1 değişiklik kaydedildi.',
   '\n$1 rows before this were saved.': '\nBundan önceki $1 satır kaydedildi.',
   Cancelled: 'İptal edildi',
@@ -973,8 +975,8 @@ export default {
   'Column $1 has the collation $2, which cannot hold these characters: ': '$1 sütununun $2 harmanlaması şu karakterleri saklayamıyor: ',
   'This row was changed or deleted by someone else: ': 'Bu satır başkası tarafından değiştirildi veya silindi: ',
   'This would change $1 rows: ': 'Bu, $1 satırı değiştirir: ',
-  'The connection was lost, and the open transaction with it. Nothing in it was saved.':
-    'Bağlantı koptu ve açık transaction da onunla birlikte kayboldu. İçindeki hiçbir şey kaydedilmedi.',
+  'The connection was lost, and what was not committed with it. If a commit was running, check the data before doing it again.':
+    'Bağlantı koptu ve commit edilmemiş değişiklikler kayboldu. O sırada commit yapılıyorduysa tekrarlamadan önce verileri kontrol edin.',
   'A statement in this transaction had failed, so the database rolled everything back':
     'Bu transaction içindeki bir deyim çalıştırılamadığı için veritabanı her şeye rollback uyguladı',
   'This result is no longer in memory; run the query again': 'Bu sonuç artık bellekte değil; sorguyu yeniden çalıştırın',

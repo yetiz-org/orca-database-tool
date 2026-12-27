@@ -923,6 +923,8 @@ export default {
   '{0} row': '{0} fila',
   'The target data source is read-only': 'La fuente de datos de destino es de solo lectura',
   '\nNothing was saved.': '\nNo se guardó nada.',
+  '\nThe connection was lost while saving. Check the data before doing it again.':
+    '\nSe perdió la conexión al guardar. Compruebe los datos antes de repetirlo.',
   '\nThe first $1 changes were saved.': '\nCambios guardados antes de esto: $1.',
   '\n$1 rows before this were saved.': '\nFilas guardadas antes de esto: $1.',
   Cancelled: 'Cancelado',
@@ -978,8 +980,8 @@ export default {
     'La columna $1 tiene la intercalación $2, que no admite estos caracteres: ',
   'This row was changed or deleted by someone else: ': 'Otra persona modificó o eliminó esta fila: ',
   'This would change $1 rows: ': 'Filas que cambiarían ($1): ',
-  'The connection was lost, and the open transaction with it. Nothing in it was saved.':
-    'Se perdió la conexión y, con ella, la transacción abierta. No se guardó nada de lo que contenía.',
+  'The connection was lost, and what was not committed with it. If a commit was running, check the data before doing it again.':
+    'Se perdió la conexión y, con ella, lo que no estaba confirmado. Si se estaba confirmando, compruebe los datos antes de repetirlo.',
   'A statement in this transaction had failed, so the database rolled everything back':
     'Una sentencia de esta transacción había fallado, así que la base de datos revirtió todo',
   'This result is no longer in memory; run the query again': 'Este resultado ya no está en memoria; vuelve a ejecutar la consulta',

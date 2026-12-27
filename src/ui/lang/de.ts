@@ -928,6 +928,8 @@ export default {
   '{0} row': '{0} Zeile',
   'The target data source is read-only': 'Die Zieldatenquelle ist schreibgeschützt',
   '\nNothing was saved.': '\nEs wurde nichts gespeichert.',
+  '\nThe connection was lost while saving. Check the data before doing it again.':
+    '\nDie Verbindung wurde beim Speichern unterbrochen. Prüfen Sie die Daten, bevor Sie es wiederholen.',
   '\nThe first $1 changes were saved.': '\nDavor gespeicherte Änderungen: $1.',
   '\n$1 rows before this were saved.': '\nDavor gespeicherte Zeilen: $1.',
   Cancelled: 'Abgebrochen',
@@ -984,8 +986,8 @@ export default {
     'Spalte $1 hat die Sortierung (Collation) $2, die diese Zeichen nicht speichern kann: ',
   'This row was changed or deleted by someone else: ': 'Diese Zeile wurde von jemand anderem geändert oder gelöscht: ',
   'This would change $1 rows: ': 'Dies würde $1 Zeilen ändern: ',
-  'The connection was lost, and the open transaction with it. Nothing in it was saved.':
-    'Die Verbindung wurde unterbrochen und die offene Transaktion ist damit verloren. Nichts davon wurde gespeichert.',
+  'The connection was lost, and what was not committed with it. If a commit was running, check the data before doing it again.':
+    'Die Verbindung wurde unterbrochen, und was nicht committet war, ist verloren. Falls gerade ein Commit lief, prüfen Sie die Daten, bevor Sie es wiederholen.',
   'A statement in this transaction had failed, so the database rolled everything back':
     'Eine Anweisung in dieser Transaktion war fehlgeschlagen, daher hat die Datenbank alles zurückgerollt',
   'This result is no longer in memory; run the query again': 'Dieses Ergebnis ist nicht mehr im Speicher; die Abfrage erneut ausführen',

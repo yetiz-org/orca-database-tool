@@ -123,7 +123,7 @@ test('when the line breaks, an open transaction is lost and said to be', async (
   s.started.at(-1)!.kill('SIGKILL')
   await new Promise((ok) => setTimeout(ok, 1500))
   const x = await run('a@A', 'select 1')
-  assert.match(x.error ?? x.statements[0]?.error ?? '', /open transaction with it/)
+  assert.match(x.error ?? x.statements[0]?.error ?? '', /what was not committed with it/)
   assert.deepEqual(await rows('a@A', 'select count(*) from u'), [[0]])
 })
 test('without SSH a terminal of Orca carries files and servers, sealed', async () => {

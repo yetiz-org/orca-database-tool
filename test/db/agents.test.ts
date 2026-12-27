@@ -54,7 +54,7 @@ test('nothing is open to agents until somebody opens it, and only in its project
   a.say({ method: 'notifications/initialized' })
   assert.deepEqual(
     (await a.ask('tools/list')).result.tools.map((x: any) => [x.name, x.annotations.readOnlyHint]),
-    ['list_connections', 'search_objects', 'execute_query', 'explain_query'].map((x) => [x, true])
+    ['list_connections', 'find_objects', 'execute_query', 'explain_query'].map((x) => [x, true])
   )
   assert.equal((await a.ask('resources/list')).error.code, -32601)
   assert.deepEqual((await a.tool('list_connections')).connections, [])
@@ -81,6 +81,7 @@ test('an agent finds its way and reads', async () => {
       { text: 'drop schema if exists odbt_agents cascade' },
       { text: 'create schema odbt_agents' },
       { text: 'create table odbt_agents.item (id int primary key, name text not null, note text)' },
+      { text: 'create index item_name on odbt_agents.item (name)' },
       { text: "insert into odbt_agents.item select i, 'n' || i, repeat('x', 3000) from generate_series(1, 300) i" },
       {
         text: "create function odbt_agents.sly() returns int language sql volatile as 'insert into odbt_agents.item values (999, ''sly''); select 1'"
@@ -90,15 +91,24 @@ test('an agent finds its way and reads', async () => {
   const done = await h.wait(job)
   assert.deepEqual(done.statements.map((x) => x.error).filter(Boolean), [])
   try {
-    const find = (o: object) => a.tool('search_objects', { connection: 'shop', schema: 'odbt_agents', ...o })
-    assert.deepEqual((await find({ object_type: 'table', pattern: 'IT%' })).results, [{ schema: 'odbt_agents', name: 'item' }])
-    const [full] = (await find({ object_type: 'table', detail: 'full' })).results
+    const find = (o: object) => a.tool('find_objects', { connection: 'shop', schema: 'odbt_agents', ...o })
+    assert.deepEqual((await find({ kind: 'table', name: 'IT%' })).found, [{ schema: 'odbt_agents', name: 'item' }])
+    const [full] = (await find({ kind: 'table', structure: true })).found
     assert.deepEqual([full.columns.map((c: any) => c.name), full.primary_key], [['id', 'name', 'note'], ['id']])
     assert.deepEqual(
-      (await find({ object_type: 'column', pattern: 'n%' })).results.map((x: any) => x.name),
-      ['name', 'note']
+      (await find({ kind: 'column', name: 'n%' })).found.map((x: any) => [x.table, x.name, x.type, x.nullable]),
+      [
+        ['item', 'name', 'text', false],
+        ['item', 'note', 'text', true]
+      ]
     )
-    assert.equal((await a.tool('search_objects', { connection: 'shop', object_type: 'schema', pattern: 'odbt\\_agents' })).count, 1)
+    assert.deepEqual((await find({ kind: 'index', table: 'item' })).found, [
+      { schema: 'odbt_agents', table: 'item', name: 'item_name', columns: ['name'], unique: false }
+    ])
+    const one = await find({ kind: 'column', max_results: 1 })
+    assert.deepEqual([one.found.length, one.truncated], [1, true])
+    await assert.rejects(find({ kind: 'table', structure: 'yes' }), /structure has to be true or false/)
+    assert.equal((await a.tool('find_objects', { connection: 'shop', kind: 'schema', name: 'odbt\\_agents' })).found.length, 1)
 
     assert.deepEqual(await run('select id, name from item order by id', { schema: 'odbt_agents', max_rows: 2 }), {
       columns: ['id', 'name'],
@@ -145,12 +155,12 @@ test('other kinds of databases', async () => {
   await assert.rejects(a.tool('execute_query', { connection: 'redis', query: 'FLUSHALL' }), /Refused/)
   assert.ok(Array.isArray((await a.tool('execute_query', { connection: 'mongo', query: 'db.nothing_here.find({})' })).rows))
   await assert.rejects(a.tool('execute_query', { connection: 'mongo', query: 'db.nothing_here.insertOne({})' }), /Refused/)
-  assert.ok((await a.tool('search_objects', { connection: 'mongo', object_type: 'schema' })).count > 0)
+  assert.ok((await a.tool('find_objects', { connection: 'mongo', kind: 'schema' })).found.length > 0)
   // Those the person left out of the list are not for agents either.
   await h.m['ds.assign']({ id: ids['mongo']!, databases: ['odbt'] })
-  for (const x of ['search_objects', 'execute_query'])
+  for (const x of ['find_objects', 'execute_query'])
     await assert.rejects(
-      a.tool(x, { connection: 'mongo', schema: 'admin', ...(x[0] === 's' ? { object_type: 'table' } : { query: 'db.a.find({})' }) }),
+      a.tool(x, { connection: 'mongo', schema: 'admin', ...(x[0] === 'f' ? { kind: 'table' } : { query: 'db.a.find({})' }) }),
       /admin is not among the databases/
     )
 })

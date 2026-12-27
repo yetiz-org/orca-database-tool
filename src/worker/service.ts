@@ -2919,7 +2919,8 @@ export class Service {
         ms = s.kind === 'sqlserver'
       if (joined) await c.run(ms ? 'SAVE TRANSACTION odbt_edit' : 'SAVEPOINT odbt_edit', quiet)
       else if (tx) await c.begin!()
-      let done = 0
+      let done = 0,
+        ending = false
       // SQL Server takes a value for an identity column only when told so, one table at a time.
       const ids = s.kind === 'sqlserver' ? new Set(info?.columns.filter((x) => x.auto).map((x) => x.name)) : undefined,
         given = (ch: RowChange) =>
@@ -2963,13 +2964,23 @@ export class Service {
           .map((x) => x.name)
         if (numbered.length) await followRows(c, s.kind, p.ref, numbered)
         if (after) await c.run(after, quiet)
-        if (tx && !joined) await c.commit!()
+        if (tx && !joined) {
+          ending = true
+          await c.commit!()
+        }
       } catch (e: any) {
         if (joined) await c.run(ms ? 'ROLLBACK TRANSACTION odbt_edit' : 'ROLLBACK TO SAVEPOINT odbt_edit', quiet).catch(() => {})
         else if (tx) await c.rollback!().catch(() => {})
         if (after) await c.run(after, quiet).catch(() => {})
         await numbers(false).catch(() => {})
-        throw new DbError(e.message + (tx || !done ? '\nNothing was saved.' : `\nThe first ${done} change(s) were saved.`), {
+        const what =
+          // The answer to the commit did not come, but the commit may have got there.
+          ending && !c.open
+            ? '\nThe connection was lost while saving. Check the data before doing it again.'
+            : tx || !done
+              ? '\nNothing was saved.'
+              : `\nThe first ${done} change(s) were saved.`
+        throw new DbError(e.message + what, {
           code: e.code,
           theirs: theirsOf(e)
         })

@@ -6,6 +6,11 @@ export const SAID: [said: RegExp, chinese: string, english: string][] = [
   [/This data source is read-only/, '這個資料來源是唯讀的', 'This data source is read-only'],
   [/The target data source is read-only/, '目標資料來源是唯讀的', 'The target data source is read-only'],
   [/\nNothing was saved\./, '\n沒有任何變更被儲存。', '\nNothing was saved.'],
+  [
+    /\nThe connection was lost while saving\. Check the data before doing it again\./,
+    '\n儲存時連線中斷，請先確認資料再重做。',
+    '\nThe connection was lost while saving. Check the data before doing it again.'
+  ],
   [/\nThe first (\d+) change\(s\) were saved\./, '\n前 $1 個變更已儲存。', '\nThe first $1 changes were saved.'],
   [/\n(\d+) rows before this were saved\./, '\n在此之前的 $1 列已儲存。', '\n$1 rows before this were saved.'],
   [/^Cancelled$/, '已取消', 'Cancelled'],
@@ -124,9 +129,9 @@ export const SAID: [said: RegExp, chinese: string, english: string][] = [
   [/The row was changed or deleted by someone else: /, '這一列已被其他人修改或刪除：', 'This row was changed or deleted by someone else: '],
   [/This would change (\d+) rows: /, '這會影響 $1 列：', 'This would change $1 rows: '],
   [
-    /^The connection was lost, and the open transaction with it\. Nothing in it was saved\./,
-    '連線中斷，未提交的交易也已失效，其中的變更都沒有儲存。',
-    'The connection was lost, and the open transaction with it. Nothing in it was saved.'
+    /^The connection was lost, and what was not committed with it\. If a commit was running, check the data before doing it again\./,
+    '連線中斷，未提交的變更也已失效。如果當時正在提交，請先確認資料再重做。',
+    'The connection was lost, and what was not committed with it. If a commit was running, check the data before doing it again.'
   ],
   [
     /^A statement in this transaction had failed, so the database rolled everything back/,

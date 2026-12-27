@@ -16,6 +16,12 @@ public class Bridge {
   static final BlockingQueue<Boolean> FLOW = new LinkedBlockingQueue<>();
   static volatile Statement running;
   static Connection db;
+  /** Whether the driver can tell if a connection still works. */
+  static boolean tells;
+  /** What was open could not be ended, so nobody knows what the next statement would be part of. */
+  static boolean stuck;
+  /** The commit just before failed and is taken back already. Asked for that once more, some drivers fail, though nothing is wrong. */
+  static boolean undone;
 
   public static void main(String[] a) throws Exception {
     System.setOut(System.err); // Drivers that print must not break the protocol.
@@ -29,7 +35,7 @@ public class Bridge {
           switch (f[0]) {
             case "NEXT": FLOW.add(true); break;
             case "STOP": FLOW.add(false); break;
-            case "CANCEL": Statement s = running; if (s != null) try { s.cancel(); } catch (SQLException ignored) { } break;
+            case "CANCEL": Statement s = running; if (s != null) try { s.cancel(); } catch (Throwable ignored) { } break; // Some fail in odd ways when it has just ended.
             default: WORK.add(f);
           }
         }
@@ -57,6 +63,8 @@ public class Bridge {
     });
   }
   static void handle(String[] f) throws Exception {
+    boolean nothing = undone;
+    undone = false;
     switch (f[0]) {
       case "OPEN": {
         if (f[2] != null && !f[2].isEmpty()) Class.forName(f[2]);
@@ -66,6 +74,7 @@ public class Bridge {
         for (int i = 6; i + 1 < f.length; i += 2) p.setProperty(f[i], f[i + 1]);
         db = DriverManager.getConnection(f[1], p);
         if ("1".equals(f[5])) db.setReadOnly(true);
+        tells = works();
         DatabaseMetaData m = db.getMetaData();
         String q = m.getIdentifierQuoteString();
         send("{\"done\":{\"product\":" + str(m.getDatabaseProductName() + " " + m.getDatabaseProductVersion()) + ",\"quote\":" + str(q) + ",\"tx\":" + m.supportsTransactions() + "}}");
@@ -74,21 +83,32 @@ public class Bridge {
       case "RUN": run(f); break;
       case "BEGIN":
         db.setAutoCommit(false);
-        if (f[1] != null) try { db.setTransactionIsolation(level(f[1])); } catch (Exception e) { undo(); throw e; }
+        if (f[1] != null) try { db.setTransactionIsolation(level(f[1])); } catch (Exception e) { undo(e); throw e; }
         ok();
         break;
-      case "COMMIT": try { db.commit(); } catch (Exception e) { undo(); throw e; } db.setAutoCommit(true); ok(); break;
-      case "ROLLBACK": undo(); ok(); break;
+      case "COMMIT": try { db.commit(); } catch (Exception e) { undo(e); throw e; } auto(); ok(); break;
+      case "ROLLBACK": if (!nothing) try { db.rollback(); } catch (Exception e) { stuck = true; throw e; } auto(); ok(); break;
       case "SCHEMA": db.setSchema(f[1]); ok(); break;
       case "META": meta(f); break;
-      case "CLOSE": db.close(); ok(); OUT.flush(); Runtime.getRuntime().halt(0); break;
+      // Some drivers commit what is open when they close.
+      case "CLOSE": if (!db.getAutoCommit()) db.rollback(); db.close(); ok(); OUT.flush(); Runtime.getRuntime().halt(0); break;
       default: throw new IllegalArgumentException("Unknown request " + f[0]);
     }
   }
-  /** What runs next is committed by itself again. Never without the rollback: the switch alone would commit what is open. */
-  static void undo() throws SQLException {
-    db.rollback();
-    db.setAutoCommit(true);
+  /** After `e`, which is what is told, also when this fails. */
+  static void undo(Exception e) {
+    try { db.rollback(); auto(); undone = true; } catch (Exception x) { stuck = true; e.addSuppressed(x); }
+  }
+  /** What runs next is committed by itself again. Only after a commit or a rollback: the switch alone would commit what is open. */
+  static void auto() { try { db.setAutoCommit(true); } catch (Exception e) { stuck = true; } }
+  static boolean works() { try { return db.isValid(5); } catch (Throwable e) { return false; } }
+  /** Whether nothing more can run on this connection. Asked twice, as a late cancel could end the first. */
+  static boolean gone(Throwable e) {
+    if (stuck || db == null) return stuck;
+    try { if (db.isClosed()) return true; } catch (Throwable ignored) { }
+    if (tells) return !works() && !works();
+    String state = e instanceof SQLException ? ((SQLException) e).getSQLState() : null;
+    return state != null && state.startsWith("08");
   }
   static int level(String s) {
     switch (s) { case "READ UNCOMMITTED": return 1; case "READ COMMITTED": return 2; case "REPEATABLE READ": return 4; default: return 8; }
@@ -193,12 +213,12 @@ public class Bridge {
   static boolean usesCatalogs(DatabaseMetaData m) throws SQLException { try { return !m.supportsSchemasInDataManipulation() && m.supportsCatalogsInDataManipulation(); } catch (SQLException e) { return false; } }
   static String schema() { try { return db.getSchema(); } catch (Throwable e) { return null; } }
   static String esc(DatabaseMetaData m, String s) throws SQLException { if (s == null) return null; String e = m.getSearchStringEscape(); return e == null || e.isEmpty() ? s : s.replace(e, e + e).replace("_", e + "_").replace("%", e + "%"); }
-  static void ok() { send("{\"done\":{}}"); }
+  static void ok() { send("{\"done\":{}" + (stuck ? ",\"gone\":true" : "") + "}"); }
   static void error(Throwable e) {
     StringBuilder b = new StringBuilder();
     b.append(e instanceof ClassNotFoundException ? "Driver class not found: " + e.getMessage() : e.getMessage() == null ? e.toString() : e.getMessage());
     for (Throwable c = e.getCause(); c != null && b.length() < 4000; c = c.getCause()) if (c.getMessage() != null && b.indexOf(c.getMessage()) < 0) b.append("\nCaused by: ").append(c.getMessage());
-    send("{\"error\":{\"message\":" + str(b.toString()) + ",\"code\":" + str(e instanceof SQLException ? ((SQLException) e).getSQLState() : null) + "}}");
+    send("{\"error\":{\"message\":" + str(b.toString()) + ",\"code\":" + str(e instanceof SQLException ? ((SQLException) e).getSQLState() : null) + "}" + (gone(e) ? ",\"gone\":true" : "") + "}");
   }
   static synchronized void send(String line) { OUT.print(line); OUT.print('\n'); OUT.flush(); }
   static String str(String s) {

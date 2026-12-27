@@ -900,6 +900,7 @@ export default {
   '{0} row': '{0} 行',
   'The target data source is read-only': '目标数据源为只读',
   '\nNothing was saved.': '\n没有保存任何更改。',
+  '\nThe connection was lost while saving. Check the data before doing it again.': '\n保存时连接中断。请先检查数据再重做。',
   '\nThe first $1 changes were saved.': '\n前 $1 个更改已保存。',
   '\n$1 rows before this were saved.': '\n在此之前的 $1 行已保存。',
   Cancelled: '已取消',
@@ -948,8 +949,8 @@ export default {
   'Column $1 has the collation $2, which cannot hold these characters: ': '列 $1 的排序规则为 $2，无法存储以下字符：',
   'This row was changed or deleted by someone else: ': '此行已被其他人更改或删除：',
   'This would change $1 rows: ': '这会更改 $1 行：',
-  'The connection was lost, and the open transaction with it. Nothing in it was saved.':
-    '连接已中断，未提交的事务也随之丢失，其中的更改均未保存。',
+  'The connection was lost, and what was not committed with it. If a commit was running, check the data before doing it again.':
+    '连接已中断，未提交的更改也随之丢失。如果当时正在提交，请先检查数据再重做。',
   'A statement in this transaction had failed, so the database rolled everything back': '此事务中有语句执行失败，因此数据库已回滚全部更改',
   'This result is no longer in memory; run the query again': '此结果已不在内存中，请重新执行查询',
   'A filter cannot contain ;': '筛选条件不能包含 ;',

@@ -6,34 +6,71 @@ import { DbError } from '../drivers/base.ts'
 import { guard } from '../sessions.ts'
 
 const words = (s: string) => s.trim().split(/\s+/)
-/** Functions a SELECT can call to reach files, the network, other servers or the settings of the server, to run SQL that is in a text, or to hold locks. After the lists of DBHub (github.com/bytebase/dbhub, MIT). */
-const PG =
-    words(`pg_read_file pg_read_file_old pg_read_binary_file pg_ls_\\w+ pg_stat_file pg_logdir_ls pg_file_\\w+ lo_import lo_export lo_creat lo_create
-  lo_from_bytea lo_put lo_truncate lo_truncate64 lo_unlink lowrite dblink\\w* http http_\\w+ pg_(try_)?advisory_\\w+ set_config pg_notify
-  pg_terminate_backend pg_cancel_backend pg_reload_conf pg_rotate_logfile\\w* pg_log_backend_memory_contexts pg_promote pg_switch_wal
-  pg_create_restore_point pg_logical_\\w+ pg_start_backup pg_stop_backup pg_backup_\\w+ pg_wal_replay_\\w+ pg_stat_reset\\w* pg_stat_statements_reset
-  pg_(create|copy|drop)_\\w*replication_slot pg_replication_\\w+ ts_stat ts_rewrite setseed crosstab\\w* connectby xpath_table
-  (table|schema|database|query|cursor)_to_xml\\w* pg_hba_file_rules pg_show_all_file_settings pg_ident_file_mappings pg_log_\\w+`),
-  MY =
-    words(`load_file get_lock release_lock release_all_locks group_replication_\\w+ asynchronous_connection_failover_\\w+ service_\\w+_locks keyring_\\w+
-  sys_exec sys_eval`),
-  CH =
-    words(`cluster clusterAllReplicas file fileCluster url\\w* s3\\w* gcs\\w* cosn\\w* oss\\w* hdfs\\w* hive remote remoteSecure mysql postgresql mongodb redis sqlite jdbc
-  odbc executable azureBlobStorage\\w* deltaLake\\w* hudi\\w* iceberg\\w* paimon\\w* input dictionary arrowflight ytsaurus prometheus\\w* timeSeries\\w* loop`),
-  OTHER = words(
-    `load_extension writefile readfile edit fts3_tokenizer openquery openrowset opendatasource xp_\\w+ sp_\\w+ httpuritype curl csvread file_read file_write link_schema dm_os_\\w*file\\w* fn_trace_gettable fn_xe_file_target_read_file fn_get_audit_file fn_dump_dblog loginproperty`
-  ),
-  PACKAGES =
-    words(`utl_\\w+ dbms_(metadata|ldap|cloud|lob|xslprocessor|advisor|sql|scheduler|java|xmlgen|xmlquery|aw|lock|pipe|alert|job|network_acl_admin) urifactory
-  apex_web_service owa_util htp`)
+/** What a function that a SELECT can call may do besides reading data. */
+const WHY = {
+  files: 'reaches files of the server',
+  away: 'reaches other servers or programs',
+  runs: 'runs SQL or code that is given to it',
+  server: 'acts on the server or on others who are connected',
+  session: 'leaves a lock or a setting behind, or waits for others',
+  hidden: 'reads tables in a way that is not looked into here',
+  secret: 'tells passwords or keys'
+}
+type Why = keyof typeof WHY
+/** By what the function catalogues and the manuals of the servers say of each. `any`: of those with few, and of what can be added to several. */
+const REFUSED: Record<'any' | 'pg' | 'mysql' | 'clickhouse', Partial<Record<Why, string>>> = {
+  any: {
+    // SQLite and its shell, H2, DuckDB, Oracle, SQL Server
+    files: `readfile writefile edit fsdir zipfile sqlar_\\w+ file_read file_write csvread csvwrite
+      read_(text|blob|parquet|(csv|(nd)?json)\\w*) parquet_scan sniff_csv bfilename
+      openrowset dm_os_\\w*file\\w* dm_xcs_enumerate_blobdirectory fn_get_audit_file fn_trace_gettable fn_xe_file_target_read_file fn_dump_dblog\\w*`,
+    away: `link_schema curl httpuritype dburitype xdburitype openquery opendatasource fn_ledger_retrieve_digests_from_url ai_generate_\\w+`,
+    runs: `load_extension fts3_tokenizer eval sp_\\w+ xp_\\w+`,
+    server: `abort_session cancel_session system\\$\\w+`,
+    secret: `loginproperty pwdcompare fn_repldecryptver4`
+  },
+  pg: {
+    files: `pg_read_(binary_)?file\\w* pg_stat_file pg_ls_\\w+ pg_logdir_ls pg_file_\\w+ lo_import lo_export
+      pg_hba_file_rules pg_ident_file_mappings pg_show_all_file_settings get_raw_page\\w* pg_get_wal_(block|records?)_info`,
+    away: `dblink\\w* postgres_fdw_disconnect\\w* http http_\\w+ query_export_to_s3 table_import_from_s3`,
+    // They take a query, or the name of what they read, as a text.
+    runs: `(query|cursor|table|schema|database)_to_xml\\w* ts_stat ts_rewrite crosstab\\w* connectby xpath_table xslt_process`,
+    server: `pg_(cancel|terminate)_backend pg_reload_conf pg_rotate_logfile\\w* pg_log_\\w+ pg_notify pg_promote pg_switch_(wal|xlog)
+      pg_create_restore_point pg_(start|stop)_backup pg_backup_\\w+ pg_(wal|xlog)_replay_\\w+ pg_logical_\\w+ pg_replication_\\w+
+      pg_(create|copy|drop)_(\\w+_)?replication_slot pg_sync_replication_slots pg_stat_reset\\w* pg_stat_statements_reset
+      pg_(clear|restore)_(attribute|relation)_stats pg_import_system_collations pg_extension_config_dump pg_stop_making_pinned_objects
+      brin_(de)?summarize_\\w+ gin_clean_pending_list heap_force_\\w+ pg_truncate_visibility_map pg_buffercache_evict\\w* pg_prewarm autoprewarm_\\w+
+      lo_creat lo_create lo_from_bytea lo_put lo_truncate lo_truncate64 lo_unlink lowrite`,
+    session: `pg_(try_)?advisory_\\w+ set_config setseed pg_export_snapshot nextval setval`
+  },
+  mysql: {
+    files: `load_file`,
+    away: `sys_(eval|exec|get|set)`,
+    server: `group_replication_\\w+ asynchronous_connection_failover_\\w+ audit_log_\\w+ \\w+_firewall_\\w+ version_tokens_\\w+
+      load_rewrite_rules flush_rewrite_cache`,
+    session: `get_lock release_lock release_all_locks service_\\w+_locks (master|source)_(pos|gtid)_wait wait_for_executed_gtid_set
+      wsrep_sync_wait_upto_gtid nextval setval`,
+    secret: `keyring_\\w+`
+  },
+  clickhouse: {
+    files: `(file|filesystem)(Cluster)? catboostEvaluate`,
+    away: `(azureBlobStorage|cosn|deltaLake|gcs|hdfs|hudi|iceberg|oss|paimon|s3|sftp|url)(Azure|HDFS|Local|S3)?(Cluster)? hive cluster clusterAllReplicas
+      remote remoteSecure arrowflight bigquery elasticsearch jdbc mongodb mssql mysql odbc oracle postgresql redis sqlite ytsaurus dictionary executable`,
+    hidden: `loop input prometheusQuery\\w* timeSeries(Data|Metrics|MetricFamilies|Samples|Selector|Tags|TimeRanges)`,
+    server: `logTrace`,
+    secret: `getClientHTTPHeader`
+  }
+}
 const GAP = String.raw`["\`\]]?\s*\(`
 const CALLS = Object.fromEntries(
-  Object.entries({ pg: PG, mysql: MY, clickhouse: CH, other: OTHER }).map(([k, l]) => [
+  Object.entries(REFUSED).map(([k, by]) => [
     k,
-    new RegExp(String.raw`(?<![\w$])(${l.join('|')})${GAP}`, 'i')
+    Object.entries(by).map(([why, l]) => [new RegExp(String.raw`(?<![\w$])(${words(l).join('|')})${GAP}`, 'i'), why as Why] as const)
   ])
 )
-const MEMBERS = new RegExp(String.raw`(?<![\w$])(${PACKAGES.join('|')})"?\s*\.`, 'i')
+/** The packages of Oracle can do anything; of those for all, these only reckon or show. */
+const PACKAGES =
+  /(?<![\w$])((?:utl_|dbms_(?!(?:assert|crypto|random|rowid|xplan)"?\s*\.))\w+|apex_(?:credential|exec|mail|util|web_service)|owa_\w+|ht[fp]|urifactory)"?\s*\./i
 /** The table functions of ClickHouse that only make rows or read tables that are there. What a later version brings is refused until it is known. */
 const CH_TABLES = new Set(
   words(
@@ -167,15 +204,22 @@ function noTexts(sql: string, kind: DbKind): string {
   }
   return out
 }
-function calls(kind: DbKind, text: string, within: string[]): string | undefined {
+/** What is refused in a statement, and why where that is known. */
+function refused(kind: DbKind, text: string, within: string[]): { what: string; why?: Why } | undefined {
   const sql = kind === 'clickhouse' ? unescaped(uncommented(text, kind)) : uncommented(text, kind),
     family = familyOf(kind),
     inside = within.map((x) => x.toLowerCase()).filter((x) => Object.hasOwn(INSIDE, x)),
-    own = family === 'pg' ? 'pg' : family === 'mysql' ? 'mysql' : kind === 'clickhouse' ? 'clickhouse' : undefined
-  return (
-    (own && CALLS[own]!.exec(sql)?.[1]) ??
-    CALLS['other']!.exec(sql)?.[1] ??
-    MEMBERS.exec(sql)?.[1] ??
+    // Behind JDBC can be any server.
+    lists = [
+      'any',
+      ...(kind === 'jdbc' ? ['pg', 'mysql'] : family === 'pg' || family === 'mysql' ? [family] : kind === 'clickhouse' ? [kind] : [])
+    ]
+  for (const [re, why] of lists.flatMap((x) => CALLS[x]!)) {
+    const what = re.exec(sql)?.[1]
+    if (what) return { what, why }
+  }
+  const what =
+    PACKAGES.exec(sql)?.[1] ??
     (kind === 'clickhouse' ? unknownTable(uncommented(text, kind), inside.includes('system')) : undefined) ??
     // SHOW CREATE is for tables; for an account it tells how it signs in.
     /\bshow\s+(create\s+(users?|server)|grants|access)\b/i.exec(sql)?.[0] ??
@@ -188,7 +232,7 @@ function calls(kind: DbKind, text: string, within: string[]): string | undefined
     // With a value it keeps that for whoever asks next.
     (family === 'mysql' ? /\blast_insert_id["`]?\s*\((?!\s*\))/i.exec(noTexts(sql, kind))?.[0] : undefined) ??
     (/\bnext\s+value\s+for\b/i.test(sql) ? 'NEXT VALUE FOR' : undefined)
-  )
+  return what === undefined ? undefined : { what }
 }
 /** Any letter of a name may be written by its number. */
 const unescaped = (s: string): string =>
@@ -212,21 +256,27 @@ export function agentGuard(s: DataSource, sql: string, at: { database?: string |
     throw new DbError('Refused: name the database or schema in the arguments instead of switching to it', { code: 'READ_ONLY' })
   if (family === 'mysql' && code.includes(':='))
     throw new DbError('Refused: a query cannot change variables, as the connection is shared', { code: 'READ_ONLY' })
-  let bad = ambiguous(sql, s.kind)
-  if (bad) throw new DbError(`Refused: ${bad} can be read in more than one way; write it without`, { code: 'READ_ONLY' })
-  if (family === 'mongo') bad = /\$(where|function|accumulator)\b|\b(system\.(?:users|keys|roles|version))\b/.exec(unescaped(sql))?.[0]
-  else if (family === 'redis') {
-    const c = sql.trim().split(/\s+/)[0]!.toUpperCase()
-    if (REDIS.has(c)) bad = c
+  const unclear = ambiguous(sql, s.kind)
+  if (unclear) throw new DbError(`Refused: ${unclear} can be read in more than one way; write it without`, { code: 'READ_ONLY' })
+  let bad: ReturnType<typeof refused>
+  if (family === 'mongo') {
+    const what = /\$(where|function|accumulator)\b|\b(system\.(?:users|keys|roles|version))\b/.exec(unescaped(sql))?.[0]
+    if (what) bad = { what }
+  } else if (family === 'redis') {
+    const what = sql.trim().split(/\s+/)[0]!.toUpperCase()
+    if (REDIS.has(what)) bad = { what }
   } else {
     const database = at.database || s.database
     // Where a schema is all there is, it goes before the usual one.
-    bad = calls(
+    bad = refused(
       s.kind,
       sql,
       (DIALECTS[s.kind].catalogs ? [database, at.schema] : [at.schema || database]).filter((x) => x !== undefined)
     )
   }
   if (bad)
-    throw new DbError(`Refused: ${bad} is not open to agents, as it can do more than read data or tells passwords`, { code: 'READ_ONLY' })
+    throw new DbError(
+      `Refused: ${bad.what} is not open to agents, as it ${bad.why ? WHY[bad.why] : 'can do more than read data or tells passwords'}`,
+      { code: 'READ_ONLY' }
+    )
 }

@@ -335,6 +335,51 @@ test('no other way to the same places', () => {
   ]
   for (const x of yes) assert.equal(may(...x), true, JSON.stringify(x))
 })
+test('a function that does more than read is refused with the reason, and one that only looks like it is not', () => {
+  const said = (kind: DbKind, sql: string): string => {
+    try {
+      agentGuard({ id: 'x', name: 'x', kind } as DataSource, sql)
+      return ''
+    } catch (e) {
+      return (e as Error).message
+    }
+  }
+  const no: [DbKind, RegExp, string[]][] = [
+    ['postgres', /reaches files/, ['pg_ls_waldir', 'pg_stat_file', 'lo_export', 'pg_get_wal_block_info', 'get_raw_page']],
+    ['postgres', /reaches other servers/, ['dblink_exec', 'http_get', 'postgres_fdw_disconnect_all']],
+    ['postgres', /runs SQL/, ['cursor_to_xml', 'schema_to_xml_and_xmlschema', 'crosstab4', 'ts_stat', 'connectby']],
+    [
+      'postgres',
+      /acts on the server/,
+      ['pg_start_backup', 'pg_create_logical_replication_slot', 'pg_stat_reset_slru', 'pg_promote', 'lo_put']
+    ],
+    ['cockroachdb', /leaves a lock or a setting/, ['pg_try_advisory_xact_lock_shared', 'setseed']],
+    ['mysql', /leaves a lock or a setting/, ['service_get_write_locks', 'source_pos_wait']],
+    ['mariadb', /leaves a lock or a setting/, ['release_all_locks', 'master_gtid_wait']],
+    ['mysql', /tells passwords or keys/, ['keyring_key_fetch']],
+    ['clickhouse', /reaches files/, ['file']],
+    ['clickhouse', /reaches other servers/, ['icebergS3Cluster', 'azureBlobStorage', 'remoteSecure']],
+    ['clickhouse', /reads tables in a way/, ['timeSeriesTags', 'loop']],
+    ['sqlserver', /reaches files/, ['sys.fn_dump_dblog_xtp', 'sys.fn_get_audit_file']],
+    ['sqlite', /runs SQL or code/, ['load_extension', 'eval']],
+    ['oracle', /reaches files/, ['bfilename']],
+    // Behind JDBC can be any of them.
+    ['jdbc', /reaches files/, ['csvread', 'pg_read_file', 'load_file']],
+    ['jdbc', /reaches other servers/, ['link_schema', 'dblink']]
+  ]
+  for (const [kind, why, l] of no) for (const f of l) assert.match(said(kind, `select ${f}('a', 1)`), why, `${kind}: ${f}`)
+  for (const f of ['utl_file.fopen', 'dbms_lock.sleep', 'dbms_utility.get_time', '"DBMS_SCHEDULER".run_job'])
+    assert.match(said('oracle', `select ${f}('a') from dual`), /Refused/, f)
+  const yes: [DbKind, string[]][] = [
+    ['postgres', ['pg_relation_size', 'current_setting', 'pg_blocking_pids', 'file_count', 'lo_get', 'xpath', 'to_tsquery']],
+    ['mysql', ['is_free_lock', 'json_extract', 'sleep']],
+    ['clickhouse', ['URLHash', 'domain', 'dictGet', 'timeSeriesDeltaToGrid', 's3uris']],
+    ['sqlserver', ['sys.fn_listextendedproperty', 'object_id']],
+    ['oracle', ['dbms_random.value', 'dbms_xplan.display_cursor', 'sys_context', 'httpd']],
+    ['sqlite', ['glob', 'readfiles', 'printf']]
+  ]
+  for (const [kind, l] of yes) for (const f of l) assert.equal(said(kind, `select ${f}('a', 1) from t`), '', `${kind}: ${f}`)
+})
 test('a pattern of names, however it is made, takes no time', () => {
   for (const [p, n, is] of [
     ['%', '', true],

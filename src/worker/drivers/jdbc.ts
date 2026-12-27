@@ -155,6 +155,11 @@ class JdbcConnection implements Connection {
       failed: unknown
     for (;;) {
       const m = await this.next()
+      if (m.gone) {
+        // Not by closing it, which could save what is open.
+        this.open = false
+        this.child.kill()
+      }
       if (m.done) {
         if (failed) throw failed
         return m.done

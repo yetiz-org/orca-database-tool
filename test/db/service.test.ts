@@ -16,7 +16,7 @@ test('a lost connection ends its transaction, and says so', async () => {
     const pid = Number((await h.rows('select pg_backend_pid()'))[0]![0])
     ok(await h.run(`select pg_terminate_backend(${pid})`, { session: 'killer' }))
     await new Promise((r) => setTimeout(r, 200))
-    await assert.rejects(h.run('select 1'), /transaction with it/)
+    await assert.rejects(h.run('select 1'), /what was not committed with it/)
     ok(await h.run('select 1'))
     await h.m['tx.finish']({ ds: h.ds, session: 's', how: 'rollback' })
     ok(await h.run('select 1'))

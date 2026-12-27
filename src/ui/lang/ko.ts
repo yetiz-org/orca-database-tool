@@ -914,6 +914,8 @@ export default {
   '{0} row': '{0}행',
   'The target data source is read-only': '대상 데이터 소스는 읽기 전용입니다',
   '\nNothing was saved.': '\n저장된 변경 사항이 없습니다.',
+  '\nThe connection was lost while saving. Check the data before doing it again.':
+    '\n저장하는 동안 연결이 끊어졌습니다. 다시 하기 전에 데이터를 확인하세요.',
   '\nThe first $1 changes were saved.': '\n처음 변경 사항 $1개는 저장되었습니다.',
   '\n$1 rows before this were saved.': '\n이 앞의 $1행은 저장되었습니다.',
   Cancelled: '취소됨',
@@ -967,8 +969,8 @@ export default {
   'Column $1 has the collation $2, which cannot hold these characters: ': '$1 컬럼의 콜레이션은 $2이며 다음 문자를 저장할 수 없습니다: ',
   'This row was changed or deleted by someone else: ': '다른 사용자가 이 행을 변경하거나 삭제했습니다: ',
   'This would change $1 rows: ': '$1행이 변경됩니다: ',
-  'The connection was lost, and the open transaction with it. Nothing in it was saved.':
-    '연결이 끊어져 커밋되지 않은 트랜잭션도 사라졌습니다. 트랜잭션의 변경 사항은 저장되지 않았습니다.',
+  'The connection was lost, and what was not committed with it. If a commit was running, check the data before doing it again.':
+    '연결이 끊어져 커밋되지 않은 변경 사항이 사라졌습니다. 커밋 중이었다면 다시 하기 전에 데이터를 확인하세요.',
   'A statement in this transaction had failed, so the database rolled everything back':
     '이 트랜잭션의 SQL 문이 실패하여 데이터베이스가 모두 롤백했습니다',
   'This result is no longer in memory; run the query again': '이 결과는 더 이상 메모리에 없습니다. 쿼리를 다시 실행하세요',
