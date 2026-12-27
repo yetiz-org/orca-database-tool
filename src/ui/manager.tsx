@@ -144,7 +144,7 @@ function Manager({
       !lost.length ||
       (await confirmBox({
         title: t('放棄修改？', 'Discard changes?'),
-        text: t(`${lost.join('、')} 還有未儲存的修改。`, `Not saved yet: ${lost.join(', ')}`),
+        text: t('{0} 還有未儲存的修改。', 'Not saved yet: {0}', lost.join(t('、', ', '))),
         ok: t('放棄', 'Discard'),
         danger: true
       }))

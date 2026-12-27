@@ -3,8 +3,8 @@ import { DIALECTS } from '../shared/dialects.ts'
 import { PARTS, type Part, copyParts, createSchema } from '../shared/sqlgen.ts'
 import type { ColumnMap, DataSource, DbKind, ObjRef } from '../shared/types.ts'
 import { call, copyText, runJob } from './api.ts'
-import { nRows, t } from './i18n.ts'
-import { Btn, Dlg, Hint, Icon, Picks, Spin, openDialog } from './kit.tsx'
+import { num, t } from './i18n.ts'
+import { Btn, Dlg, Hint, Icon, Picks, Spin, byName, confirmBox, openDialog } from './kit.tsx'
 import { openConsole, sourceOf, toast } from './store.ts'
 import { Pick, type Side } from './tools.tsx'
 import { readBack, startExport } from './transfer.tsx'
@@ -115,13 +115,13 @@ function Ddl({
 }
 
 // ---- copying -------------------------------------------------------------
-const PART: Record<Part, string> = {
-  indexes: t('索引', 'Indexes'),
-  foreignKeys: t('外鍵', 'Foreign keys'),
-  checks: t('檢查條件', 'Checks'),
-  triggers: t('觸發程序', 'Triggers'),
-  views: t('檢視表', 'Views'),
-  routines: t('函式與程序', 'Routines')
+const PART: Record<Part, () => string> = {
+  indexes: () => t('索引', 'Indexes'),
+  foreignKeys: () => t('外鍵', 'Foreign keys'),
+  checks: () => t('檢查條件', 'Checks'),
+  triggers: () => t('觸發程序', 'Triggers'),
+  views: () => t('檢視表', 'Views'),
+  routines: () => t('函式與程序', 'Routines')
 }
 type Plan = Awaited<ReturnType<typeof plan>>
 const plan = (from: { ds: string; ref: ObjRef }, to: { ds: string; ref: ObjRef }, create: boolean) =>
@@ -157,7 +157,7 @@ function Parts({
               checked={value.includes(p)}
               onChange={(e) => set(e.currentTarget.checked ? [...value, p] : value.filter((x) => x !== p))}
             />
-            {PART[p]}
+            {PART[p]()}
             {count?.[p] !== undefined && <span class="dim">{count[p]}</span>}
           </label>
         ))}
@@ -364,7 +364,7 @@ function CopyTable({ ds, from, close }: { ds: DataSource; from: ObjRef; close: (
       const r = await runJob<NonNullable<typeof done>>(id, (s) => setBusy(s.progress || '…'))
       if (r.left.length || r.failed.length) setDone(r)
       else {
-        toast(t(`已複製 ${r.rows} 列到 ${target!.name}`, `Copied ${nRows(r.rows)} to ${target!.name}`))
+        toast(t('已複製 {0} 列到 {1}', r.rows === 1 ? 'Copied {0} row to {1}' : 'Copied {0} rows to {1}', num(r.rows), target!.name))
         close()
       }
     } catch (e) {
@@ -375,14 +375,19 @@ function CopyTable({ ds, from, close }: { ds: DataSource; from: ObjRef; close: (
   if (done)
     return (
       <Outcome
-        text={t(`已複製 ${done.rows} 列到 ${target!.name}。`, `Copied ${nRows(done.rows)} to ${target!.name}.`)}
+        text={t(
+          '已複製 {0} 列到 {1}。',
+          done.rows === 1 ? 'Copied {0} row to {1}.' : 'Copied {0} rows to {1}.',
+          num(done.rows),
+          target!.name
+        )}
         r={done}
         close={close}
       />
     )
   return (
     <Dlg
-      title={`${t('複製資料表', 'Copy table')} ${from.name}`}
+      title={t('複製資料表 {0}', 'Copy table {0}', from.name)}
       width={720}
       footer={
         <>
@@ -429,10 +434,7 @@ function CopyTable({ ds, from, close }: { ds: DataSource; from: ObjRef; close: (
               />
               <span class="dim">
                 {mapOf(mapped, rows)
-                  ? t(
-                      `${rows.filter((r) => r.on && r.to).length} / ${rows.length} 個欄位`,
-                      `${rows.filter((r) => r.on && r.to).length} of ${rows.length} columns`
-                    )
+                  ? t('{0} / {1} 個欄位', '{0} of {1} columns', rows.filter((r) => r.on && r.to).length, rows.length)
                   : t('全部，同名', 'All, under the same names')}
               </span>
             </div>
@@ -536,7 +538,7 @@ function CopySchema({ ds, from, tables, close }: { ds: DataSource; from: Place; 
         await call('ds.assign', { id: to.ds, databases: [...target.databases, schema] })
       if (r.left.length || r.failed.length) setDone(r)
       else {
-        toast(t(`已複製 ${r.tables} 張資料表到 ${target!.name}`, `Copied ${r.tables} tables to ${target!.name}`))
+        toast(t('已複製 {0} 張資料表到 {1}', 'Copied {0} tables to {1}', r.tables, target!.name))
         close(to.ds)
       }
     } catch (e) {
@@ -547,14 +549,14 @@ function CopySchema({ ds, from, tables, close }: { ds: DataSource; from: Place; 
   if (done)
     return (
       <Outcome
-        text={t(`已複製 ${done.tables} 張資料表到 ${target!.name}。`, `Copied ${done.tables} tables to ${target!.name}.`)}
+        text={t('已複製 {0} 張資料表到 {1}。', 'Copied {0} tables to {1}.', done.tables, target!.name)}
         r={done}
         close={() => close(to.ds)}
       />
     )
   return (
     <Dlg
-      title={`${t('複製', 'Copy')} ${from.schema || ds.name}`}
+      title={t('複製 {0}', 'Copy {0}', from.schema || ds.name)}
       width={620}
       footer={
         <>
@@ -597,7 +599,7 @@ function CopySchema({ ds, from, tables, close }: { ds: DataSource; from: Place; 
         <label>{t('資料表', 'Tables')}</label>
         <Picks
           label={t('資料表', 'Tables')}
-          all={t(`全部 ${tables.length} 張`, `All ${tables.length}`)}
+          all={t('全部 {0} 張', 'All {0}', tables.length)}
           items={tables.map((n) => ({ key: n, name: n }))}
           value={only}
           onChange={(l) => setOnly(l.length ? l : undefined)}
@@ -689,6 +691,17 @@ function RunFile({ ds, at, close }: { ds: DataSource; at: { catalog?: string; sc
     }>({})
   const [stop] = useState({ now: false })
   const go = async () => {
+    if (
+      ds.careful &&
+      !(await confirmBox({
+        title: t('在 {0} 執行？', 'Run on {0}?', ds.name),
+        text: t('{0} 的所有敘述都會執行，包括會刪除資料的。', 'Every statement of {0} will run, those that delete too.', file!.name),
+        ok: t('執行', 'Run'),
+        danger: true,
+        ...byName(ds)
+      }))
+    )
+      return
     let id: string | undefined
     stop.now = false
     setState({ busy: '…' })
@@ -742,7 +755,7 @@ function RunFile({ ds, at, close }: { ds: DataSource; at: { catalog?: string; sc
     >
       {state.done ? (
         <>
-          <p style={{ marginTop: 0 }}>{t(`已執行 ${state.done.statements} 個敘述。`, `Ran ${state.done.statements} statements.`)}</p>
+          <p style={{ marginTop: 0 }}>{t('已執行 {0} 個敘述。', 'Ran {0} statements.', state.done.statements)}</p>
           <Failed list={state.done.failed} />
         </>
       ) : (

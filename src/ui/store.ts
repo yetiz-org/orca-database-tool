@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { type DataSource, type ObjRef, type Project, bareKey } from '../shared/types.ts'
 import { ApiError, call, host, uuid } from './api.ts'
-import { said, t } from './i18n.ts'
+import { type Language, LANGUAGES, languageOf, said, speak, t, tag } from './i18n.ts'
 import { NOWHERE, baseId, idAt, placeIn } from '../shared/places.ts'
 import { splitStatements } from '../shared/split.ts'
 
@@ -47,6 +47,7 @@ export type Tab = {
       schema?: string
       sql: string
       /** The text can be had again: it was made here and not touched since, or saved to a file. */ safe?: true
+      /** The saved query it is. */ query?: string
     }
   | { id: string; kind: 'data'; title: string; ds: string; dsName?: string; ref: ObjRef; where?: string; orderBy?: string }
   | { id: string; kind: 'ddl'; title: string; ds: string; dsName?: string; ref: ObjRef }
@@ -307,13 +308,19 @@ export async function recall(tabs: Tab[]): Promise<void> {
       setDirty(id, held[id] === 'tx' ? t('有未提交的交易', 'has an open transaction') : t('有未送出的變更', 'has unsaved changes'))
 }
 
+const lately = (ds: DataSource, ref: ObjRef) => void call('marks.opened', { ds: ds.id, ref }).catch(() => {})
 export function openData(ds: DataSource, ref: ObjRef, o: { where?: string } = {}): void {
+  lately(ds, ref)
   openTab({ id: uid(), kind: 'data', title: ref.name, ds: ds.id, dsName: ds.name, ref, ...o })
 }
 export function openDdl(ds: DataSource, ref: ObjRef): void {
+  lately(ds, ref)
   openTab({ id: uid(), kind: 'ddl', title: ref.name, ds: ds.id, dsName: ds.name, ref })
 }
-export function openConsole(ds: DataSource | undefined, o: { catalog?: string; schema?: string; sql?: string; title?: string } = {}): void {
+export function openConsole(
+  ds: DataSource | undefined,
+  o: { catalog?: string; schema?: string; sql?: string; title?: string; query?: string } = {}
+): void {
   openTab({
     id: uid(),
     kind: 'console',
@@ -322,7 +329,8 @@ export function openConsole(ds: DataSource | undefined, o: { catalog?: string; s
     ...(o.sql ? { safe: true } : {}),
     ...(ds ? { ds: ds.id, dsName: ds.name } : {}),
     ...(o.catalog ? { catalog: o.catalog } : {}),
-    ...(o.schema ? { schema: o.schema } : {})
+    ...(o.schema ? { schema: o.schema } : {}),
+    ...(o.query ? { query: o.query } : {})
   })
 }
 
@@ -546,7 +554,18 @@ async function bootWorkbench(file: NonNullable<typeof host.document>, first: str
   await take().catch(failed)
   await recall(doc.value.tabs).catch(failed)
 }
+/** The language chosen for this plugin; null is the one of Orca. */
+export const language = new Cell_<Language | null>(null)
+function useLanguage(chosen: unknown): void {
+  const own = typeof chosen === 'string' && Object.hasOwn(LANGUAGES, chosen) ? (chosen as Language) : null
+  speak(own ?? languageOf(host.locale))
+  document.documentElement.lang = tag()
+  language.set(own)
+}
 export async function boot(): Promise<void> {
+  // Orca tells its language before it answers anything; until then `host.locale` is the one of the system.
+  useLanguage(await host.storage.get('language').catch(() => null))
+  host.plugin.on('language', useLanguage)
   if (host.document) {
     // Orca names the file type of binary documents only, so each editor has a page of its own.
     const first = await host.document.get(),
@@ -646,5 +665,6 @@ export function toast(text: string, tone: Toast['tone'] = 'info'): void {
 }
 export const failed = (e: unknown): void => {
   if ((e as ApiError)?.code === 'cancelled') return
-  toast((e as Error).message ?? String(e), 'error')
+  const text = (e as Error).message ?? String(e)
+  toast(e instanceof ApiError ? text : said(text), 'error')
 }

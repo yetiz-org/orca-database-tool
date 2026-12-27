@@ -5,7 +5,7 @@ import type { Cell, Column, DataSource, HistoryItem, ObjRef, TableInfo } from '.
 import { call, runJob } from './api.ts'
 import { DataCompare } from './datadiff.tsx'
 import { Grid } from './grid.tsx'
-import { nRows, t } from './i18n.ts'
+import { nRows, t, tag } from './i18n.ts'
 import { Btn, Dlg, Icon, Spin, confirmBox, openDialog, openMenu } from './kit.tsx'
 import { type Tab, failed, here, openConsole, openData, openDdl, resolveDs, sourceOf, sources, toast, useCell, exit } from './store.ts'
 import { runSql } from './structure.tsx'
@@ -212,7 +212,7 @@ function CompareTables() {
         <>
           <div class="doc">
             <p class="chk">
-              <b>{diff.filter((d) => d.status !== 'same').length}</b> {t('個差異', 'differences')}
+              {t('{0} 個差異', '{0} differences', diff.filter((d) => d.status !== 'same').length)}
               <label class="chk dim" style={{ marginLeft: 12 }}>
                 <input type="checkbox" checked={same} onChange={(e) => setSame(e.currentTarget.checked)} />
                 {t('顯示相同的資料表', 'Show identical tables')}
@@ -258,9 +258,7 @@ function CompareTables() {
             )}
           </div>
           <div class="status">
-            <span style={{ flex: 1 }}>
-              {t(`已選 ${on.size} 張資料表，${sql.length} 個敘述`, `${on.size} tables, ${sql.length} statements`)}
-            </span>
+            <span style={{ flex: 1 }}>{t('已選 {0} 張資料表，{1} 個敘述', '{0} tables, {1} statements', on.size, sql.length)}</span>
             <Btn
               label={t('放到主控台', 'To console')}
               disabled={!sql.length}
@@ -275,7 +273,7 @@ function CompareTables() {
               onClick={async () => {
                 if (
                   await runSql(sb!, b.catalog || undefined, sql, {
-                    title: t(`套用到 ${sb!.name} · ${b.schema}？`, `Apply to ${sb!.name} · ${b.schema}?`),
+                    title: t('套用到 {0} · {1}？', 'Apply to {0} · {1}?', sb!.name, b.schema),
                     danger: sql.some((x) => /\bDROP\b/i.test(x))
                   })
                 )
@@ -331,7 +329,7 @@ export function Search({ tab }: { tab: Extract<Tab, { kind: 'search' }> }) {
           class="in"
           style={{ flex: 1 }}
           autofocus
-          placeholder={t(`在 ${tab.schema || ds?.name} 的所有資料表中尋找文字`, `Find text in every table of ${tab.schema || ds?.name}`)}
+          placeholder={t('在 {0} 的所有資料表中尋找文字', 'Find text in every table of {0}', tab.schema || ds?.name)}
           value={q}
           onInput={(e) => setQ(e.currentTarget.value)}
           onKeyDown={(e) => {
@@ -394,7 +392,7 @@ export function Search({ tab }: { tab: Extract<Tab, { kind: 'search' }> }) {
       )}
       {!!out?.skipped.length && (
         <div class="status warn-t" title={out.skipped.join('\n')}>
-          {t(`略過 ${out.skipped.length} 張資料表`, `${out.skipped.length} table(s) skipped`)}：{out.skipped[0]}
+          {t('略過 {0} 張資料表：{1}', '{0} table(s) skipped: {1}', out.skipped.length, out.skipped[0])}
         </div>
       )}
     </div>
@@ -452,7 +450,7 @@ export function History() {
             }
           >
             <div class="dim">
-              {new Date(h.at).toLocaleString()} · {h.dsName} · {h.ms} ms{h.rows !== undefined && ` · ${nRows(h.rows)}`}
+              {new Date(h.at).toLocaleString(tag())} · {h.dsName} · {h.ms} ms{h.rows !== undefined && ` · ${nRows(h.rows)}`}
               {h.agent && ' · agent'}
               {!h.ok && <span class="bad-t"> · {t('失敗', 'failed')}</span>}
             </div>
@@ -501,7 +499,7 @@ function Usages({ ds, at, name, close }: { ds: DataSource; at: { catalog?: strin
   }, [])
   return (
     <Dlg
-      title={t(`${name} 的使用處`, `Usages of ${name}`)}
+      title={t('{0} 的使用處', 'Usages of {0}', name)}
       width={680}
       footer={<Btn kind="line" label={t('關閉', 'Close')} onClick={close} />}
     >
@@ -543,9 +541,7 @@ function Usages({ ds, at, name, close }: { ds: DataSource; at: { catalog?: strin
                       </button>
                     </span>
                   </td>
-                  <td class="dim">
-                    {u.how === 'fk' ? t('外鍵', 'foreign key') : `${u.ref.kind} · ${t(`第 ${u.line} 行`, `line ${u.line}`)}`}
-                  </td>
+                  <td class="dim">{u.how === 'fk' ? t('外鍵', 'foreign key') : `${u.ref.kind} · ${t('第 {0} 行', 'line {0}', u.line)}`}</td>
                   <td class="mono">{u.text}</td>
                 </tr>
               ))}

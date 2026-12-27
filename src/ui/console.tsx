@@ -1,15 +1,16 @@
 import type { SQLNamespace } from '@codemirror/lang-sql'
+import { Fragment } from 'preact'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { format as formatSql } from 'sql-formatter'
-import { DIALECTS } from '../shared/dialects.ts'
+import { DIALECTS, isPg } from '../shared/dialects.ts'
 import { classify, codeOnly, familyOf, findParams, splitStatements, stripLeading } from '../shared/split.ts'
-import { aliasOf } from '../shared/lint.ts'
-import type { Cell, DataSource, JobState, PlanNode, ResultSet, StatementResult, TableInfo } from '../shared/types.ts'
+import { aliasOf, plainSelect } from '../shared/lint.ts'
+import type { Cell, DataSource, EditableResult, JobState, PlanNode, ResultSet, StatementResult, TableInfo } from '../shared/types.ts'
 import { ApiError, call, copyText, follow, host } from './api.ts'
 import { type EditorHandle, SqlEditor } from './editor.tsx'
 import { FindBox, Grid, type GridHandle, type Hits, type Range, summarize } from './grid.tsx'
-import { nRows, t } from './i18n.ts'
-import { Btn, Dlg, Elapsed, Icon, Spin, confirmBox, drag, mod, openDialog, openMenu, promptBox } from './kit.tsx'
+import { nRows, num, t, tag } from './i18n.ts'
+import { Btn, Dlg, Elapsed, Icon, Spin, byName, confirmBox, drag, mac, mod, openDialog, openMenu, promptBox } from './kit.tsx'
 import {
   type Tab,
   connected,
@@ -35,7 +36,25 @@ import { chartDialog } from './chart.tsx'
 import { FormatPick } from './formats.tsx'
 import { geoDialog, isGeo } from './geo.tsx'
 import { type Side, resultsDialog } from './results.tsx'
+import { queriesDialog, saveQuery } from './marks.tsx'
 import { usagesDialog } from './tools.tsx'
+import { PanelButton, RowPanel, panel, togglePanel } from './rowpanel.tsx'
+import {
+  type Edits,
+  type Frozen,
+  type Val,
+  askToSubmit,
+  cellOf,
+  changesOf,
+  copyOf,
+  count,
+  discard,
+  freeze,
+  none,
+  put as putIn,
+  thaw
+} from './edits.ts'
+import { choicesOf } from './celledit.tsx'
 import { exportDialog, exportSelection } from './transfer.tsx'
 import { valueDialog } from './value.tsx'
 import { Exit } from './route.tsx'
@@ -53,6 +72,8 @@ type Out =
       ms: number
       /** Stays when the next statement runs. */ pin?: boolean
       from?: Place | undefined
+      /** How many rows it asked for. */ max?: number
+      /** Not submitted yet. */ edits?: Frozen | undefined
       /** The session was led elsewhere since, so the same text may read another table. */ moved?: boolean
     }
   | { id: string; type: 'plan'; title: string; nodes: PlanNode[]; sql: string }
@@ -207,10 +228,21 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
       () => {}
     )
   }, [shared, pulse, run])
+  const waits = (l: Out[]) => l.reduce((n, o) => n + (o.type === 'result' && o.edits ? count(thaw(o.edits)) : 0), 0),
+    unsent = waits(outs)
   useEffect(() => {
     // A shared session goes on without this tab, and so does its transaction.
-    setDirty(tab.id, tx.open && !shared ? t('有未提交的交易', 'has an open transaction') : undefined)
-  }, [tx.open])
+    setDirty(
+      tab.id,
+      [
+        tx.open && !shared && t('有未提交的交易', 'has an open transaction'),
+        unsent && t('有 {0} 個未送出的變更', 'has {0} unsaved change(s)', unsent)
+      ]
+        .filter(Boolean)
+        .join(t('、', ', ')) || undefined
+    )
+    keep(tab.id, 'edits', unsent || null)
+  }, [tx.open, unsent, tag()])
   useEffect(
     () => () => {
       void call('result.drop', { ids: live.current }).catch(() => {})
@@ -226,7 +258,7 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
     keep(tab.id, 'counter', counter.current)
   }, [log])
   const absorb = (
-    seen: { n: number; moved?: boolean },
+    seen: { n: number; moved?: boolean; max?: number },
     s: JobState,
     from: Place | undefined,
     offsets: number[] | undefined,
@@ -251,6 +283,7 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
           set: r.result,
           ms: r.ms,
           from,
+          ...(seen.max ? { max: seen.max } : {}),
           ...(seen.moved ? { moved: true } : {})
         }
         live.current.push(r.result.id)
@@ -276,7 +309,7 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
     if (!document.hidden && document.hasFocus() && box.current?.offsetParent) void call('job.seen', { id: job }).catch(() => {})
   }
   const tell = { ok: t('查詢完成', 'Query finished'), bad: t('查詢失敗', 'Query failed') }
-  const watch = async (job: string, seen: { n: number }, at: number, from: Place | undefined, offsets?: number[]) => {
+  const watch = async (job: string, seen: { n: number; max?: number }, at: number, from: Place | undefined, offsets?: number[]) => {
     keep(tab.id, 'job', { job, n: seen.n, at, from })
     const s = await follow(job, (x) => {
       going(job, x, at)
@@ -319,6 +352,8 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
       toast(t('沒有可執行的敘述', 'Nothing to run'), 'warn')
       return
     }
+    const goes = waits(outs.filter((o) => o.type === 'result' && !o.pin))
+    if (goes && !(await discard(goes))) return
     // With their values, so that what is shown is what will run.
     const statements = await fillParams(list, ds)
     if (!statements) return
@@ -336,12 +371,13 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
       }
       if (
         !(await confirmBox({
-          title: t(`在 ${ds.name} 執行？`, `Run on ${ds.name}?`),
+          title: t('在 {0} 執行？', 'Run on {0}?', ds.name),
           text: [...new Set(risky.map(([, x]) => why[x!]))].join(t('；', '; ')),
           sql: risky.map(([s]) => s.text).join(';\n'),
           ok: t('執行', 'Run'),
           danger,
-          enter: !danger
+          enter: !danger && !ds.careful,
+          ...byName(ds, danger)
         }))
       )
         return
@@ -355,7 +391,7 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
     if (old.length) void call('result.drop', { ids: old }).catch(() => {})
     setOuts(kept)
     const began = Date.now(),
-      seen = { n: 0 },
+      seen = { n: 0, max: limit },
       from: Place = { ...at, ...(schema && (tab.schema || d?.defaultSchema !== schema) ? { schema } : {}) }
     setRun({ text: t('連線中', 'Connecting'), at: began })
     try {
@@ -432,7 +468,7 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
       if (t0) hit = await find(t0)
     }
     if (!hit) {
-      toast(t(`找不到「${parts.join('.')}」的定義`, `No definition found for ${parts.join('.')}`), 'warn')
+      toast(t('找不到「{0}」的定義', 'No definition found for {0}', parts.join('.')), 'warn')
       return
     }
     openDdl(ds, {
@@ -462,18 +498,29 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
       failed((e as ApiError).code === 'IN_TX' ? new Error(t('請先提交或回復目前的交易', 'Commit or roll back first')) : e)
     }
   }
+  const ending = useRef(false)
   const finish = async (how: 'commit' | 'rollback') => {
-    if (!at) return
+    // A second press would find nothing to end, and say that it was committed.
+    if (!at || ending.current) return
+    ending.current = true
+    let open = false
     try {
       await call('tx.finish', { ...at, how })
       note(how === 'commit' ? t('已提交', 'Committed') : t('已回復', 'Rolled back'))
     } catch (e) {
       note((e as Error).message)
       setActive('log')
+      // A commit that was refused may leave it open, to be rolled back.
+      open = await call('session.state', at).then(
+        (s) => s.inTx,
+        () => false
+      )
     }
-    setTx((x) => ({ ...x, open: false }))
+    ending.current = false
+    setTx((x) => ({ ...x, open }))
   }
   const pickSource = async (id: string) => {
+    if (unsent && !(await discard(unsent))) return
     if (tx.open) {
       toast(t('請先提交或回復目前的交易', 'Commit or roll back first'), 'warn')
       return
@@ -497,17 +544,19 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
     results = outs.filter((o) => o.type === 'result')
   const change = (id: string, v: { title?: string; pin?: boolean }) =>
     setOuts((l) => l.map((o) => (o.id === id ? ({ ...o, ...v } as Out) : o)))
-  const shut = (o: Out) => {
+  const shut = async (o: Out) => {
+    if (waits([o]) && !(await discard(waits([o])))) return
     live.current = live.current.filter((id) => id !== o.id)
     if (o.type === 'result') void call('result.drop', { ids: [o.id] }).catch(() => {})
-    setOuts((l) => l.filter((x) => x !== o))
+    setOuts((l) => l.filter((x) => x.id !== o.id))
     // The one beside it comes to the front.
     const i = outs.indexOf(o)
     if (active === o.id) setActive((outs[i + 1] ?? outs[i - 1])?.id ?? 'log')
   }
   /** Asks a query that reached its limit again, for more rows, in the place of its result. */
-  const more = async (o: Extract<Out, { type: 'result' }>, maxRows: number) => {
+  const more = async (o: Extract<Out, { type: 'result' }>, maxRows: number, sent = false) => {
     if (!o.from || run || busy.current) return
+    if (!sent && waits([o]) && !(await discard(waits([o])))) return
     busy.current = true
     const began = Date.now()
     setRun({ text: t('連線中', 'Connecting'), at: began })
@@ -528,17 +577,27 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
       if (!r?.result || !id || bad) {
         // Rows that came before an error or a stop are not all there are; those from before stay.
         if (id) void call('result.drop', { ids: [id] }).catch(() => {})
-        throw new Error(bad ?? t('沒有結果', 'No result'))
+        throw new ApiError(bad ?? t('沒有結果', 'No result'))
       }
       // Closed meanwhile.
       if (!live.current.includes(o.id)) return void call('result.drop', { ids: [id] }).catch(() => {})
       live.current = [...live.current.filter((x) => x !== o.id), id]
-      setOuts((l) => l.map((x) => (x.id === o.id ? { ...o, id, set: r.result!, ms: r.ms } : x)))
+      setOuts((l) =>
+        l.map((x) => (x.id === o.id ? { ...(x as typeof o), id, set: r.result!, ms: r.ms, max: maxRows, edits: undefined } : x))
+      )
       setActive((a) => (a === o.id ? id : a))
       void call('result.drop', { ids: [o.id] }).catch(() => {})
       setTx((x) => ({ ...x, open: !!s.inTransaction }))
     } catch (e) {
       failed(e)
+      if (sent)
+        toast(
+          t(
+            '變更已寫入，但重新讀取失敗，畫面上還是先前的資料',
+            'The changes are saved, but reading again failed; these are still the rows from before'
+          ),
+          'warn'
+        )
     } finally {
       busy.current = false
       setRun(null)
@@ -648,6 +707,13 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
                 },
                 null,
                 { label: t('格式化 SQL', 'Format SQL'), icon: 'braces', key: '⇧Alt+F', disabled: !d?.formatter || locked, run: tidy },
+                {
+                  label: t('儲存查詢…', 'Save the query…'),
+                  icon: 'star',
+                  disabled: !tab.sql.trim(),
+                  run: () => saveQuery(tab, ds)
+                },
+                { label: t('已存查詢…', 'Saved queries…'), icon: 'rows', run: () => queriesDialog() },
                 ...(host.files && !sqlFile.value
                   ? [
                       {
@@ -696,6 +762,17 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
             </option>
           ))}
         </select>
+        {ds?.careful && (
+          <span
+            class="chip care"
+            title={t(
+              '正式環境：預設手動提交，刪除前要輸入連線名稱',
+              'Needs care: manual commits by default, and deleting asks for the name of the connection'
+            )}
+          >
+            {t('正式', 'care')}
+          </span>
+        )}
         {mode === 'sql' && <Exit />}
         {catalogs.length > 1 && (
           <select
@@ -775,7 +852,7 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
         >
           {LIMITS.map((n) => (
             <option key={n} value={n}>
-              {n.toLocaleString()} {t('列', 'rows')}
+              {t('{0} 列', '{0} rows', num(n))}
             </option>
           ))}
         </select>
@@ -837,7 +914,7 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
               {o.title}
               {o.type === 'result' && o.pin && <span class="chip">{t('固定', 'pinned')}</span>}
             </button>
-            <button type="button" class="x" aria-label={`${t('關閉', 'Close')} ${o.title}`} onClick={() => shut(o)}>
+            <button type="button" class="x" aria-label={t('關閉 {0}', 'Close {0}', o.title)} onClick={() => shut(o)}>
               <Icon n="x" />
             </button>
           </span>
@@ -851,7 +928,19 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
         )}
       </div>
       {cur?.type === 'result' && ds ? (
-        <ResultView key={cur.id} o={cur} ds={ds} {...(run ? {} : { more: (n) => void more(cur, n) })} />
+        <ResultView
+          key={cur.id}
+          o={cur}
+          ds={ds}
+          {...(run ? {} : { more: (n) => void more(cur, n) })}
+          onEdits={(edits) => setOuts((l) => l.map((x) => (x.id === cur.id ? { ...(x as typeof cur), edits } : x)))}
+          onSent={async () => {
+            const s = await call('session.state', cur.from!).catch(() => undefined)
+            if (s) setTx((x) => ({ ...x, open: s.inTx }))
+            // Read again, as triggers and defaults may have changed more than what was typed.
+            await more(cur, cur.max ?? Math.max(limit, cur.set.rowCount), true)
+          }}
+        />
       ) : cur?.type === 'plan' ? (
         <PlanView key={cur.id} nodes={cur.nodes} />
       ) : (
@@ -860,7 +949,7 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
       {sqlFile.value && !ds && (
         <div class="status">
           {named
-            ? t(`找不到名為「${named}」的資料來源`, `No data source is named “${named}”`)
+            ? t('找不到名為「{0}」的資料來源', 'No data source is named “{0}”', named)
             : t(
                 '在第一行加上 -- datasource: 名稱，可記住這個檔案使用的資料來源',
                 'Add -- datasource: name on the first line to remember this file’s data source'
@@ -900,45 +989,7 @@ async function fillParams(
     names = [...new Set(found.flat().map((p) => p.name))]
   const plain = list.map(({ text, repeat }) => ({ text, ...(repeat ? { repeat } : {}) }))
   if (!names.length) return plain
-  const values = await openDialog<Record<string, string>>((close) => {
-    const v: Record<string, string> = Object.fromEntries(names.map((n) => [n, remembered.get(n) ?? '']))
-    const ok = () => {
-      for (const [k, x] of Object.entries(v)) remembered.set(k, x)
-      close(v)
-    }
-    return (
-      <Dlg
-        title={t('參數', 'Parameters')}
-        footer={
-          <>
-            <Btn kind="line" label={t('取消', 'Cancel')} onClick={() => close()} />
-            <Btn kind="go" label={t('執行', 'Run')} onClick={ok} />
-          </>
-        }
-      >
-        <p class="dim" style={{ marginTop: 0 }}>
-          {t('值會原樣放進 SQL，文字請自行加上引號。', 'Values go into the SQL as typed; put quotes around text.')}
-        </p>
-        <div class="form">
-          {names.map((n) => (
-            <>
-              <label>{n}</label>
-              <input
-                class="in mono"
-                defaultValue={v[n]}
-                onInput={(e) => {
-                  v[n] = e.currentTarget.value
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.isComposing) ok()
-                }}
-              />
-            </>
-          ))}
-        </div>
-      </Dlg>
-    )
-  })
+  const values = await openDialog<Record<string, string>>((close) => <Params names={names} close={close} />)
   if (!values) return undefined
   return plain.map((s, i) => {
     let text = s.text
@@ -947,6 +998,46 @@ async function fillParams(
   })
 }
 const remembered = new Map<string, string>()
+function Params({ names, close }: { names: string[]; close: (v?: Record<string, string>) => void }) {
+  const [v, set] = useState<Record<string, string>>(() => Object.fromEntries(names.map((n) => [n, remembered.get(n) ?? ''])))
+  const ok = () => {
+    for (const [k, x] of Object.entries(v)) remembered.set(k, x)
+    close(v)
+  }
+  return (
+    <Dlg
+      title={t('參數', 'Parameters')}
+      footer={
+        <>
+          <Btn kind="line" label={t('取消', 'Cancel')} onClick={() => close()} />
+          <Btn kind="go" label={t('執行', 'Run')} onClick={ok} />
+        </>
+      }
+    >
+      <p class="dim" style={{ marginTop: 0 }}>
+        {t('值會原樣放進 SQL，文字請自行加上引號。', 'Values go into the SQL as typed; put quotes around text.')}
+      </p>
+      <div class="form">
+        {names.map((n) => (
+          <Fragment key={n}>
+            <label>{n}</label>
+            <input
+              class="in mono"
+              value={v[n]}
+              onInput={(e) => {
+                const x = e.currentTarget.value
+                set((o) => ({ ...o, [n]: x }))
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.isComposing) ok()
+              }}
+            />
+          </Fragment>
+        ))}
+      </div>
+    </Dlg>
+  )
+}
 
 function Log({ entries, busy, onClear }: { entries: LogEntry[]; busy: boolean; onClear: () => void }) {
   const end = useRef<HTMLDivElement>(null)
@@ -956,8 +1047,9 @@ function Log({ entries, busy, onClear }: { entries: LogEntry[]; busy: boolean; o
       <div class="empty">
         <p hidden={busy}>
           {t(
-            `${mod}Enter 執行游標所在的敘述，選取範圍則只執行選取部分。`,
-            `${mod}Enter runs the statement at the cursor, or just the selection.`
+            '{0}Enter 執行游標所在的敘述，選取範圍則只執行選取部分。',
+            '{0}Enter runs the statement at the cursor, or just the selection.',
+            mod
           )}
         </p>
       </div>
@@ -980,7 +1072,7 @@ function Log({ entries, busy, onClear }: { entries: LogEntry[]; busy: boolean; o
     >
       {entries.map((x) => (
         <div class="e" key={x.id}>
-          <span class="dim">{x.at.toLocaleTimeString()} </span>
+          <span class="dim">{x.at.toLocaleTimeString(tag())} </span>
           {x.r ? (
             <>
               <div class="sql">{x.r.sql}</div>
@@ -999,9 +1091,22 @@ function Log({ entries, busy, onClear }: { entries: LogEntry[]; busy: boolean; o
   )
 }
 const describe = (r: StatementResult) =>
-  `${r.result ? t(`${r.result.rowCount} 列${r.result.truncated ? '（已達上限）' : ''}`, `${nRows(r.result.rowCount)}${r.result.truncated ? ' (limit reached)' : ''}`) : r.affected !== undefined ? t(`影響 ${r.affected} 列`, `${nRows(r.affected)} affected`) : t('完成', 'Done')} · ${r.ms} ms`
+  `${r.result ? nRows(r.result.rowCount) + (r.result.truncated ? t('（已達上限）', ' (limit reached)') : '') : r.affected !== undefined ? t('影響 {0} 列', r.affected === 1 ? '{0} row affected' : '{0} rows affected', num(r.affected)) : t('完成', 'Done')} · ${r.ms} ms`
 
-function ResultView({ o, ds, more }: { o: Extract<Out, { type: 'result' }>; ds: DataSource; more?: (rows: number) => void }) {
+function ResultView({
+  o,
+  ds,
+  more,
+  onEdits,
+  onSent
+}: {
+  o: Extract<Out, { type: 'result' }>
+  ds: DataSource
+  more?: (rows: number) => void
+  onEdits: (e: Frozen | undefined) => void
+  onSent: () => Promise<void>
+}) {
+  const side = useCell(panel)
   const rows = useRef(new Map<number, Cell[]>()),
     cut = useRef(new Set<string>()),
     loading = useRef(new Set<number>()),
@@ -1062,7 +1167,95 @@ function ResultView({ o, ds, more }: { o: Extract<Out, { type: 'result' }>; ds: 
       })
     )
   }
-  const row = useCallback((r: number) => rows.current.get(index?.[r] ?? r), [index])
+  // Rows of one table that brought their key can be edited; which table that is, the session it ran in says.
+  const [table, setTable] = useState<EditableResult | null>(null),
+    [enums, setEnums] = useState<Record<string, string[]>>({}),
+    [edits, setEdits] = useState<Edits>(() => (o.edits ? thaw(o.edits) : none())),
+    undo = useRef<Edits[]>([]),
+    redo = useRef<Edits[]>([]),
+    now = useRef({ edits, sending: false }),
+    [sending, setSending] = useState(false),
+    waiting = count(edits)
+  now.current.edits = edits
+  useEffect(() => {
+    if (!o.from || o.moved || !plainSelect(o.sql, ds.kind)) return void setTable(null)
+    let live = true
+    call('result.table', { ...o.from, sql: o.sql, columns: o.set.columns.map((c) => c.name) }).then(
+      (x) => {
+        if (!live) return
+        setTable(x)
+        if (x && isPg(ds.kind))
+          call('data.enums', { ds: ds.id, ref: x.ref }).then(
+            (l) => live && setEnums(l),
+            () => {}
+          )
+      },
+      () => {}
+    )
+    return () => {
+      live = false
+    }
+  }, [o.moved])
+  const take = (e: Edits) => {
+      now.current.edits = e
+      setEdits(e)
+      onEdits(count(e) ? freeze(e) : undefined)
+    },
+    change = (f: (e: Edits) => void) => {
+      if (now.current.sending) return
+      undo.current.push(now.current.edits)
+      redo.current = []
+      const e = copyOf(now.current.edits)
+      f(e)
+      take(e)
+    },
+    step = (from: Edits[], to: Edits[]) => {
+      const e = !now.current.sending && from.pop()
+      if (!e) return
+      to.push(now.current.edits)
+      take(e)
+    },
+    /** By the place in what was read, whatever the order shown. */
+    canEdit = (r: number) => !!table && !!rows.current.get(at(r)) && !table.keyAt.some((c) => cut.current.has(`${at(r)},${c}`)),
+    editable = (r: number, c: number) => !!table?.columns[c] && canEdit(r) && !edits.deleted.has(at(r)),
+    set = (e: Edits, r: number, c: number, v: Val) =>
+      putIn(e, at(r), table!.columns[c]!, v, rows.current.get(at(r))![c]!, cut.current.has(`${at(r)},${c}`)),
+    del = (s: Range) =>
+      change((e) => {
+        for (let r = s.r0; r <= s.r1; r++) if (canEdit(r) && !e.deleted.delete(at(r))) e.deleted.add(at(r))
+      }),
+    submit = async () => {
+      const { edits } = now.current
+      if (!table || !count(edits) || now.current.sending) return
+      now.current.sending = true
+      try {
+        const changes = changesOf(edits, (r) => Object.fromEntries(table.key.map((k, i) => [k, rows.current.get(r)![table.keyAt[i]!]!]))),
+          p = { ds: ds.id, ref: table.ref, changes, session: o.from!.session },
+          sql = await call('data.changes', { ...p, dryRun: true })
+        if (!(await askToSubmit(ds, table.ref.name, changes, sql))) return
+        setSending(true)
+        await call('data.changes', p)
+        take(none())
+        undo.current = []
+        redo.current = []
+        toast(t('已送出 {0} 個變更', 'Submitted {0} change(s)', changes.length))
+        await onSent()
+      } catch (e) {
+        failed(e)
+      } finally {
+        now.current.sending = false
+        setSending(false)
+      }
+    }
+  const row = useCallback(
+    (r: number) => {
+      const i = index?.[r] ?? r,
+        x = rows.current.get(i),
+        ch = edits.changed.get(i)
+      return x && ch ? x.map((v, c) => cellOf(ch[table?.columns[c]?.name ?? ''], v)) : x
+    },
+    [index, edits, table]
+  )
   // Looked for where all rows are, and all of each value.
   const grid = useRef<GridHandle>(null),
     seek = useRef<HTMLInputElement>(null),
@@ -1093,53 +1286,120 @@ function ResultView({ o, ds, more }: { o: Extract<Out, { type: 'result' }>; ds: 
   const next = LIMITS.find((n) => n > o.set.rowCount),
     canMore = !!more && !!next && !!o.set.truncated && !!o.from && !o.moved && classify(o.sql, ds.kind).read
   const full = async (r: number, c: number): Promise<Cell> =>
-    cut.current.has(`${at(r)},${c}`) ? call('result.cell', { id: o.set.id, row: at(r), col: c }) : (row(r)?.[c] ?? null)
+    cut.current.has(`${at(r)},${c}`) && edits.changed.get(at(r))?.[table?.columns[c]?.name ?? ''] === undefined
+      ? call('result.cell', { id: o.set.id, row: at(r), col: c })
+      : (row(r)?.[c] ?? null)
   const open = async (r: number, c: number) => {
     try {
-      await valueDialog(o.set.columns[c]!, await full(r, c), false)
+      const v = await valueDialog(o.set.columns[c]!, await full(r, c), editable(r, c))
+      if (v) change((e) => set(e, r, c, v.value))
     } catch (e) {
       failed(e)
     }
   }
   return (
-    <>
-      <Grid
-        columns={o.set.columns}
-        count={o.set.rowCount}
-        row={row}
-        onView={(a, b) => {
-          if (!index) void load(a, b)
-        }}
-        sort={order}
-        onSort={(c, add) => void sort(c, add)}
-        onSelect={setSel}
-        onOpen={open}
-        full={full}
-        find={find}
-        onFind={() => seek.current?.select()}
-        handle={grid}
-        taken={taken}
-        sql={{ kind: ds.kind, ref: { name: tableOf(o.sql) ?? 'result', kind: 'table' }, key: [] }}
-        menu={(s) => [
-          { label: t('檢視完整內容', 'View value'), icon: 'view', key: 'Enter', run: () => open(s.r, s.c) },
-          ...(isGeo(row(s.r)?.[s.c] ?? null)
-            ? [
-                {
-                  label: t('在圖上檢視這一欄', 'Draw this column'),
-                  icon: 'graph',
-                  run: async () => {
-                    const n = Math.min(o.set.rowCount, 5000)
-                    await load(0, n)
-                    await geoDialog(
-                      o.set.columns[s.c]!.name,
-                      Array.from({ length: n }, (_, r) => ({ label: String(r + 1), value: rows.current.get(r)?.[s.c] ?? null }))
-                    )
+    <div
+      class="col"
+      onKeyDown={(e) => {
+        const m = mac ? e.metaKey : e.ctrlKey,
+          k = e.key.toLowerCase(),
+          typing = /^(INPUT|TEXTAREA)$/.test((e.target as HTMLElement).tagName)
+        if (e.key === 'F4') togglePanel()
+        else if (m && k === 'enter' && waiting) void submit()
+        else if (m && !typing && ((k === 'z' && e.shiftKey) || (k === 'y' && !mac))) step(redo.current, undo.current)
+        else if (m && !typing && k === 'z') step(undo.current, redo.current)
+        else return
+        e.preventDefault()
+        e.stopPropagation()
+      }}
+    >
+      <div class="beside">
+        <Grid
+          columns={o.set.columns}
+          count={o.set.rowCount}
+          row={row}
+          onView={(a, b) => {
+            if (!index) void load(a, b)
+          }}
+          sort={order}
+          onSort={(c, add) => void sort(c, add)}
+          onSelect={setSel}
+          onOpen={open}
+          full={full}
+          find={find}
+          onFind={() => seek.current?.select()}
+          handle={grid}
+          taken={taken}
+          {...(table
+            ? {
+                editable,
+                keyColumns: table.keyAt.map((c) => o.set.columns[c]!.name),
+                onEdit: (cells: { r: number; c: number }[], v: Cell) =>
+                  change((e) => {
+                    for (const x of cells) set(e, x.r, x.c, v)
+                  }),
+                choices: (_: number, c: number) => choicesOf(table.columns[c]!, enums, table.columns[c]!.nullable),
+                rowClass: (r: number) => (edits.deleted.has(at(r)) ? 'del' : ''),
+                cellClass: (r: number, c: number) => (edits.changed.get(at(r))?.[table.columns[c]?.name ?? ''] !== undefined ? 'chg' : '')
+              }
+            : {})}
+          sql={{ kind: ds.kind, ref: { name: tableOf(o.sql) ?? 'result', kind: 'table' }, key: [] }}
+          menu={(s) => [
+            {
+              label: editable(s.r, s.c) ? t('在編輯器中開啟值', 'Open in value editor') : t('檢視完整內容', 'View value'),
+              icon: 'view',
+              ...(editable(s.r, s.c) ? {} : { key: 'Enter' }),
+              run: () => open(s.r, s.c)
+            },
+            ...(table
+              ? [
+                  {
+                    label: t('設為 NULL', 'Set NULL'),
+                    key: 'Del',
+                    disabled: !editable(s.r, s.c),
+                    run: () =>
+                      change((e) => {
+                        for (let r = s.r0; r <= s.r1; r++) for (let c = s.c0; c <= s.c1; c++) if (editable(r, c)) set(e, r, c, null)
+                      })
+                  },
+                  {
+                    label: t('刪除／還原選取的列', 'Delete / restore selected rows'),
+                    icon: 'trash',
+                    disabled: !canEdit(s.r),
+                    run: () => del(s)
                   }
-                }
-              ]
-            : [])
-        ]}
-      />
+                ]
+              : []),
+            ...(isGeo(row(s.r)?.[s.c] ?? null)
+              ? [
+                  {
+                    label: t('在圖上檢視這一欄', 'Draw this column'),
+                    icon: 'graph',
+                    run: async () => {
+                      const n = Math.min(o.set.rowCount, 5000)
+                      await load(0, n)
+                      await geoDialog(
+                        o.set.columns[s.c]!.name,
+                        Array.from({ length: n }, (_, r) => ({ label: String(r + 1), value: rows.current.get(r)?.[s.c] ?? null }))
+                      )
+                    }
+                  }
+                ]
+              : [])
+          ]}
+        />
+        {side.on && (
+          <RowPanel
+            columns={o.set.columns}
+            at={sel}
+            row={sel ? row(sel.r) : undefined}
+            full={full}
+            editable={editable}
+            set={(r, c, v) => change((e) => set(e, r, c, v))}
+            go={(c) => sel && grid.current?.go(sel.r, c)}
+          />
+        )}
+      </div>
       <div class="status">
         <span>
           {nRows(o.set.rowCount)}
@@ -1151,14 +1411,41 @@ function ResultView({ o, ds, more }: { o: Extract<Out, { type: 'result' }>; ds: 
           )}{' '}
           · {o.ms} ms
         </span>
+        {table && (
+          <>
+            <Btn
+              icon="undo"
+              title={`${t('復原', 'Undo')} (${mod}Z)`}
+              disabled={!undo.current.length}
+              onClick={() => step(undo.current, redo.current)}
+            />
+            <Btn
+              icon="redo"
+              title={`${t('重做', 'Redo')} (${mac ? '⌘⇧Z' : 'Ctrl+Y'})`}
+              disabled={!redo.current.length}
+              onClick={() => step(redo.current, undo.current)}
+            />
+          </>
+        )}
+        {waiting > 0 && (
+          <Btn
+            icon="up"
+            kind="go"
+            label={t('送出 {0} 個變更', 'Submit {0}', waiting)}
+            title={`${mod}Enter`}
+            disabled={sending || !table || !more}
+            onClick={submit}
+          />
+        )}
         {canMore && (
           <button type="button" class="link" title={t('重新執行這個查詢', 'Runs this query again')} onClick={() => more(next)}>
-            {t(`載入到 ${next.toLocaleString()} 列`, `Load up to ${next.toLocaleString()} rows`)}
+            {t('載入到 {0} 列', 'Load up to {0} rows', num(next))}
           </button>
         )}
         <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis' }}>{summarize({ row, columns: o.set.columns }, sel)}</span>
         <FindBox text={find} set={setFind} hits={hits} at={sel} grid={grid} box={seek} />
         <FormatPick canUpdate={false} onExport={sel ? () => exportSelection(ds, tableOf(o.sql) ?? 'result', taken) : undefined} />
+        <PanelButton />
         <Btn
           icon="seq"
           title={t('畫成圖表', 'Draw a chart')}
@@ -1184,7 +1471,7 @@ function ResultView({ o, ds, more }: { o: Extract<Out, { type: 'result' }>; ds: 
           }
         />
       </div>
-    </>
+    </div>
   )
 }
 function PlanView({ nodes }: { nodes: PlanNode[] }) {

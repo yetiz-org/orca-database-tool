@@ -160,13 +160,15 @@ class ChConnection implements Connection {
 }
 function chError(text: string): DbError {
   const m = /Code: (\d+)\. DB::(?:Exception|NetException): ([\s\S]*)/.exec(text)
-  return new DbError(
-    (m?.[2] ?? text)
-      .replace(/\r?\n\d+ \w+\r?\n__exception__\s*$/, '')
-      .trim()
-      .slice(0, 4000) || 'The answer ended early',
-    { code: m?.[1] ?? '', pos: Number(/failed at position (\d+)/.exec(text)?.[1] ?? 0) }
-  )
+  const theirs = (m?.[2] ?? text)
+    .replace(/\r?\n\d+ \w+\r?\n__exception__\s*$/, '')
+    .trim()
+    .slice(0, 4000)
+  return new DbError(theirs || 'The answer ended early', {
+    code: m?.[1] ?? '',
+    pos: Number(/failed at position (\d+)/.exec(text)?.[1] ?? 0),
+    theirs
+  })
 }
 function cell(v: unknown, c: Column): Cell {
   if (v === null) return null

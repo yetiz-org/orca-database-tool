@@ -3,7 +3,7 @@ import { type Account, PRIVILEGES, canEditAccounts, createAccount, dropAccount, 
 import { DIALECTS, isMy } from '../shared/dialects.ts'
 import type { DataSource } from '../shared/types.ts'
 import { call } from './api.ts'
-import { t } from './i18n.ts'
+import { said, t } from './i18n.ts'
 import { Btn, Dlg, Icon, Spin, openDialog } from './kit.tsx'
 import { type Tab, failed, resolveDs, sources, useCell } from './store.ts'
 import { runSql } from './structure.tsx'
@@ -84,18 +84,14 @@ export function Accounts({ tab }: { tab: Extract<Tab, { kind: 'accounts' }> }) {
           disabled={!write || !cur}
           onClick={async () => {
             const x = await grantDialog(ds, tab.catalog, cur!)
-            if (x)
-              await run(
-                x.sql,
-                x.on ? t(`授權給 ${cur!.name}`, `Grant to ${cur!.name}`) : t(`收回 ${cur!.name} 的權限`, `Revoke from ${cur!.name}`)
-              )
+            if (x) await run(x.sql, x.on ? t('授權給 {0}', 'Grant to {0}', cur!.name) : t('收回 {0} 的權限', 'Revoke from {0}', cur!.name))
           }}
         />
         <Btn
           icon="trash"
           title={t('刪除使用者…', 'Drop user…')}
           disabled={!write || !cur}
-          onClick={() => run(dropAccount(ds.kind, cur!), t(`刪除 ${cur!.name}？`, `Drop ${cur!.name}?`), true)}
+          onClick={() => run(dropAccount(ds.kind, cur!), t('刪除 {0}？', 'Drop {0}?', cur!.name), true)}
         />
       </div>
       {error && (
@@ -168,194 +164,200 @@ export function Accounts({ tab }: { tab: Extract<Tab, { kind: 'accounts' }> }) {
   )
 }
 function newAccount(ds: DataSource): Promise<string[] | undefined> {
-  return openDialog((close) => {
-    const F = () => {
-      const [a, set] = useState({ name: '', host: '%', password: '', login: true }),
-        [error, setError] = useState('')
-      const ok = () => {
-        try {
-          close(createAccount(ds.kind, a))
-        } catch (e) {
-          setError((e as Error).message)
-        }
-      }
-      return (
-        <Dlg
-          title={t('新增使用者', 'New user')}
-          footer={
-            <>
-              <Btn kind="line" label={t('取消', 'Cancel')} onClick={() => close()} />
-              <Btn kind="go" label={t('下一步', 'Next')} disabled={!a.name || (a.login && !a.password)} onClick={ok} />
-            </>
-          }
-        >
-          <div class="form">
-            <label>{t('種類', 'Kind')}</label>
-            <select class="sel" value={a.login ? 'user' : 'role'} onChange={(e) => set({ ...a, login: e.currentTarget.value === 'user' })}>
-              <option value="user">{t('使用者（可登入）', 'User (can sign in)')}</option>
-              <option value="role">{t('角色', 'Role')}</option>
-            </select>
-            <label>{t('名稱', 'Name')}</label>
-            <input class="in" value={a.name} onInput={(e) => set({ ...a, name: e.currentTarget.value })} />
-            {isMy(ds.kind) && a.login && (
-              <>
-                <label>{t('可從哪裡連線', 'From host')}</label>
-                <input class="in mono" value={a.host} onInput={(e) => set({ ...a, host: e.currentTarget.value })} />
-              </>
-            )}
-            {a.login && (
-              <>
-                <label>{t('密碼', 'Password')}</label>
-                <input
-                  class="in"
-                  type="password"
-                  autocomplete="new-password"
-                  value={a.password}
-                  onInput={(e) => set({ ...a, password: e.currentTarget.value })}
-                />
-              </>
-            )}
-          </div>
-          {error && <div class="note bad-t">{error}</div>}
-        </Dlg>
-      )
+  return openDialog((close) => <NewAccount ds={ds} close={close} />)
+}
+function NewAccount({ ds, close }: { ds: DataSource; close: (sql?: string[]) => void }) {
+  const [a, set] = useState({ name: '', host: '%', password: '', login: true }),
+    [error, setError] = useState('')
+  const ok = () => {
+    try {
+      close(createAccount(ds.kind, a))
+    } catch (e) {
+      setError(said((e as Error).message))
     }
-    return <F />
-  })
+  }
+  return (
+    <Dlg
+      title={t('新增使用者', 'New user')}
+      footer={
+        <>
+          <Btn kind="line" label={t('取消', 'Cancel')} onClick={() => close()} />
+          <Btn kind="go" label={t('下一步', 'Next')} disabled={!a.name || (a.login && !a.password)} onClick={ok} />
+        </>
+      }
+    >
+      <div class="form">
+        <label>{t('種類', 'Kind')}</label>
+        <select class="sel" value={a.login ? 'user' : 'role'} onChange={(e) => set({ ...a, login: e.currentTarget.value === 'user' })}>
+          <option value="user">{t('使用者（可登入）', 'User (can sign in)')}</option>
+          <option value="role">{t('角色', 'Role')}</option>
+        </select>
+        <label>{t('名稱', 'Name')}</label>
+        <input class="in" value={a.name} onInput={(e) => set({ ...a, name: e.currentTarget.value })} />
+        {isMy(ds.kind) && a.login && (
+          <>
+            <label>{t('可從哪裡連線', 'From host')}</label>
+            <input class="in mono" value={a.host} onInput={(e) => set({ ...a, host: e.currentTarget.value })} />
+          </>
+        )}
+        {a.login && (
+          <>
+            <label>{t('密碼', 'Password')}</label>
+            <input
+              class="in"
+              type="password"
+              autocomplete="new-password"
+              value={a.password}
+              onInput={(e) => set({ ...a, password: e.currentTarget.value })}
+            />
+          </>
+        )}
+      </div>
+      {error && <div class="note bad-t">{error}</div>}
+    </Dlg>
+  )
 }
 function passwordFor(ds: DataSource, a: Account): Promise<string[] | undefined> {
-  return openDialog((close) => {
-    let p = ''
-    const ok = () => {
-      try {
-        if (p) close(setPassword(ds.kind, a, p))
-      } catch (e) {
-        failed(e)
-      }
+  return openDialog((close) => <NewPassword ds={ds} a={a} close={close} />)
+}
+function NewPassword({ ds, a, close }: { ds: DataSource; a: Account; close: (sql?: string[]) => void }) {
+  const [p, set] = useState('')
+  const ok = () => {
+    try {
+      if (p) close(setPassword(ds.kind, a, p))
+    } catch (e) {
+      failed(e)
     }
-    return (
-      <Dlg
-        title={`${t('變更密碼', 'Change password')} · ${a.name}`}
-        width={380}
-        footer={
-          <>
-            <Btn kind="line" label={t('取消', 'Cancel')} onClick={() => close()} />
-            <Btn kind="go" label={t('下一步', 'Next')} onClick={ok} />
-          </>
-        }
-      >
-        <div class="form">
-          <label>{t('新密碼', 'New password')}</label>
-          <input
-            class="in"
-            type="password"
-            autocomplete="new-password"
-            onInput={(e) => {
-              p = e.currentTarget.value
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.isComposing) ok()
-            }}
-          />
-        </div>
-      </Dlg>
-    )
-  })
+  }
+  return (
+    <Dlg
+      title={`${t('變更密碼', 'Change password')} · ${a.name}`}
+      width={380}
+      footer={
+        <>
+          <Btn kind="line" label={t('取消', 'Cancel')} onClick={() => close()} />
+          <Btn kind="go" label={t('下一步', 'Next')} onClick={ok} />
+        </>
+      }
+    >
+      <div class="form">
+        <label>{t('新密碼', 'New password')}</label>
+        <input
+          class="in"
+          type="password"
+          autocomplete="new-password"
+          value={p}
+          onInput={(e) => set(e.currentTarget.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.isComposing) ok()
+          }}
+        />
+      </div>
+    </Dlg>
+  )
 }
 function grantDialog(ds: DataSource, catalog: string | undefined, a: Account): Promise<{ sql: string[]; on: boolean } | undefined> {
-  return openDialog((close) => {
-    const F = () => {
-      const at = { ds: ds.id, ...(catalog ? { catalog } : {}) },
-        [schemas, setSchemas] = useState<string[]>([]),
-        [schema, setSchema] = useState(''),
-        [tables, setTables] = useState<string[]>([]),
-        [table, setTable] = useState(''),
-        [on, setOn] = useState(true),
-        [p, setP] = useState(new Set(['SELECT'])),
-        [plain, setPlain] = useState<boolean[] | undefined>([false])
-      useEffect(() => {
-        call('tree.schemas', at).then((l) => {
-          const d = DIALECTS[ds.kind],
-            v = l.filter((s) => !d.systemSchemas?.test(s.name))
-          setSchemas(v.map((s) => s.name))
-          setSchema((v.find((s) => s.current) ?? v.find((s) => s.name === d.defaultSchema) ?? v[0])?.name ?? '')
-        }, failed)
-      }, [])
-      useEffect(() => {
-        setTables([])
-        setTable('')
-        if (schema)
-          call('tree.objects', { ...at, schema }).then(
-            (l) => setTables(l.filter((x) => /^(table|view)$/.test(x.kind)).map((x) => x.name)),
-            failed
-          )
-      }, [schema])
-      useEffect(() => {
-        if (!schema || !isMy(ds.kind)) return
-        let live = true
-        setPlain(undefined)
-        call('accounts.plain', { ...at, account: a, schema, on }).then((v) => {
-          if (live) setPlain(v)
-        }, failed)
-        return () => {
-          live = false
-        }
-      }, [schema, on])
-      const sql =
-        schema && plain !== undefined
-          ? (table ? [false] : plain).flatMap((x) => grant(ds.kind, on, [...p], { schema, ...(table ? { table } : {}) }, a, tables, x))
-          : []
-      return (
-        <Dlg
-          title={`${t('權限', 'Permissions')} · ${a.name}`}
-          footer={
-            <>
-              <Btn kind="line" label={t('取消', 'Cancel')} onClick={() => close()} />
-              <Btn kind="go" label={t('下一步', 'Next')} disabled={!sql.length} onClick={() => close({ sql, on })} />
-            </>
-          }
-        >
-          <div class="form">
-            <label>{t('動作', 'Action')}</label>
-            <select class="sel" value={on ? 'g' : 'r'} onChange={(e) => setOn(e.currentTarget.value === 'g')}>
-              <option value="g">{t('授予', 'Grant')}</option>
-              <option value="r">{t('收回', 'Revoke')}</option>
-            </select>
-            <label>Schema</label>
-            <select class="sel" aria-label="Schema" value={schema} onChange={(e) => setSchema(e.currentTarget.value)}>
-              {schemas.map((s) => (
-                <option key={s}>{s}</option>
-              ))}
-            </select>
-            <label>{t('資料表', 'Table')}</label>
-            <select class="sel" aria-label={t('資料表', 'Table')} value={table} onChange={(e) => setTable(e.currentTarget.value)}>
-              <option value="">{t('（整個 schema）', '(whole schema)')}</option>
-              {tables.map((s) => (
-                <option key={s}>{s}</option>
-              ))}
-            </select>
-            <label>{t('權限', 'Permissions')}</label>
-            <div class="row" style={{ flexWrap: 'wrap', gap: 10 }}>
-              {PRIVILEGES(ds.kind).map((x) => (
-                <label class="chk" key={x}>
-                  <input
-                    type="checkbox"
-                    checked={p.has(x)}
-                    onChange={(e) => {
-                      const n = new Set(p)
-                      if (e.currentTarget.checked) n.add(x)
-                      else n.delete(x)
-                      setP(n)
-                    }}
-                  />
-                  {x}
-                </label>
-              ))}
-            </div>
-          </div>
-        </Dlg>
+  return openDialog((close) => <Privileges ds={ds} catalog={catalog} a={a} close={close} />)
+}
+function Privileges({
+  ds,
+  catalog,
+  a,
+  close
+}: {
+  ds: DataSource
+  catalog: string | undefined
+  a: Account
+  close: (v?: { sql: string[]; on: boolean }) => void
+}) {
+  const at = { ds: ds.id, ...(catalog ? { catalog } : {}) },
+    [schemas, setSchemas] = useState<string[]>([]),
+    [schema, setSchema] = useState(''),
+    [tables, setTables] = useState<string[]>([]),
+    [table, setTable] = useState(''),
+    [on, setOn] = useState(true),
+    [p, setP] = useState(new Set(['SELECT'])),
+    [plain, setPlain] = useState<boolean[] | undefined>([false])
+  useEffect(() => {
+    call('tree.schemas', at).then((l) => {
+      const d = DIALECTS[ds.kind],
+        v = l.filter((s) => !d.systemSchemas?.test(s.name))
+      setSchemas(v.map((s) => s.name))
+      setSchema((v.find((s) => s.current) ?? v.find((s) => s.name === d.defaultSchema) ?? v[0])?.name ?? '')
+    }, failed)
+  }, [])
+  useEffect(() => {
+    setTables([])
+    setTable('')
+    if (schema)
+      call('tree.objects', { ...at, schema }).then(
+        (l) => setTables(l.filter((x) => /^(table|view)$/.test(x.kind)).map((x) => x.name)),
+        failed
       )
+  }, [schema])
+  useEffect(() => {
+    if (!schema || !isMy(ds.kind)) return
+    let live = true
+    setPlain(undefined)
+    call('accounts.plain', { ...at, account: a, schema, on }).then((v) => {
+      if (live) setPlain(v)
+    }, failed)
+    return () => {
+      live = false
     }
-    return <F />
-  })
+  }, [schema, on])
+  const sql =
+    schema && plain !== undefined
+      ? (table ? [false] : plain).flatMap((x) => grant(ds.kind, on, [...p], { schema, ...(table ? { table } : {}) }, a, tables, x))
+      : []
+  return (
+    <Dlg
+      title={`${t('權限', 'Permissions')} · ${a.name}`}
+      footer={
+        <>
+          <Btn kind="line" label={t('取消', 'Cancel')} onClick={() => close()} />
+          <Btn kind="go" label={t('下一步', 'Next')} disabled={!sql.length} onClick={() => close({ sql, on })} />
+        </>
+      }
+    >
+      <div class="form">
+        <label>{t('動作', 'Action')}</label>
+        <select class="sel" value={on ? 'g' : 'r'} onChange={(e) => setOn(e.currentTarget.value === 'g')}>
+          <option value="g">{t('授予', 'Grant')}</option>
+          <option value="r">{t('收回', 'Revoke')}</option>
+        </select>
+        <label>Schema</label>
+        <select class="sel" aria-label="Schema" value={schema} onChange={(e) => setSchema(e.currentTarget.value)}>
+          {schemas.map((s) => (
+            <option key={s}>{s}</option>
+          ))}
+        </select>
+        <label>{t('資料表', 'Table')}</label>
+        <select class="sel" aria-label={t('資料表', 'Table')} value={table} onChange={(e) => setTable(e.currentTarget.value)}>
+          <option value="">{t('（整個 schema）', '(whole schema)')}</option>
+          {tables.map((s) => (
+            <option key={s}>{s}</option>
+          ))}
+        </select>
+        <label>{t('權限', 'Permissions')}</label>
+        <div class="row" style={{ flexWrap: 'wrap', gap: 10 }}>
+          {PRIVILEGES(ds.kind).map((x) => (
+            <label class="chk" key={x}>
+              <input
+                type="checkbox"
+                checked={p.has(x)}
+                onChange={(e) => {
+                  const n = new Set(p)
+                  if (e.currentTarget.checked) n.add(x)
+                  else n.delete(x)
+                  setP(n)
+                }}
+              />
+              {x}
+            </label>
+          ))}
+        </div>
+      </div>
+    </Dlg>
+  )
 }

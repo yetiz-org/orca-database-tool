@@ -92,14 +92,30 @@ export class DbError extends Error {
   pos?: number
   /** Changes that stayed, when a batch without a transaction stops halfway. */
   saved?: number
-  constructor(message: string, o: { code?: string; pos?: number; saved?: number } = {}) {
+  /** The part of the message that the database itself said: it is never translated. */
+  theirs?: string
+  constructor(message: string, o: { code?: string; pos?: number; saved?: number; theirs?: string | undefined } = {}) {
     super(message)
     this.name = 'DbError'
     if (o.code) this.code = o.code
     if (o.pos) this.pos = o.pos
     if (o.saved !== undefined) this.saved = o.saved
+    if (o.theirs) this.theirs = o.theirs
   }
 }
+/** What the database said in an error that a driver caught; `text` is how it is shown. One of our own stays ours. */
+export const quoted = (e: any, text: string = e.message): { theirs?: string | undefined } => ({
+  theirs: e instanceof DbError ? e.theirs : text
+})
+/**
+ * What the database said in any error: one of ours knows, and those of a commit or a sign-in come as the library made them.
+ * They show by what only an answer of the server has: of PostgreSQL, MySQL, Oracle, SQL Server, SQLite, MongoDB, Cassandra.
+ */
+export const theirsOf = (e: any): string | undefined =>
+  e instanceof DbError
+    ? e.theirs
+    : (e?.sqlMessage ??
+      (e?.severity || e?.errorNum || e?.number || e?.errcode || /^(Mongo|ResponseError)/.test(e?.name) ? e.message : undefined))
 
 /** Runs a query and returns rows as objects with lower-case keys. */
 export async function query(c: Connection, sql: string, params: Cell[] = []): Promise<Record<string, any>[]> {

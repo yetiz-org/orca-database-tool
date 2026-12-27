@@ -18,7 +18,8 @@ import {
   planTree,
   query,
   tryQuery,
-  unhex
+  unhex,
+  quoted
 } from './base.ts'
 
 const db = oracledb as any
@@ -181,7 +182,9 @@ class OraConnection implements Connection {
       }
     } catch (e: any) {
       if (/NJS-(500|501|503)|DPI-1010|ORA-(03113|03114|01012)/.test(e.message)) this.open = false
-      throw new DbError(String(e.message).replace(/\nHelp: .*$/s, ''), {
+      const text = String(e.message).replace(/\nHelp: .*$/s, '')
+      throw new DbError(text, {
+        ...quoted(e, text),
         code: e.code ?? '',
         pos: typeof e.offset === 'number' && e.offset > 0 ? e.offset + 1 : 0
       })
@@ -202,8 +205,12 @@ class OraConnection implements Connection {
     return this.tx
   }
   async commit(): Promise<void> {
-    await this.conn.commit()
-    this.tx = false
+    try {
+      await this.conn.commit()
+    } finally {
+      // One that is refused, by a deferred constraint, is rolled back.
+      this.tx = false
+    }
   }
   async rollback(): Promise<void> {
     await this.conn.rollback()

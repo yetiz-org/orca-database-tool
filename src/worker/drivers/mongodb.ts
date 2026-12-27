@@ -26,7 +26,8 @@ import {
   type Sink,
   exactNumber,
   hex,
-  planFromJson
+  planFromJson,
+  theirsOf
 } from './base.ts'
 
 const { EJSON } = BSON
@@ -600,7 +601,7 @@ export const mongodb: Driver = {
       try {
         await into.insertMany(part)
       } catch (e: any) {
-        throw new DbError(e.message, { code: String(e.code ?? ''), saved: n + (e.insertedCount ?? 0) })
+        throw new DbError(e.message, { code: String(e.code ?? ''), saved: n + (e.insertedCount ?? 0), theirs: theirsOf(e) })
       }
       step((n += part.length))
       part = []
@@ -650,7 +651,7 @@ export const mongodb: Driver = {
       try {
         await coll.insertMany(docs, { ordered: true })
       } catch (e: any) {
-        throw new DbError(e.message, { code: String(e.code ?? ''), saved: e.insertedCount ?? 0 })
+        throw new DbError(e.message, { code: String(e.code ?? ''), saved: e.insertedCount ?? 0, theirs: theirsOf(e) })
       }
       return plan.map((p) => p.text)
     }
@@ -660,7 +661,7 @@ export const mongodb: Driver = {
         try {
           n = await p.run()
         } catch (e: any) {
-          throw new DbError(e.message, { code: String(e.code ?? ''), saved: out.length })
+          throw new DbError(e.message, { code: String(e.code ?? ''), saved: out.length, theirs: theirsOf(e) })
         }
         if (n !== 1) throw new DbError(`This change matched no document: ${p.text}`, { saved: out.length })
       }

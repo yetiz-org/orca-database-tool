@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { type Dot, type Sum, dots, ticks } from '../shared/chart.ts'
 import type { Cell, Column } from '../shared/types.ts'
 import { host } from './api.ts'
-import { t } from './i18n.ts'
+import { num, t, tag } from './i18n.ts'
 import { Btn, Dlg, openDialog } from './kit.tsx'
 import { failed, toast } from './store.ts'
 
@@ -13,11 +13,10 @@ const BARS = 60,
   R = 16,
   TOP = 22,
   B = 46
-const say = (n: number) =>
-    Math.abs(n) >= 1e15 || (n !== 0 && Math.abs(n) < 1e-4) ? n.toExponential(3) : Number(n.toFixed(6)).toLocaleString(),
+const say = (n: number) => (Math.abs(n) >= 1e15 || (n !== 0 && Math.abs(n) < 1e-4) ? n.toExponential(3) : num(Number(n.toFixed(6)))),
   short = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s)
 const axis = (n: number, big: boolean) =>
-  big ? Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 2 }).format(n) : say(n)
+  big ? Intl.NumberFormat(tag(), { notation: 'compact', maximumFractionDigits: 2 }).format(n) : say(n)
 
 /** One column of a result against another. The rows themselves stay in the grid behind. */
 export function chartDialog(columns: Column[], rows: Cell[][], cut: boolean): Promise<unknown> {
@@ -70,10 +69,10 @@ function Chart({ columns, rows, cut, close }: { columns: Column[]; rows: Cell[][
         <>
           <span class="sp dim">
             {kind === 'bar' && all.length > BARS
-              ? t(`只畫前 ${BARS} 項，共 ${all.length.toLocaleString()} 項`, `First ${BARS} of ${all.length.toLocaleString()}`)
+              ? t('只畫前 {0} 項，共 {1} 項', 'First {0} of {1}', BARS, num(all.length))
               : cut
                 ? t('只包含已取得的資料列', 'Only the rows that were read')
-                : `${all.length.toLocaleString()} ${t('個點', 'points')}`}{' '}
+                : t('{0} 個點', '{0} points', num(all.length))}{' '}
             · {t('依結果的順序排列', 'in the order of the result')}
           </span>
           {host.files && <Btn kind="line" icon="save" label={t('存成 SVG…', 'Save as SVG…')} disabled={!list.length} onClick={save} />}
@@ -119,7 +118,7 @@ function Chart({ columns, rows, cut, close }: { columns: Column[]; rows: Cell[][
           setOn={setOn}
           title={
             how === 'count'
-              ? t(`各 ${columns[x]!.name} 的列數`, `Rows by ${columns[x]!.name}`)
+              ? t('各 {0} 的列數', 'Rows by {0}', columns[x]!.name)
               : `${columns[y]!.name}${how === 'sum' ? t('（加總）', ' (sum)') : how === 'avg' ? t('（平均）', ' (average)') : ''} · ${columns[x]!.name}`
           }
         />

@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { DIALECTS, byNetwork, ping } from '../shared/dialects.ts'
 import { classify, splitStatements } from '../shared/split.ts'
 import { MASK, type DataSource, type Secrets, type TxMode } from '../shared/types.ts'
-import { DbError, type ConnectConfig, type Connection, type Driver, within } from './drivers/base.ts'
+import { DbError, type ConnectConfig, type Connection, type Driver, within, theirsOf } from './drivers/base.ts'
 import { loadDriver } from './drivers/index.ts'
 import { quiet } from './transfer.ts'
 import { type Far, type HostKeys, type Leg, type Tunnel, carried, expand, openFar, openTunnel } from './tunnel.ts'
@@ -161,7 +161,7 @@ async function prepared(source: DataSource, conn: Connection): Promise<Connectio
     return conn
   } catch (e: any) {
     await conn.close().catch(() => {})
-    throw new DbError(`Startup SQL: ${e.message}`, e.code ? { code: e.code } : {})
+    throw new DbError(`Startup SQL: ${e.message}`, { code: e.code, theirs: theirsOf(e) })
   }
 }
 /** One tunnel per data source and target, and one helper per machine for its files, closed when the last connection is. */
@@ -231,15 +231,22 @@ class Session {
   private stopping = 0
   pending = 0
   lastUsed = Date.now()
-  mode: TxMode = 'auto'
+  mode: TxMode
   isolation: string | undefined
   inTx = false
   constructor(
     readonly source: DataSource,
     readonly catalog: string | undefined,
     private readonly open: () => Promise<Opened>,
-    private readonly changed: () => void
-  ) {}
+    private readonly changed: () => void,
+    /** What it begins with. */ private readonly usual: TxMode
+  ) {
+    this.mode = usual
+  }
+  /** Whether nobody chose another way to commit. */
+  get asUsual(): boolean {
+    return this.mode === this.usual
+  }
 
   get connected(): boolean {
     return !!this.opened?.conn.open
@@ -381,10 +388,15 @@ class Session {
   finish(how: 'commit' | 'rollback'): Promise<void> {
     return this.use(async (conn) => {
       if (!this.inTx) return
+      let open = false
       try {
         await conn[how]!()
+      } catch (e) {
+        // SQLite keeps a transaction open whose commit it refuses, and with it the lock on the file, until it is rolled back.
+        open = !!conn.inTx?.()
+        throw e
       } finally {
-        this.inTx = false
+        this.inTx = open
         this.changed()
       }
     })
@@ -452,7 +464,7 @@ export class Sessions {
         await within(this.ending.get(ds) ?? Promise.resolve(), 3000)
         return this.open(source, catalog)
       }
-      this.map.set(key, (s = new Session(source, catalog, open, this.changed)))
+      this.map.set(key, (s = new Session(source, catalog, open, this.changed, firstMode(source, purpose))))
     }
     return s
   }
@@ -475,7 +487,7 @@ export class Sessions {
   private sweep(): void {
     for (const [k, s] of this.map) {
       const idle = s.source.session?.idle ?? IDLE
-      if (idle && !s.inTx && !s.pending && Date.now() - s.lastUsed > idle * 60_000 && s.mode === 'auto') {
+      if (idle && !s.inTx && !s.pending && Date.now() - s.lastUsed > idle * 60_000 && s.asUsual) {
         this.map.delete(k)
         void s.close()
       }
@@ -511,4 +523,7 @@ export class Sessions {
 export function guard(source: DataSource, sql: string): void {
   if (source.readOnly && !classify(sql, source.kind).read) throw new DbError('This data source is read-only', { code: 'READ_ONLY' })
 }
+/** In a console of a connection that needs care, nothing is final until it is committed. One session for all has the edits of tables in it, too, which nobody would think of. */
+export const firstMode = (s: DataSource, purpose: string): TxMode =>
+  s.careful && purpose.startsWith('c:') && !s.session?.shared && hasTx(s) ? 'manual' : 'auto'
 export const hasTx = (s: DataSource): boolean => DIALECTS[s.kind].transactions

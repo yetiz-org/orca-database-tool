@@ -2,10 +2,10 @@ import { useEffect, useState } from 'preact/hooks'
 import { DIALECTS, isCql } from '../shared/dialects.ts'
 import { type TableEdit, alterTable, createTable } from '../shared/sqlgen.ts'
 import type { ColumnInfo, DataSource, ForeignKeyInfo, IndexInfo, TableInfo } from '../shared/types.ts'
-import { call, copyText, follow, uuid } from './api.ts'
+import { ApiError, call, copyText, follow, uuid } from './api.ts'
 import { SqlEditor } from './editor.tsx'
-import { t, said } from './i18n.ts'
-import { Btn, Dlg, Icon, Spin, confirmBox, openDialog } from './kit.tsx'
+import { said, t } from './i18n.ts'
+import { Btn, Dlg, Icon, Spin, byName, confirmBox, openDialog } from './kit.tsx'
 import { type Tab, failed, openConsole, openData, renamed, resolveDs, sources, toast, useCell, useReader } from './store.ts'
 
 /** Runs statements one by one on a connection of their own, after showing them. */
@@ -20,12 +20,13 @@ export async function runSql(
     return false
   }
   if (
-    !o.quiet &&
+    // Seen already, but not confirmed by name.
+    (!o.quiet || (o.danger && ds.careful)) &&
     !(await confirmBox({
       title: o.title,
       sql: statements.join(';\n') + ';',
       ok: o.ok ?? t('執行', 'Run'),
-      ...(o.danger ? { danger: true } : {})
+      ...(o.danger ? { danger: true, ...byName(ds) } : {})
     }))
   )
     return false
@@ -33,8 +34,23 @@ export async function runSql(
     at = { ds: ds.id, session, ...(catalog ? { catalog } : {}) }
   // These undo DDL too, so either all of it happens or none.
   const whole = statements.length > 1 && ['postgres', 'greenplum', 'sqlserver', 'sqlite'].includes(ds.kind)
+  /** Where all share one session, it is the one the consoles work in: it is left as it was, and what is open there is not for this to end. */
+  let was: Awaited<ReturnType<typeof state>> | undefined
+  const state = () => call('session.state', at)
   try {
-    if (whole) await call('tx.mode', { ...at, mode: 'manual' })
+    if (ds.session?.shared) {
+      const now = await state()
+      if (now.inTx)
+        throw new Error(
+          t(
+            '這個連線的所有主控台共用同一個工作階段，而且有未提交的交易。請先提交或回復。',
+            'All consoles of this connection share one session, and a transaction is open in it. Commit or roll back first.'
+          )
+        )
+      was = now
+    }
+    // Said in either case: some connections begin with manual commits, and nobody would commit this one.
+    await call('tx.mode', { ...at, mode: whole ? 'manual' : 'auto' })
     const s = await follow(
       await call('exec.start', {
         ...at,
@@ -48,8 +64,8 @@ export async function runSql(
     if (whole) await call('tx.finish', { ...at, how: s.error || bad ? 'rollback' : 'commit' })
     if (s.error || bad) {
       failed(
-        new Error(
-          `${s.error ?? bad!.error}\n${whole ? t('已全部回復，沒有任何變更。', 'Everything was rolled back; nothing changed.') : done > 0 ? t(`前 ${done} 個敘述已執行。`, `The first ${done} statement(s) were already run.`) : ''}`.trim()
+        new ApiError(
+          `${s.error ?? bad!.error}\n${whole ? t('已全部回復，沒有任何變更。', 'Everything was rolled back; nothing changed.') : done > 0 ? t('前 {0} 個敘述已執行。', 'The first {0} statement(s) were already run.', done) : ''}`.trim()
         )
       )
       return !whole && done > 0
@@ -60,6 +76,11 @@ export async function runSql(
     failed(e)
     return false
   } finally {
+    if (was) {
+      const now = await state().catch(() => undefined)
+      if (whole && now?.inTx) await call('tx.finish', { ...at, how: 'rollback' }).catch(failed)
+      await call('tx.mode', { ...at, mode: was.mode, ...(was.isolation ? { isolation: was.isolation } : {}) }).catch(failed)
+    }
     void call('session.close', { session }).catch(() => {})
   }
 }
@@ -360,7 +381,11 @@ function TableForm({
     autos = ds.kind !== 'clickhouse' && !cql
   const go = async () => {
     setBusy(true)
-    const ok = await runSql(ds, catalog, sql, { title: '', quiet: true })
+    const ok = await runSql(ds, catalog, sql, {
+      title: old ? t('修改資料表 {0}', 'Modify table {0}', old.name) : t('新增資料表', 'New table'),
+      quiet: true,
+      danger: sql.some((x) => /\bDROP\b/i.test(x))
+    })
     // Where some statements were run before one failed, the new name may not be among them.
     const ref = { ...(catalog ? { catalog } : {}), ...(from.schema ? { schema: from.schema } : {}), name, kind: 'table' as const },
       kept = ok && old && name !== old.name && !(await call('tree.table', { ds: ds.id, ref }).catch(() => null))
@@ -369,11 +394,11 @@ function TableForm({
   }
   return (
     <Dlg
-      title={old ? `${t('修改資料表', 'Modify table')} ${old.name}` : t('新增資料表', 'New table')}
+      title={old ? t('修改資料表 {0}', 'Modify table {0}', old.name) : t('新增資料表', 'New table')}
       width={860}
       footer={
         <>
-          <span class={`sp ${error ? 'bad-t' : 'dim'}`}>{error || t(`${sql.length} 個敘述`, `${sql.length} statement(s)`)}</span>
+          <span class={`sp ${error ? 'bad-t' : 'dim'}`}>{error || t('{0} 個敘述', '{0} statement(s)', sql.length)}</span>
           <Btn kind="line" label={t('取消', 'Cancel')} onClick={() => close()} />
           <Btn
             kind="line"

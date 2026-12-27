@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads'
 import type { Column } from '../../shared/types.ts'
-import type { RunInfo, RunOptions } from './base.ts'
+import { type RunInfo, type RunOptions, theirsOf } from './base.ts'
 import { LiteCore } from './sqlite-core.ts'
 
 export type ToLite =
@@ -21,7 +21,7 @@ export type ToLite =
 export type FromLite =
   | { ready: true }
   | { done: RunInfo; tx?: boolean }
-  | { error: { message: string; code?: string; pos?: number }; tx?: boolean }
+  | { error: { message: string; code?: string; pos?: number; theirs?: string }; tx?: boolean }
   | { columns: Column[] }
   | { rows: unknown[][] }
 
@@ -40,7 +40,15 @@ const tx = (): { tx?: boolean } => {
   return v === undefined ? {} : { tx: v }
 }
 const fail = (e: any) =>
-  say({ error: { message: e.message, ...(e.code ? { code: String(e.code) } : {}), ...(e.pos ? { pos: e.pos } : {}) }, ...tx() })
+  say({
+    error: {
+      message: e.message,
+      ...(e.code ? { code: String(e.code) } : {}),
+      ...(e.pos ? { pos: e.pos } : {}),
+      ...(theirsOf(e) ? { theirs: theirsOf(e)! } : {})
+    },
+    ...tx()
+  })
 let db: LiteCore | undefined,
   stop = false,
   more: ((v: boolean) => void) | undefined,

@@ -167,7 +167,7 @@ export function Exit() {
         {by === null
           ? t('選擇主機…', 'Pick a machine…')
           : by
-            ? t(`經由 ${machine ?? name}`, `Via ${machine ?? name}`)
+            ? t('經由 {0}', 'Via {0}', machine ?? name)
             : t('從這台電腦連線', 'From this computer')}
       </span>
     </button>
@@ -187,8 +187,9 @@ export function RouteNote() {
       <span>
         {machine
           ? t(
-              `這個工作區在 ${machine}，但找不到可以連過去的 SSH 主機。`,
-              `This workspace is on ${machine}, but no SSH host was found that leads there.`
+              '這個工作區在 {0}，但找不到可以連過去的 SSH 主機。',
+              'This workspace is on {0}, but no SSH host was found that leads there.',
+              machine
             )
           : t('這個工作區在另一台主機，但 Orca 沒有說是哪一台。', 'This workspace is on another machine, but Orca does not say which one.')}
         {why?.map((x) => (

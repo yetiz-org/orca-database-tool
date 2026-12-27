@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { Project } from '../shared/types.ts'
 import { type RpcReply, type RpcRequest, splitParts } from '../shared/rpc.ts'
+import { theirsOf } from './drivers/base.ts'
 import { machineOf } from './machine.ts'
 import { type Host, Service } from './service.ts'
 
@@ -183,7 +184,8 @@ export function createRpc(s: Service, ready: Promise<void>, log: (m: string) => 
         error: {
           message: e.message || String(e.code ?? 'Unknown error'),
           ...(e.code ? { code: String(e.code) } : {}),
-          ...(e.pos ? { pos: e.pos } : {})
+          ...(e.pos ? { pos: e.pos } : {}),
+          ...(theirsOf(e) ? { theirs: theirsOf(e) } : {})
         }
       }
     }

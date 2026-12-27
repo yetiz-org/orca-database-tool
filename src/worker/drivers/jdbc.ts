@@ -17,7 +17,8 @@ import {
   type RunOptions,
   type Sink,
   TableSet,
-  exactNumber
+  exactNumber,
+  quoted
 } from './base.ts'
 
 function cacheDir(): string {
@@ -158,7 +159,11 @@ class JdbcConnection implements Connection {
         if (failed) throw failed
         return m.done
       }
-      if (m.error) throw new DbError(m.error.message, { code: m.error.code ?? '' })
+      if (m.error)
+        throw new DbError(m.error.message, {
+          code: m.error.code ?? '',
+          ...(/From another machine only/.test(m.error.message) ? {} : quoted(m.error))
+        })
       try {
         if (m.cols) {
           columns = (m.cols as [string, string, number][]).map(([name, type, t]) => ({ name, type, kind: kindOf(t) }))

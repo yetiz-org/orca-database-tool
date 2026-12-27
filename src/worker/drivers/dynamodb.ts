@@ -9,7 +9,7 @@ import {
 import type { Cell, Column, ColumnInfo, TableInfo } from '../../shared/types.ts'
 import { dynamoJson, isHex, qualify, quoteId } from '../../shared/dialects.ts'
 import { awsKeys } from './aws.ts'
-import { DbError, type Connection, type Driver, type RunInfo, type RunOptions, type Sink, exactNumber, hex, unhex } from './base.ts'
+import { DbError, type Connection, type Driver, type RunInfo, type RunOptions, type Sink, exactNumber, hex, unhex, quoted } from './base.ts'
 
 type Attr = AttributeValue
 /** As JSON. What JSON has no form for says so itself, so that an edited value goes back as what it was. */
@@ -127,7 +127,7 @@ class DynamoConnection implements Connection {
         NextToken = r.NextToken
       } while (NextToken && items.length < end)
     } catch (e: any) {
-      throw new DbError(e.name === 'AbortError' ? 'Cancelled' : e.message, { code: e.name })
+      throw new DbError(e.name === 'AbortError' ? 'Cancelled' : e.message, { code: e.name, ...(e.name === 'AbortError' ? {} : quoted(e)) })
     } finally {
       this.abort = undefined
     }

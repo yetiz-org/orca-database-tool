@@ -99,3 +99,42 @@ test('from another machine a driver reaches the server there, and none from here
     trap.close()
   }
 })
+test('after a commit that is refused, what runs next is committed again', async () => {
+  const h = await start(),
+    source = {
+      id: 'dc',
+      name: 'dc',
+      kind: 'jdbc' as const,
+      jdbc: { preset: 'derby', url: `jdbc:derby:${join(dir, 'refused')};create=true` }
+    }
+  await h.m['ds.save']({ source })
+  const run = async (sql: string, session = 's') => {
+      const s = await h.wait(await h.m['exec.start']({ ds: 'dc', session, maxRows: 9, statements: [{ text: sql }] })),
+        x = s.statements[0]
+      if (s.error || !x || x.error) throw new Error(s.error ?? x?.error ?? 'nothing ran')
+      return x
+    },
+    state = () => h.m['session.state']({ ds: 'dc', session: 's' }),
+    count = async () => {
+      const x = await run('select count(*) from t', 'other')
+      return String((await h.m['result.page']({ id: x.result!.id, offset: 0, limit: 1 })).rows[0]![0])
+    }
+  try {
+    await run('create table p(id int primary key)')
+    await run('create table t(p int constraint f references p deferrable initially deferred)')
+    await h.m['tx.mode']({ ds: 'dc', session: 's', mode: 'manual' })
+    await run('insert into t values (7)')
+    await assert.rejects(h.m['tx.finish']({ ds: 'dc', session: 's', how: 'commit' }), /constraint/i)
+    assert.equal((await state()).inTx, false)
+    await h.m['tx.mode']({ ds: 'dc', session: 's', mode: 'auto' })
+    await run('insert into p values (1)')
+    await run('insert into t values (1)')
+    // Seen from a connection of its own, after the one that wrote it is closed.
+    await h.m['session.close']({ session: 's' })
+    await h.m['session.close']({ session: 'other' })
+    await new Promise((ok) => setTimeout(ok, 2500))
+    assert.equal(await count(), '1')
+  } finally {
+    await h.service.stop()
+  }
+})

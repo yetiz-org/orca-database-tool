@@ -69,7 +69,7 @@ function Place({ close }: { close: () => void }) {
     >
       <p>
         {now
-          ? t(`目前存在 ${now.dir}`, `Now kept in ${now.dir}`)
+          ? t('目前存在 {0}', 'Now kept in {0}', now.dir)
           : t('目前只存在這台電腦的 Orca 裡。', 'Now kept only in Orca on this computer.')}
       </p>
       <p class="dim">
@@ -101,14 +101,10 @@ function Place({ close }: { close: () => void }) {
             (!look.dir
               ? t('沒有這個資料夾。', 'There is no such folder.')
               : look.has
-                ? t(
-                    `${look.dir} 已有 ${look.has} 個連線${look.adds ? `，這台電腦的 ${look.adds} 個會加進去` : ''}。`,
-                    `${look.dir} has ${look.has} connection(s)${look.adds ? `; ${look.adds} of this computer will be added` : ''}.`
-                  )
-                : t(
-                    `會存到 ${look.dir}，放進這台電腦的 ${look.adds} 個連線。`,
-                    `They go to ${look.dir}: ${look.adds} connection(s) of this computer.`
-                  ))}
+                ? t('{0} 已有 {1} 個連線', '{0} has {1} connection(s)', look.dir, look.has) +
+                  (look.adds ? t('，這台電腦的 {0} 個會加進去', '; {0} of this computer will be added', look.adds) : '') +
+                  t('。', '.')
+                : t('會存到 {0}，放進這台電腦的 {1} 個連線。', 'They go to {0}: {1} connection(s) of this computer.', look.dir, look.adds))}
         </div>
       )}
       {error && <div class="note bad-t">{error}</div>}
@@ -122,20 +118,21 @@ function Place({ close }: { close: () => void }) {
   )
 }
 
-const FIELDS: Record<string, [string, string]> = {
-  name: ['名稱', 'Name'],
-  host: ['主機', 'Host'],
-  port: ['連接埠', 'Port'],
-  user: ['使用者', 'User'],
-  database: ['資料庫', 'Database'],
-  databases: ['顯示的資料庫', 'Databases listed'],
-  file: ['檔案', 'File'],
-  folder: ['群組', 'Group'],
-  folderColor: ['群組顏色', 'Group color'],
-  direct: ['一律從這台電腦連線', 'Always from this computer'],
-  color: ['顏色', 'Color'],
-  projects: ['專案', 'Projects'],
-  readOnly: ['唯讀', 'Read-only']
+const FIELDS: Record<string, () => string> = {
+  name: () => t('名稱', 'Name'),
+  host: () => t('主機', 'Host'),
+  port: () => t('連接埠', 'Port'),
+  user: () => t('使用者', 'User'),
+  database: () => t('資料庫', 'Database'),
+  databases: () => t('顯示的資料庫', 'Databases listed'),
+  file: () => t('檔案', 'File'),
+  folder: () => t('群組', 'Group'),
+  folderColor: () => t('群組顏色', 'Group color'),
+  direct: () => t('一律從這台電腦連線', 'Always from this computer'),
+  color: () => t('顏色', 'Color'),
+  projects: () => t('專案', 'Projects'),
+  readOnly: () => t('唯讀', 'Read-only'),
+  careful: () => t('正式環境', 'Needs care')
 }
 const plain = (json: string): string => (json ? [JSON.parse(json) as unknown].flat().map(String).join(', ') : '') || '—'
 /** Files a sync program left beside a connection, and those that cannot be read. */
@@ -155,7 +152,7 @@ function Odd({ close }: { close: () => void }) {
       !use &&
       !o.differs &&
       !(await confirmBox({
-        title: t(`移除 ${o.name}？`, `Remove ${o.name}?`),
+        title: t('移除 {0}？', 'Remove {0}?', o.name),
         text: t('這是它唯一的一份設定。', 'This is the only copy of its settings.'),
         ok: t('移除', 'Remove'),
         danger: true
@@ -186,8 +183,9 @@ function Odd({ close }: { close: () => void }) {
             {o.reason ? (
               <div class="note bad-t">
                 {t(
-                  `讀不到這個檔案的內容，連線維持上次的設定：${said(o.reason)}`,
-                  `This file cannot be read, so its connection stays as it was: ${o.reason}`
+                  '讀不到這個檔案的內容，連線維持上次的設定：{0}',
+                  'This file cannot be read, so its connection stays as it was: {0}',
+                  said(o.reason)
                 )}
               </div>
             ) : (
@@ -204,7 +202,7 @@ function Odd({ close }: { close: () => void }) {
                     <tbody>
                       {o.differs.map(([k, a, b]) => (
                         <tr key={k}>
-                          <td>{FIELDS[k] ? t(...FIELDS[k]) : k}</td>
+                          <td>{FIELDS[k]?.() ?? k}</td>
                           <td>{plain(a)}</td>
                           <td>{plain(b)}</td>
                         </tr>
@@ -269,7 +267,7 @@ export function FolderNotes() {
       ) : (
         at.odd > 0 && (
           <div class="note ask" role="status">
-            <span>{t(`有 ${at.odd} 個連線檔需要處理`, `${at.odd} connection file(s) need a look`)}</span>
+            <span>{t('有 {0} 個連線檔需要處理', '{0} connection file(s) need a look', at.odd)}</span>
             <Btn kind="line" label={t('檢視…', 'Show…')} onClick={() => oddDialog()} />
           </div>
         )
@@ -278,8 +276,11 @@ export function FolderNotes() {
         <div class="note ask" role="status">
           <span>
             {t(
-              `另一台電腦的專案「${name}」有 ${count} 個連線。它和這裡的「${here.name}」是同一個專案嗎？`,
-              `The project “${name}” of another computer has ${count} connection(s). Is it the same as “${here.name}” here?`
+              '另一台電腦的專案「{0}」有 {1} 個連線。它和這裡的「{2}」是同一個專案嗎？',
+              'The project “{0}” of another computer has {1} connection(s). Is it the same as “{2}” here?',
+              name,
+              count,
+              here.name
             )}
           </span>
           <Btn kind="line" label={t('是', 'Yes')} onClick={() => void answer(true)} />

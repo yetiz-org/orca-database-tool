@@ -2,7 +2,7 @@ import { useMemo, useState } from 'preact/hooks'
 import { type RowPair, diffRows, pairColumns } from '../shared/rowdiff.ts'
 import type { Cell, Column } from '../shared/types.ts'
 import { Grid } from './grid.tsx'
-import { t } from './i18n.ts'
+import { num, t } from './i18n.ts'
 import { Btn, Dlg, openDialog } from './kit.tsx'
 
 export interface Side {
@@ -40,9 +40,7 @@ function Results({ a, b, close }: { a: Side; b: Side; close: () => void }) {
     [key]
   )
   const word = (p: RowPair) =>
-      p.status === 'changed'
-        ? t('不同', 'Changed')
-        : t(`只在「${(p.status === 'only-a' ? a : b).title}」`, `Only in ${(p.status === 'only-a' ? a : b).title}`),
+      p.status === 'changed' ? t('不同', 'Changed') : t('只在「{0}」', 'Only in {0}', (p.status === 'only-a' ? a : b).title),
     cell = (p: RowPair, i: number): Cell => (p.at?.includes(i) ? `${p.a![i] ?? 'NULL'} → ${p.b![i] ?? 'NULL'}` : ((p.a ?? p.b)![i] ?? null))
   return (
     <Dlg
@@ -51,9 +49,7 @@ function Results({ a, b, close }: { a: Side; b: Side; close: () => void }) {
       footer={
         <>
           <span class="sp dim">
-            {diff.length
-              ? t(`${diff.length.toLocaleString()} 列不同`, `${diff.length.toLocaleString()} rows differ`)
-              : t('內容相同', 'The same')}
+            {diff.length ? t('{0} 列不同', '{0} rows differ', num(diff.length)) : t('內容相同', 'The same')}
             {(a.cut || b.cut) && ` · ${t('只比較已取得的資料列', 'only the rows that were read')}`}
             {alone.length > 0 && ` · ${t('只有一邊有，未比較：', 'only on one side, not compared: ')}${alone.slice(0, 5).join(', ')}`}
           </span>

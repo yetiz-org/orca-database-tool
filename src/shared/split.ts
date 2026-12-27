@@ -435,6 +435,9 @@ const MAKES_CODE =
 const NO_CHANGE =
   /\bON\s+(UPDATE|DELETE)\s+(CASCADE|RESTRICT|NO\s+ACTION|SET\s+(NULL|DEFAULT)|CURRENT_TIMESTAMP|NOW|LOCALTIME|LOCALTIMESTAMP)\b|\bON\s+COMMIT\s+DELETE\s+ROWS\b|\bFOR\s+(NO\s+KEY\s+)?UPDATE\b|\b(GRANT|REVOKE|DENY)\s+(GRANT\s+OPTION\s+FOR\s+)?(SELECT|INSERT|UPDATE|DELETE|TRUNCATE|REFERENCES|TRIGGER|EXECUTE|USAGE|ALTER|INDEX|ALL|MERGE|(VIEW|TAKE|CONTROL|CONNECT|CREATE|ALTER|IMPERSONATE|RECEIVE|SEND|UNMASK|ADMINISTER|BACKUP|AUTHENTICATE|EXTERNAL)(\s+[A-Z]+){0,3})(\s*\([^()]*\))?(\s*,\s*(SELECT|INSERT|UPDATE|DELETE|TRUNCATE|REFERENCES|TRIGGER|EXECUTE|USAGE|ALTER|INDEX|MERGE|[A-Z]+(\s+[A-Z]+){0,3})(\s*\([^()]*\))?)*\s+(ON|TO)\b/g
 
+const DROPS_COLUMN =
+  /\bDROP (?!(CONSTRAINT|INDEX|KEY|FOREIGN|PRIMARY|UNIQUE|CHECK|DEFAULT|NOT|IDENTITY|EXPRESSION|STATISTICS|PROJECTION|PERIOD|SYSTEM|MATERIALIZED|SUPPLEMENTAL)\b)/
+
 /** Whether it inserts, updates or deletes rows, as far as the text tells: what a procedure does is not known. `up`: its code, in capitals. */
 function changesRows(sql: string, up: string, first: string, kind: DbKind): 'write' | 'delete' | undefined {
   if (/^(REPLACE|LOAD)$/.test(first) || /^COPY\b[^()]*(\([^()]*\))?\s*FROM\b/.test(up)) return 'write'
@@ -451,6 +454,8 @@ function changesRows(sql: string, up: string, first: string, kind: DbKind): 'wri
     )
   )
     return 'delete'
+  // A column goes with all that is in it; a rule or a default does not.
+  if (/^ALTER (FOREIGN )?TABLE\b/.test(text) && DROPS_COLUMN.test(text)) return 'delete'
   return /\b(INSERT|UPDATE|MERGE|UPSERT)\b/.test(text) ? 'write' : undefined
 }
 /** The same for the shell of MongoDB. `code`: without what is in quotes. */

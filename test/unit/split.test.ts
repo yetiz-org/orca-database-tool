@@ -161,6 +161,16 @@ test('dangerous statements are flagged', () => {
   assert.equal(f('truncate t'), 'truncate')
   assert.equal(f('db.a.deleteMany({})', 'mongodb'), 'delete-all')
   assert.equal(f('FLUSHALL', 'redis'), 'flush')
+  // A column goes with what is in it; a rule about it does not.
+  for (const [s, k] of [
+    ['alter table t drop column a'],
+    ['alter table t add b int, drop a', 'mysql'],
+    ['ALTER TABLE t DROP (a, b)', 'oracle'],
+    ['alter table t drop if exists a']
+  ] as [string, DbKind?][])
+    assert.equal(f(s, k), 'delete', s)
+  for (const s of ['alter table t drop constraint c', 'alter table t alter column a drop not null', 'alter table t add dropped int'])
+    assert.equal(f(s), undefined, s)
 })
 test('what changes rows is told from what does not, and what may delete from what only adds or changes', () => {
   const f = (s: string, k: DbKind) => classify(s, k).danger

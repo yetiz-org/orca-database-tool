@@ -13,13 +13,16 @@ import {
   isMy,
   isPg,
   kindOfType,
-  literal,
   numbered,
+  literal,
+  paginate,
   qualify,
   quoteId
 } from '../shared/dialects.ts'
 import { classify, codeOnly, familyOf, hasComment, stripLeading } from '../shared/split.ts'
 import { clock } from '../shared/clock.ts'
+import { plainSelect } from '../shared/lint.ts'
+import { countedBy, likeSql } from '../shared/filters.ts'
 import pkg from '../../package.json'
 import { Agents } from './mcp/server.ts'
 import { bridgePath } from './mcp/link.ts'
@@ -43,6 +46,10 @@ import {
   type DataSource,
   type DbKind,
   type HistoryItem,
+  type Marks,
+  type SavedQuery,
+  type EditableResult,
+  type TableLook,
   type JobState,
   MASK,
   type OddFile,
@@ -63,12 +70,12 @@ import { type Account, hasAccounts } from '../shared/admin.ts'
 import { NOWHERE, ORCA, baseId, goesTo, idAt, onLoopback, placeIn } from '../shared/places.ts'
 import { accountGrants, listAccounts } from './accounts.ts'
 import { type DataDiff, DataDiffer, type DiffStatus, diffChanges, stillSame } from './datadiff.ts'
-import { DbError, type Connection, type Driver, query, within, tryQuery } from './drivers/base.ts'
+import { DbError, type Connection, type Driver, query, within, tryQuery, theirsOf } from './drivers/base.ts'
 import { downloadJars, missingJars } from './drivers/jdbc.ts'
 import { type Machine, hasTerminal, isNamed, proofOf, seatOf, waysTo, whoCommand } from './machine.ts'
 import { Projects, gitDir, repoOf } from './projects.ts'
 import { Kept, Results, trimPage } from './results.ts'
-import { type Opened, Sessions, guard, hasTx, openConnection } from './sessions.ts'
+import { type Opened, Sessions, firstMode, guard, hasTx, openConnection } from './sessions.ts'
 import { leave } from './far.ts'
 import { WORKBENCH, benchFile, makeBench } from './far/workbench.ts'
 import { type Leg, NoExit, openTunnel, runAt } from './tunnel.ts'
@@ -225,6 +232,9 @@ export class Service {
     }
   >()
   private history: HistoryItem[] = []
+  private marks: Marks = { pins: [], recent: [], queries: [] }
+  private marking: Promise<unknown> = Promise.resolve()
+  private looks: Record<string, { at: number; look: TableLook }> = {}
   /** The connections agents may read, on this computer only: a shared folder must not open one here. */
   private toAgents: string[] = []
   readonly agents = new Agents(
@@ -274,6 +284,8 @@ export class Service {
     // Not waited for: a drive that does not answer must not keep the window empty.
     void this.pull()
     this.history = ((await this.host.storage.get('history')) as HistoryItem[] | null) ?? []
+    this.marks = { ...this.marks, ...((await this.host.storage.get('marks')) as Marks | null) }
+    this.looks = ((await this.host.storage.get('looks')) as Service['looks'] | null) ?? {}
     this.toAgents = ((await this.host.storage.get('agents')) as string[] | null) ?? []
     this.announce()
   }
@@ -842,6 +854,10 @@ export class Service {
       const id = baseId(p.id)
       await this.openTo([id], false)
       await this.update((l) => l.filter((x) => x.id !== id))
+      this.looks = Object.fromEntries(Object.entries(this.looks).filter(([k]) => (JSON.parse(k) as string[])[0] !== id))
+      await this.host.storage.set('looks', this.looks)
+      // A query is worth something without its connection.
+      await this.mark({ pins: this.marks.pins.filter((x) => x.ds !== id), recent: this.marks.recent.filter((x) => x.ds !== id) })
       this.sessions.closeWhere((d) => baseId(d) === id)
       for (const name of this.secretNames(id)) await this.keepSecret(name, undefined)
       await this.keepEntered(Object.fromEntries(this.secretNames(id).map((name) => [name, undefined])))
@@ -1106,6 +1122,8 @@ export class Service {
                     s.askTx(conn)
                     out.error = j.cancelled ? 'Cancelled' : e.message
                     if (e.pos) out.errorPos = e.pos
+                    const theirs = !j.cancelled && theirsOf(e)
+                    if (theirs) out.theirs = theirs
                   }
                   out.ms = Math.round(performance.now() - t0)
                   this.remember({
@@ -1171,7 +1189,13 @@ export class Service {
     },
     'session.state': async (p: { ds: string; catalog?: string; session: string }) => {
       const s = this.sessions.peek(p.ds, p.catalog, `c:${p.session}`)
-      return { connected: !!s?.connected, inTx: !!s?.inTx, mode: s?.mode ?? 'auto', epoch: this.epoch }
+      return {
+        connected: !!s?.connected,
+        inTx: !!s?.inTx,
+        isolation: s?.isolation,
+        mode: s?.mode ?? firstMode(this.source(p.ds), `c:${p.session}`),
+        epoch: this.epoch
+      }
     },
     'session.close': async (p: { session: string }) => {
       this.sessions.closeWhere((_d, _c, x) => x === `c:${p.session}`)
@@ -1184,6 +1208,44 @@ export class Service {
     },
     'result.cell': async (p: { id: string; row: number; col: number }) => this.results.get(p.id).rows[p.row]?.[p.col] ?? null,
     'result.find': (p: { id: string; text: string }) => this.results.find(p.id, p.text, 20_000),
+    /** The table whose rows a result shows, when they can be edited there: found where the query ran, as its name may stand for another table elsewhere. */
+    'result.table': (p: {
+      ds: string
+      catalog?: string
+      session: string
+      schema?: string
+      sql: string
+      columns: string[]
+    }): Promise<EditableResult | null> => {
+      const s = this.source(p.ds),
+        q = plainSelect(p.sql, s.kind)
+      // A session that has ended is not begun again for this: what it was led to is gone with it.
+      if (!q || s.readOnly || !editsResults(s.kind) || !this.sessions.peek(p.ds, p.catalog, `c:${p.session}`)?.connected)
+        return Promise.resolve(null)
+      return this.sessions.get(p.ds, p.catalog, `c:${p.session}`).use(async (c, d) => {
+        const at = await whereIs(c, s.kind, q),
+          info = at && (await d.describe(c, at.schema, at.name))[0]
+        if (!info || info.kind !== 'table') return null
+        const all = info.columns.filter((x) => !x.invisible),
+          of = (n: string) => info.columns.find((x) => x.name === n) ?? info.columns.find((x) => x.name.toLowerCase() === n.toLowerCase()),
+          names = q.columns.flatMap((x) => (x === '*' ? all.map((y) => y.name) : [x === undefined ? null : (of(x)?.name ?? null)])),
+          key = keyOf(info)
+        // Not what it was taken for.
+        if (names.length !== p.columns.length) return null
+        // The same column twice could be given two values.
+        const once = names.map((n, i) => (n !== null && names.indexOf(n) === i ? n : null))
+        if (!key.length || !key.every((k) => once.includes(k))) return null
+        return {
+          ref: { ...(p.catalog ? { catalog: p.catalog } : {}), schema: info.schema ?? at!.schema, name: info.name, kind: 'table' as const },
+          key,
+          columns: once.map((n) => {
+            const x = n === null ? undefined : info.columns.find((y) => y.name === n)
+            return x && !x.generated ? { name: x.name, type: x.type, kind: kindOfType(baseType(x)), nullable: x.nullable } : null
+          }),
+          keyAt: key.map((k) => once.indexOf(k))
+        }
+      }, p.schema)
+    },
     'result.drop': async (p: { ids: string[] }) => {
       for (const id of p.ids) this.results.drop(id)
     },
@@ -1244,7 +1306,6 @@ export class Service {
           )
         if (s.kind === 'redis') return null
         if (p.where) checkFragment(s, p.where)
-        const ref = s.kind === 'couchbase' ? { catalog: undefined, schema: undefined, name: '' } : p.ref
         const from =
           s.kind === 'couchbase'
             ? p.ref
@@ -1254,15 +1315,61 @@ export class Service {
               '.' +
               quoteId('couchbase', p.ref.name) +
               ' AS d'
-            : `${qualify(s.kind, ref as ObjRef)}${s.kind === 'sqlserver' || s.kind === 'oracle' ? ' t' : ''}`
+            : tableOf(s.kind, p.ref)
         if (d.count) return d.count(c, p.ref, p.where?.trim() || undefined)
         return countOf(
           await query(
             c,
-            `SELECT COUNT(*) AS n FROM ${from}${p.where?.trim() ? ` WHERE ${p.where.trim()}${isCql(s.kind) ? ' ALLOW FILTERING' : ''}` : ''}`
+            // ClickHouse lets a condition see the alias, and a column may be called n.
+            `SELECT COUNT(*) AS odbt_n FROM ${from}${p.where?.trim() ? ` WHERE ${p.where.trim()}${isCql(s.kind) ? ' ALLOW FILTERING' : ''}` : ''}`
           )
         )
       }),
+    /** The values of a column and how often each is there, the most frequent first. */
+    'data.values': (p: { ds: string; ref: ObjRef; column: Column; where?: string; run?: string }) =>
+      this.read(p, async (c) => {
+        const s = this.source(p.ds),
+          q = countedBy(s.kind, p.column),
+          out: { value: Cell; count: number }[] = []
+        if (!q) throw new DbError('The values of this column cannot be counted')
+        if (p.where) checkFragment(s, p.where)
+        const sql = `SELECT ${q}, COUNT(*) AS odbt_n FROM ${tableOf(s.kind, p.ref)}${p.where?.trim() ? ` WHERE ${p.where.trim()}` : ''} GROUP BY ${q}`
+        await c.run(
+          paginate(s.kind, sql, `COUNT(*) DESC, ${q}`, 0, VALUES + 1),
+          {
+            columns() {},
+            rows: (l) => {
+              for (const r of l) out.push({ value: r[0] ?? null, count: Number(r[1]) })
+              return true
+            }
+          },
+          { maxRows: VALUES + 1 }
+        )
+        return { values: out.slice(0, VALUES), more: out.length > VALUES }
+      }),
+    /** What the enumerated types of a table allow, by column. The other databases have it in the name of the type. */
+    'data.enums': (p: { ds: string; ref: ObjRef }): Promise<Record<string, string[]>> =>
+      this.sessions.get(p.ds, p.ref.catalog, 'data').use(async (c) => {
+        const out: Record<string, string[]> = {}
+        if (isPg(this.source(p.ds).kind))
+          for (const r of await tryQuery(
+            c,
+            `SELECT a.attname AS c, e.enumlabel AS v FROM pg_attribute a JOIN pg_class r ON r.oid = a.attrelid JOIN pg_namespace n ON n.oid = r.relnamespace
+              JOIN pg_type t ON t.oid = a.atttypid JOIN pg_enum e ON e.enumtypid = CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END
+              WHERE n.nspname = $1 AND r.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum, e.enumsortorder`,
+            [p.ref.schema ?? 'public', p.ref.name]
+          ))
+            (out[r['c']] ??= []).push(r['v'])
+        return out
+      }),
+    /** How a table was last looked at: the widths of its columns, those that are hidden or stay in sight, and its filters. */
+    'look.get': async (p: { ds: string; ref: ObjRef }): Promise<TableLook> => this.looks[lookKey(p)]?.look ?? {},
+    'look.set': async (p: { ds: string; ref: ObjRef; look: TableLook }) => {
+      const key = lookKey(p),
+        l = Object.entries({ ...this.looks, [key]: { at: Date.now(), look: { ...this.looks[key]?.look, ...p.look } } })
+      this.looks = Object.fromEntries(l.sort(([, a], [, b]) => b.at - a.at).slice(0, 300))
+      await this.host.storage.set('looks', this.looks)
+    },
     'data.cell': (p: { ds: string; ref: ObjRef; key: Record<string, Cell>; column: string; type?: string }) =>
       this.sessions.get(p.ds, p.ref.catalog, 'data').use(async (c, d) => {
         const s = this.source(p.ds)
@@ -1290,8 +1397,14 @@ export class Service {
         return value
       }),
     /** `types` are those of the page the edits were made on. */
-    'data.changes': (p: { ds: string; ref: ObjRef; changes: RowChange[]; types?: Record<string, string>; dryRun?: boolean }) =>
-      this.changes(p),
+    'data.changes': (p: {
+      ds: string
+      ref: ObjRef
+      changes: RowChange[]
+      types?: Record<string, string>
+      dryRun?: boolean
+      /** The console they are made in, so that they go into its transaction. */ session?: string
+    }) => this.changes(p),
 
     // ---- transfer --------------------------------------------------------
     'export.start': async (p: {
@@ -1540,7 +1653,8 @@ export class Service {
       } catch (e: any) {
         await this.endImport(p.id, false)
         throw new DbError(e.message + (i.tx ? '\nNothing was saved.' : `\n${i.writer.written} rows before this were saved.`), {
-          code: e.code
+          code: e.code,
+          theirs: theirsOf(e)
         })
       }
       return i.writer.written
@@ -1710,7 +1824,10 @@ export class Service {
               (n) => step(`${where}: ${n}`)
             )
           } catch (e: any) {
-            throw new DbError(`${name}: ${e.message}${i ? `\nThe ${i} tables before it were copied and stay.` : ''}`, { code: e.code })
+            throw new DbError(`${name}: ${e.message}${i ? `\nThe ${i} tables before it were copied and stay.` : ''}`, {
+              code: e.code,
+              theirs: theirsOf(e)
+            })
           }
         }
         return { tables: names.length, ...(await addExtras(src, dst, list, parts, at, step)) }
@@ -1933,11 +2050,32 @@ export class Service {
       await this.openTo(p.ids.map(baseId), p.on)
       this.host.post('sources', {})
     },
+    // ---- language --------------------------------------------------------
+    /** Null follows Orca. */
+    'language.set': async (p: { language: string | null }) => {
+      await this.host.storage.set('language', p.language)
+      this.host.post('language', p.language)
+    },
     // ---- history, workbench ---------------------------------------------
+    /** What a person marked, or opened lately. */
+    'marks.get': async () => this.marks,
+    'marks.pin': (p: { ds: string; ref: ObjRef; on: boolean }) =>
+      this.mark({ pins: [...this.marks.pins.filter((x) => !sameMark(x, p)), ...(p.on ? [{ ds: baseId(p.ds), ref: p.ref }] : [])] }),
+    'marks.opened': async (p: { ds: string; ref: ObjRef }) => {
+      if (this.marks.recent[0] && sameMark(this.marks.recent[0], p)) return
+      await this.mark({ recent: [{ ds: baseId(p.ds), ref: p.ref }, ...this.marks.recent.filter((x) => !sameMark(x, p))].slice(0, 30) })
+    },
+    'marks.query': (p: { query: SavedQuery; gone?: boolean }) => {
+      if (!p.gone && !p.query.name.trim()) throw new DbError('Enter a name')
+      return this.mark({ queries: [...this.marks.queries.filter((x) => x.id !== p.query.id), ...(p.gone ? [] : [p.query])] })
+    },
     'history.list': async () => this.history,
     'history.clear': async () => {
       this.history = []
       await this.host.storage.delete('history')
+      // The filters of tables are of the same kind.
+      for (const x of Object.values(this.looks)) delete x.look.past
+      await this.host.storage.set('looks', this.looks)
     },
     /** Opens the wide view in the focused workspace, with `tab` in it. `once`: it is only wanted now, so it is not kept for a page that comes later. */
     'workbench.open': async (p: { tab?: unknown; once?: boolean }) => {
@@ -2213,6 +2351,14 @@ export class Service {
     const only = this.source(ds).databases
     return only ? all.filter((x) => x.current || only.includes(x.name)) : all
   }
+  private async mark(part: Partial<Marks>): Promise<Marks> {
+    this.marks = { ...this.marks, ...part }
+    // One after the other, so that an older one is never written last.
+    this.marking = this.marking.catch(() => {}).then(() => this.host.storage.set('marks', this.marks))
+    await this.marking
+    this.host.post('marks', {})
+    return this.marks
+  }
   private async openTo(ids: string[], on: boolean): Promise<void> {
     const rest = this.toAgents.filter((x) => !ids.includes(x))
     if (!on && rest.length === this.toAgents.length) return
@@ -2308,7 +2454,7 @@ export class Service {
       return { rows, failed: script.failed }
     } catch (e: any) {
       if (/^(postgres|greenplum|sqlserver|sqlite)$/.test(kind)) throw e
-      throw new DbError(`${e.message}\nWhat was copied before this stays.`, { code: e.code })
+      throw new DbError(`${e.message}\nWhat was copied before this stays.`, { code: e.code, theirs: theirsOf(e) })
     }
   }
   /** Columns, primary key and rows. */
@@ -2467,6 +2613,8 @@ export class Service {
         },
         (e) => {
           state.error = j.cancelled ? 'Cancelled' : e.message
+          const theirs = !j.cancelled && theirsOf(e)
+          if (theirs) state.theirs = theirs
           if (e.code) state.value = { code: e.code }
         }
       )
@@ -2724,18 +2872,19 @@ export class Service {
   }
 
   private async changes(
-    p: { ds: string; ref: ObjRef; changes: RowChange[]; types?: Record<string, string>; dryRun?: boolean },
+    p: { ds: string; ref: ObjRef; changes: RowChange[]; types?: Record<string, string>; dryRun?: boolean; session?: string },
     onRow?: (n: number) => void
   ): Promise<string[]> {
     const s = this.source(p.ds)
     if (s.readOnly && !p.dryRun) throw new DbError('This data source is read-only', { code: 'READ_ONLY' })
-    const session = this.sessions.get(p.ds, p.ref.catalog, 'data')
+    const session = this.sessions.get(p.ds, p.ref.catalog, p.session ? `c:${p.session}` : 'data')
     return session.use(async (c, d) => {
       if (d.applyChanges)
         return d.applyChanges(c, p.ref, p.changes, !!p.dryRun).catch((e) => {
           throw e instanceof DbError && e.saved !== undefined
             ? new DbError(e.message + (e.saved ? `\nThe first ${e.saved} change(s) were saved.` : '\nNothing was saved.'), {
-                code: e.code!
+                code: e.code!,
+                theirs: e.theirs
               })
             : e
         })
@@ -2821,7 +2970,8 @@ export class Service {
         if (after) await c.run(after, quiet).catch(() => {})
         await numbers(false).catch(() => {})
         throw new DbError(e.message + (tx || !done ? '\nNothing was saved.' : `\nThe first ${done} change(s) were saved.`), {
-          code: e.code
+          code: e.code,
+          theirs: theirsOf(e)
         })
       }
       return preview
@@ -2878,8 +3028,13 @@ export class Service {
                       .filter((c) => /string/.test(c.type))
                       .map((c) => ({ [c.name]: { $regex: p.text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' } }))
                   })
-                : cols.map((c) => likeSql(s, c.name, p.text)).join(' OR ')
-            if (k === 'mongodb' && where === '{"$or":[]}') continue
+                : cols
+                    .flatMap(
+                      (c) =>
+                        likeSql(s.kind, { name: c.name, type: baseType(c), kind: kindOfType(baseType(c)) }, p.text, 'contains', true) ?? []
+                    )
+                    .join(' OR ')
+            if (!where || where === '{"$or":[]}') continue
             try {
               const r = await this.page(s, o.conn, o.driver, { ref, offset: 0, limit: 20, where })
               if (r.rows.length)
@@ -2933,6 +3088,50 @@ export class Service {
   }
 }
 
+/** Those where a wrong edit is taken back as a whole, and a name can be followed to its table. */
+const editsResults = (kind: DbKind): boolean =>
+  (isPg(kind) && kind !== 'redshift') || isMy(kind) || ['sqlserver', 'oracle', 'sqlite'].includes(kind)
+/** The table a name stands for in this session. */
+async function whereIs(
+  c: Connection,
+  kind: DbKind,
+  q: { name: string; schema?: string }
+): Promise<{ schema: string; name: string } | undefined> {
+  const path = [...(q.schema ? [q.schema] : []), q.name].map((x) => quoteId(kind, x)).join('.'),
+    one = async (sql: string, schema = q.schema) => {
+      if (schema) return { schema, name: q.name }
+      const r = (await query(c, sql))[0],
+        at = r && Object.values(r)[0]
+      return at ? { schema: String(at), name: q.name } : undefined
+    }
+  if (isPg(kind)) {
+    const r = (
+      await query(
+        c,
+        `SELECT n.nspname AS s, r.relname AS n FROM pg_class r JOIN pg_namespace n ON n.oid = r.relnamespace WHERE r.oid = to_regclass(${literal(kind, path)})`
+      )
+    )[0]
+    return r && { schema: r['s'], name: r['n'] }
+  }
+  if (isMy(kind)) return one('SELECT DATABASE() AS s')
+  if (kind === 'oracle') return one("SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AS s FROM dual")
+  if (kind === 'sqlserver') {
+    const id = `OBJECT_ID(${literal(kind, path)})`,
+      r = (await query(c, `SELECT OBJECT_SCHEMA_NAME(${id}) AS s, OBJECT_NAME(${id}) AS n`))[0]
+    return r?.['s'] ? { schema: r['s'], name: r['n'] } : undefined
+  }
+  // A temporary table goes before one of the same name.
+  if (!q.schema && (await query(c, `SELECT 1 AS x FROM sqlite_temp_master WHERE lower(name) = lower(${literal(kind, q.name)})`)).length)
+    return undefined
+  return { schema: q.schema ?? 'main', name: q.name }
+}
+/** How many different values of a column are listed. */
+const VALUES = 200
+const tableOf = (kind: DbKind, ref: ObjRef): string => `${qualify(kind, ref)}${kind === 'sqlserver' || kind === 'oracle' ? ' t' : ''}`
+const sameMark = (a: { ds: string; ref: ObjRef }, b: { ds: string; ref: ObjRef }): boolean =>
+  lookKey(a) + a.ref.kind + (a.ref.detail ?? '') === lookKey(b) + b.ref.kind + (b.ref.detail ?? '')
+const lookKey = (p: { ds: string; ref: ObjRef }): string =>
+  JSON.stringify([baseId(p.ds), p.ref.catalog ?? '', p.ref.schema ?? '', p.ref.name])
 const countOf = (r: Record<string, any>[]): number => Number(Object.values(r[0] ?? { n: 0 })[0])
 /** Columns that name exactly one row: the primary key, else a unique index without NULLs. */
 function keyOf(t: TableInfo | undefined): string[] {
@@ -2983,22 +3182,6 @@ function checkFragment(s: DataSource, part: string): void {
   guard({ ...s, readOnly: true }, `SELECT 1 WHERE ${part}`)
 }
 
-function likeSql(s: DataSource, col: string, text: string): string {
-  const k = s.kind,
-    q = quoteId(k, col),
-    esc = text
-      .replace(/[\\%_[]/g, (c) => (c === '[' && k !== 'sqlserver' ? c : `!${c}`))
-      .replaceAll('!\\', '\\')
-      .replace(/!(?![%_[])/g, '!!')
-  const pat = literal(k, `%${esc}%`)
-  if (isPg(k)) return `${q}::text ILIKE ${pat} ESCAPE '!'`
-  if (isMy(k)) return `CAST(${q} AS CHAR) LIKE ${pat} ESCAPE '!'`
-  if (k === 'sqlserver') return `CAST(${q} AS nvarchar(max)) LIKE ${pat} ESCAPE '!'`
-  if (k === 'oracle') return `UPPER(TO_CHAR(${q})) LIKE UPPER(${pat}) ESCAPE '!'`
-  if (k === 'clickhouse') return `positionCaseInsensitiveUTF8(toString(${q}), ${literal(k, text)}) > 0`
-  if (k === 'jdbc') return `UPPER(CAST(${q} AS VARCHAR(4000))) LIKE UPPER(${pat}) ESCAPE '!'`
-  return `CAST(${q} AS TEXT) LIKE ${pat} ESCAPE '!'`
-}
 /** Whether statements that ran left foreign key checks off, or the mode and time zone of a dump, which puts them back further down. */
 function unsettled(ran: string[]): boolean {
   let keys = false,
@@ -3053,7 +3236,16 @@ async function ignoreUntitled(root: string): Promise<void> {
   await writeFile(file, `${text}${text && !text.endsWith('\n') ? '\n' : ''}${line}\n`)
 }
 /** What a connection is made with. */
-const wire = ({ name: _, color: __, folder: ___, folderColor: ____, projects: _____, databases: ______, ...s }: DataSource) => s
+const wire = ({
+  name: _,
+  color: __,
+  folder: ___,
+  folderColor: ____,
+  projects: _____,
+  databases: ______,
+  careful: _______,
+  ...s
+}: DataSource) => s
 /** The place of a workbench by the workspace its file is in. */
 const placeOfHome = (id: string, l: Awaited<ReturnType<Host['workspaces']>>): string | undefined => {
   const listed = l.find((x) => x.id === id)
@@ -3089,7 +3281,8 @@ function clean(s: DataSource): DataSource {
     direct,
     projects,
     databases,
-    readOnly
+    readOnly,
+    careful
   } = s
   if (!name?.trim()) throw new DbError('Enter a name')
   if (
@@ -3122,7 +3315,8 @@ function clean(s: DataSource): DataSource {
       direct: direct || undefined,
       projects: projects?.length ? projects.map(({ key, name, git }) => ({ key, name, git })) : undefined,
       databases: databases?.length ? databases : undefined,
-      readOnly
+      readOnly,
+      careful: careful || undefined
     })
   ) as DataSource
 }

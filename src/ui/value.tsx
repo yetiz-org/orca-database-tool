@@ -3,12 +3,12 @@ import { isHex } from '../shared/dialects.ts'
 import { indentJson } from '../shared/json.ts'
 import type { Cell, Column } from '../shared/types.ts'
 import { copyText, host } from './api.ts'
-import { t } from './i18n.ts'
+import { num, t } from './i18n.ts'
 import { GeoView, isGeo } from './geo.tsx'
 import { Btn, Dlg, openDialog } from './kit.tsx'
 import { failed, toast } from './store.ts'
 
-const pretty = (s: string, c: Column): string => ((c.kind === 'json' || /^\s*[[{]/.test(s)) && indentJson(s)) || s
+export const pretty = (s: string, c: Column): string => ((c.kind === 'json' || /^\s*[[{]/.test(s)) && indentJson(s)) || s
 const PAIRS = Array.from({ length: 256 }, (_, n) => n.toString(16).padStart(2, '0'))
 const hexOf = (b: Uint8Array): string => {
   const l: string[] = ['0x']
@@ -25,8 +25,8 @@ const bytesOf = (s: string): Uint8Array => {
   return b
 }
 /** Text above SHOW_MAX would freeze the page. */
-const LOAD_MAX = 16 * 1048576,
-  SHOW_MAX = 1_000_000
+export const SHOW_MAX = 1_000_000
+const LOAD_MAX = 16 * 1048576
 /** One value on its own, for long text, JSON and binary. Resolves to the edited value. */
 export function valueDialog(c: Column, value: Cell, editable: boolean): Promise<{ value: Cell } | undefined> {
   return openDialog((close) => <Value c={c} value={value} editable={editable} close={close} />)
@@ -80,9 +80,7 @@ function Value({ c, value, editable, close }: { c: Column; value: Cell; editable
       width={720}
       footer={
         <>
-          <span class="sp dim">
-            {nul ? 'NULL' : bin ? `${bytes.toLocaleString()} bytes` : `${count(text).toLocaleString()} ${t('字元', 'characters')}`}
-          </span>
+          <span class="sp dim">{nul ? 'NULL' : bin ? `${num(bytes)} bytes` : t('{0} 字元', '{0} characters', num(count(text)))}</span>
           <Btn kind="line" label={t('格式化 JSON', 'Format JSON')} disabled={bin} onClick={() => set(pretty(text, c))} />
           <Btn kind="line" label={t('複製', 'Copy')} onClick={() => copyText(text)} />
           {host.files && <Btn kind="line" label={t('存成檔案…', 'Save to file…')} disabled={nul} onClick={save} />}

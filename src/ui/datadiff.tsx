@@ -4,8 +4,8 @@ import type { Cell, Column, DataSource, ObjRef } from '../shared/types.ts'
 import type { DiffRow, DiffStatus } from '../worker/datadiff.ts'
 import { call, runJob } from './api.ts'
 import { Grid } from './grid.tsx'
-import { t } from './i18n.ts'
-import { Btn, Icon, Spin, confirmBox } from './kit.tsx'
+import { num, t } from './i18n.ts'
+import { Btn, Icon, Spin, byName, confirmBox } from './kit.tsx'
 import { failed, openConsole, sourceOf, toast } from './store.ts'
 import { Pick, type Side } from './tools.tsx'
 
@@ -112,19 +112,24 @@ export function DataCompare() {
     }
   }, [sum, only, at])
   const apply = async () => {
+    const gone = only.includes('removed') && sum!.removed > 0
     try {
       const s = await call('datadiff.sql', { id: sum!.id, only, limit: 100 })
       if (
         !(await confirmBox({
-          title: t(`套用 ${s.total} 個變更到 ${target!.name} · ${tb}？`, `Apply ${s.total} change(s) to ${target!.name} · ${tb}?`),
-          sql: s.sql.join(';\n') + ';' + (s.total > s.sql.length ? `\n-- … ${s.total - s.sql.length} ${t('個未顯示', 'more')}` : ''),
+          ...byName(target, gone),
+          title: t('套用 {0} 個變更到 {1} · {2}？', 'Apply {0} change(s) to {1} · {2}?', s.total, target!.name, tb),
+          sql:
+            s.sql.join(';\n') +
+            ';' +
+            (s.total > s.sql.length ? `\n-- … ${t('{0} 個未顯示', '{0} more statements', s.total - s.sql.length)}` : ''),
           ok: t('套用', 'Apply'),
-          danger: only.includes('removed') && sum!.removed > 0
+          danger: gone
         }))
       )
         return
       const r = await follow<{ changes: number }>(await call('datadiff.apply', { id: sum!.id, only }))
-      toast(t(`已套用 ${r.changes} 個變更`, `Applied ${r.changes} change(s)`))
+      toast(t('已套用 {0} 個變更', 'Applied {0} change(s)', r.changes))
       await go()
     } catch (e) {
       failed(e)
@@ -212,12 +217,12 @@ export function DataCompare() {
                   }}
                 />
                 <span class={LABEL[s][1]}>
-                  {LABEL[s][0]} {sum[s].toLocaleString()}
+                  {LABEL[s][0]} {num(sum[s])}
                 </span>
               </label>
             ))}
             <span class="chk dim">
-              {t('相同', 'Same')} {sum.same.toLocaleString()}
+              {t('相同', 'Same')} {num(sum.same)}
             </span>
           </div>
           {total ? (
@@ -245,7 +250,7 @@ export function DataCompare() {
               <>
                 <Btn label="‹" title={t('上一頁', 'Previous page')} disabled={!at} onClick={() => setAt(at - PAGE)} />
                 <span>
-                  {at + 1}–{at + rows.length} / {total.toLocaleString()}
+                  {at + 1}–{at + rows.length} / {num(total)}
                 </span>
                 <Btn label="›" title={t('下一頁', 'Next page')} disabled={at + PAGE >= total} onClick={() => setAt(at + PAGE)} />
               </>
@@ -273,8 +278,10 @@ export function DataCompare() {
                   if (s.total > s.sql.length)
                     toast(
                       t(
-                        `只放入前 ${s.sql.length} 個敘述，共 ${s.total} 個；全部套用請用「套用」`,
-                        `Only the first ${s.sql.length} of ${s.total} statements; use Apply for all`
+                        '只放入前 {0} 個敘述，共 {1} 個；全部套用請用「套用」',
+                        'Only the first {0} of {1} statements; use Apply for all',
+                        s.sql.length,
+                        s.total
                       ),
                       'warn'
                     )

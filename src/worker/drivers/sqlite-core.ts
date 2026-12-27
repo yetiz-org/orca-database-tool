@@ -1,6 +1,6 @@
 import type { Cell, Column, Written } from '../../shared/types.ts'
 import { kindOfType, literal } from '../../shared/dialects.ts'
-import { DbError, type RunInfo, type RunOptions, type Sink, exactNumber, hex, unhex } from './base.ts'
+import { DbError, type RunInfo, type RunOptions, type Sink, exactNumber, hex, unhex, quoted } from './base.ts'
 
 interface Stmt {
   columns: { name: string; type: string | null }[]
@@ -83,7 +83,7 @@ export class LiteCore {
         db.prepare('SELECT count(*) FROM sqlite_master').iterate([]).next()
       } catch (e) {
         db.close()
-        if (!/readonly/i.test((e as Error).message)) throw new DbError((e as Error).message)
+        if (!/readonly/i.test((e as Error).message)) throw new DbError((e as Error).message, quoted(e))
         const rw = await openEngine(file, false)
         try {
           rw.prepare('SELECT count(*) FROM sqlite_master').iterate([]).next()
@@ -140,7 +140,7 @@ export class LiteCore {
       }
       throw e instanceof DbError
         ? e
-        : new DbError(e.message, { code: e.errcode ? String(e.errcode) : (e.code ?? ''), pos: near(sql, e.message) })
+        : new DbError(e.message, { code: e.errcode ? String(e.errcode) : (e.code ?? ''), pos: near(sql, e.message), ...quoted(e) })
     }
   }
   private async rows(s: Stmt, params: unknown[], sink: Sink, o: RunOptions, halt: () => void): Promise<RunInfo> {

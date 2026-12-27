@@ -43,8 +43,11 @@ export async function alone<T>(path: string, trying: boolean, f: () => Promise<T
       first = own ? [own] : trying && tried.length >= 2 ? tried : []
     if (!first.length) break
     // The rest are not going to end either, or whoever asked has given up.
-    if ([Math.max(...first.map((b) => b.since)), asked].some((t) => Date.now() - t >= PATIENCE)) throw noAnswer()
-    await Promise.race(first.map((b) => b.done))
+    const left = Math.min(Math.max(...first.map((b) => b.since)), asked) + PATIENCE - Date.now()
+    if (left <= 0) throw noAnswer()
+    let late: NodeJS.Timeout | undefined
+    await Promise.race([...first.map((b) => b.done), new Promise((ok) => (late = setTimeout(ok, left)))])
+    clearTimeout(late)
   }
   const p = f(),
     free = () => busy.delete(path)

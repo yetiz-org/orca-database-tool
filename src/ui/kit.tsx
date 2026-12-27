@@ -1,7 +1,7 @@
 import type { ComponentChildren, JSX } from 'preact'
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
 import { clock } from '../shared/clock.ts'
-import { t } from './i18n.ts'
+import { num, t } from './i18n.ts'
 import { Cell_, toasts, useCell } from './store.ts'
 
 const PATHS: Record<string, string> = {
@@ -33,6 +33,7 @@ const PATHS: Record<string, string> = {
   up: 'M8 10.500V2.500M4.500 6L8 2.500 11.500 6M3 13.500h10',
   edit: 'M11 2.500l2.500 2.500L5.500 13H3v-2.500z',
   undo: 'M3 6.500h6.500a3.500 3.500 0 010 7H6M5.500 4L3 6.500 5.500 9',
+  redo: 'M13 6.500H6.500a3.500 3.500 0 000 7H10M10.500 4L13 6.500 10.500 9',
   check: 'M3 8.500l3.500 3.500L13 4.500',
   search: 'M7 2.500a4.500 4.500 0 100 9 4.500 4.500 0 000-9zM10.500 10.500L14 14',
   term: 'M2 3h12v10H2zM4.500 6l2 2-2 2M8 10.500h3',
@@ -40,6 +41,9 @@ const PATHS: Record<string, string> = {
   graph: 'M2 2.500h4.500v3.500H2zM9.500 10H14v3.500H9.500zM4.200 6v5.800h5.300',
   diff: 'M5 2.500v8M2.500 8L5 10.500 7.500 8M11 13.500v-8M8.500 8L11 5.500 13.500 8',
   wide: 'M2 3h12v10H2zM6 3v10',
+  globe: 'M8 2a6 6 0 100 12A6 6 0 008 2zM2 8h12M8 2c-4 4-4 8 0 12M8 2c4 4 4 8 0 12',
+  star: 'M8 2.200l1.800 3.700 4 .600-2.900 2.800.700 4L8 11.400l-3.600 1.900.700-4L2.200 6.500l4-.600z',
+  side: 'M2 3h12v10H2zM10 3v10',
   filter: 'M2 3h12l-4.500 5.500V13l-3-1.500v-3z',
   lock: 'M4 7.500h8v6H4zM5.500 7.500V5a2.500 2.500 0 015 0v2.500',
   more: 'M3.500 8h.01M8 8h.01M12.500 8h.01',
@@ -135,7 +139,10 @@ type Dialog = {
 }
 const dialogs = new Cell_<Dialog[]>([])
 let next = 0
-/** `leave`: asked before Esc closes it. */
+/**
+ * `render` gives one component, which keeps what is typed in its state: it is called again whenever the dialogs are drawn.
+ * `leave`: asked before Esc closes it.
+ */
 export function openDialog<T>(
   render: (close: (v?: T) => void) => ComponentChildren,
   leave?: () => Promise<boolean>
@@ -264,6 +271,9 @@ export function Dlg({
 }
 /** More than anyone reads, and drawing megabytes would freeze the page. */
 const SQL_MAX = 20_000
+/** On a connection that needs care, what deletes has to be confirmed by its name: every question about deleting takes this. */
+export const byName = (ds: { name: string; careful?: boolean } | undefined, danger = true): { type?: string } =>
+  danger && ds?.careful ? { type: ds.name } : {}
 export async function confirmBox(o: {
   title: string
   text?: ComponentChildren
@@ -271,17 +281,24 @@ export async function confirmBox(o: {
   ok: string
   danger?: boolean
   /** Enter says yes. */ enter?: boolean
+  /** Has to be typed first. */ type?: string | undefined
   /** Another way out, which counts as a yes once it is done. */
   other?: { label: string; run: () => Promise<boolean> } | undefined
 }): Promise<boolean> {
-  return !!(await openDialog<boolean>((close) => (
+  return !!(await openDialog<boolean>((close) => <Confirm {...o} close={close} />))
+}
+function Confirm(o: Parameters<typeof confirmBox>[0] & { close: (yes?: boolean) => void }) {
+  const { close } = o,
+    [typed, setTyped] = useState(''),
+    ready = !o.type || typed.trim() === o.type
+  return (
     <Dlg
       title={o.title}
       footer={
         <>
           <Btn kind="line" label={t('取消', 'Cancel')} onClick={() => close()} autofocus={!o.enter} />
           {o.other && <Btn kind="line" label={o.other.label} onClick={async () => (await o.other!.run()) && close(true)} />}
-          <Btn kind={o.danger ? 'bad' : 'go'} label={o.ok} onClick={() => close(true)} autofocus={!!o.enter} />
+          <Btn kind={o.danger ? 'bad' : 'go'} label={o.ok} onClick={() => close(true)} autofocus={!!o.enter} disabled={!ready} />
         </>
       }
     >
@@ -290,51 +307,77 @@ export async function confirmBox(o: {
         <div class="note" style={{ maxHeight: 260, overflow: 'auto' }}>
           <pre class="code">
             {o.sql.length > SQL_MAX
-              ? `${o.sql.slice(0, SQL_MAX)}\n… ${t(`還有 ${(o.sql.length - SQL_MAX).toLocaleString()} 個字元`, `${(o.sql.length - SQL_MAX).toLocaleString()} more characters`)}`
+              ? `${o.sql.slice(0, SQL_MAX)}\n… ${t('還有 {0} 個字元', '{0} more characters', num(o.sql.length - SQL_MAX))}`
               : o.sql}
           </pre>
         </div>
       )}
-    </Dlg>
-  )))
-}
-export async function promptBox(o: { title: string; label: string; value?: string; ok: string }): Promise<string | undefined> {
-  return openDialog<string>((close) => {
-    let v = o.value ?? ''
-    return (
-      <Dlg
-        title={o.title}
-        width={380}
-        footer={
-          <>
-            <Btn kind="line" label={t('取消', 'Cancel')} onClick={() => close()} />
-            <Btn kind="go" label={o.ok} onClick={() => close(v)} />
-          </>
-        }
-      >
-        <div class="form">
-          <label>{o.label}</label>
+      {o.type && (
+        <label style={{ display: 'block', marginTop: 10 }}>
+          {t('這是正式環境。請輸入「{0}」以繼續：', 'This connection needs care. Type “{0}” to go on:', o.type)}
           <input
             class="in"
-            value={v}
-            onInput={(e) => {
-              v = e.currentTarget.value
-            }}
+            style={{ width: '100%', marginTop: 4 }}
+            aria-label={t('連線名稱', 'Name of the connection')}
+            spellcheck={false}
+            value={typed}
+            onInput={(e) => setTyped(e.currentTarget.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.isComposing) close(v)
+              if (e.key === 'Enter' && !e.isComposing && ready) close(true)
             }}
           />
-        </div>
-      </Dlg>
-    )
-  })
+        </label>
+      )}
+    </Dlg>
+  )
+}
+interface Question {
+  title: string
+  label: string
+  value?: string
+  ok: string
+}
+export function promptBox(o: Question): Promise<string | undefined> {
+  return openDialog((close) => <Prompt {...o} close={close} />)
+}
+function Prompt(o: Question & { close: (v?: string) => void }) {
+  const [v, set] = useState(o.value ?? '')
+  return (
+    <Dlg
+      title={o.title}
+      width={380}
+      footer={
+        <>
+          <Btn kind="line" label={t('取消', 'Cancel')} onClick={() => o.close()} />
+          <Btn kind="go" label={o.ok} onClick={() => o.close(v)} />
+        </>
+      }
+    >
+      <div class="form">
+        <label>{o.label}</label>
+        <input
+          class="in"
+          value={v}
+          onInput={(e) => set(e.currentTarget.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.isComposing) o.close(e.currentTarget.value)
+          }}
+        />
+      </div>
+    </Dlg>
+  )
 }
 
 // ---- menus ---------------------------------------------------------------
 export type MenuItem =
-  | ({ label: string; icon?: string; key?: string; disabled?: boolean; danger?: boolean } & (
-      { run: () => unknown; items?: undefined } | { /** A menu of its own. */ items: MenuItem[] }
-    ))
+  | ({
+      label: string
+      icon?: string
+      key?: string
+      disabled?: boolean
+      danger?: boolean
+      /** One of several, and whether it is the one. */ on?: boolean
+    } & ({ run: () => unknown; items?: undefined } | { /** A menu of its own. */ items: MenuItem[] }))
   | null
 const menu = new Cell_<{ x: number; y: number; items: MenuItem[]; back: HTMLElement | null } | null>(null)
 export function openMenu(e: { clientX: number; clientY: number; preventDefault(): void }, items: MenuItem[], at?: HTMLElement): void {
@@ -475,7 +518,8 @@ function Items({
           <button
             type="button"
             key={i}
-            role="menuitem"
+            role={x.on === undefined ? 'menuitem' : 'menuitemradio'}
+            aria-checked={x.on}
             class={x.danger ? 'bad' : sub?.i === i ? 'on' : ''}
             disabled={x.disabled}
             aria-haspopup={x.items ? 'menu' : undefined}

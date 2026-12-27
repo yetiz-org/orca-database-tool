@@ -273,6 +273,8 @@ test('without a way out nothing connects, whatever is asked', async () => {
         plan: () => m.plan({ ...console, sql: 'select 1', analyze: false }),
         'data.page': () => m['data.page']({ ...one, offset: 0, limit: 1 }),
         'data.count': () => m['data.count'](one),
+        'data.values': () => m['data.values']({ ...one, column: { name: 'x', type: 'text', kind: 'text' } }),
+        'data.enums': () => m['data.enums'](one),
         'data.cell': () => m['data.cell']({ ...one, key: { id: 1 }, column: 'x' }),
         'data.changes': () => m['data.changes']({ ...one, changes: [{ type: 'delete', key: { id: 1 } }] }),
         'export.start': () => m['export.start']({ ds, name: 'x', from: { type: 'table', ref }, options: { format: 'csv' } }),
@@ -302,7 +304,7 @@ test('without a way out nothing connects, whatever is asked', async () => {
       // Any other that takes a source has to be thought of here.
       const known = new Set([...Object.keys(asks), 'hello', 'ddl', 'plan']),
         quiet =
-          /^(data\.stop$|ds\.(save|assign|url|duplicate|move|delete|disconnect|forgetHost|detect)|folder\.|project\.|route\.|ssh\.|jdbc\.|tx\.|session\.|result\.|job\.|file\.|import\.(rows|close)|datadiff\.(page|sql|apply)|history\.|workbench\.|kept\.|tabs\.|agents\.)/
+          /^(data\.stop$|ds\.(save|assign|url|duplicate|move|delete|disconnect|forgetHost|detect)|folder\.|project\.|route\.|ssh\.|jdbc\.|tx\.|session\.|result\.|job\.|file\.|import\.(rows|close)|datadiff\.(page|sql|apply)|history\.|workbench\.|kept\.|tabs\.|look\.|agents\.|marks\.|language\.)/
       assert.deepEqual(
         Object.keys(service.methods).filter((x) => !known.has(x) && !quiet.test(x)),
         []

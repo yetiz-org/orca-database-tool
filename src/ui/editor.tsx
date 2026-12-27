@@ -33,7 +33,7 @@ import { DIALECTS } from '../shared/dialects.ts'
 import { type Finding, aliasOf, joinConditions, lint, nameAt } from '../shared/lint.ts'
 import { splitStatements, statementAt } from '../shared/split.ts'
 import type { DbKind, TableInfo } from '../shared/types.ts'
-import { t } from './i18n.ts'
+import { t, tag } from './i18n.ts'
 import { mac } from './kit.tsx'
 
 const LANG = { PostgreSQL, MySQL, MariaSQL, MSSQL, SQLite, Cassandra, PLSQL, StandardSQL }
@@ -47,27 +47,24 @@ const colors = HighlightStyle.define([
 ])
 /** Tells CodeMirror which of its own colours to use where the style sheet sets none. */
 const dark = () => EditorView.darkTheme.of(document.documentElement.classList.contains('dark'))
+/** What the editor says itself. */
 const phrases = () =>
-  EditorState.phrases.of(
-    t('zh', 'en') === 'en'
-      ? {}
-      : {
-          Find: '尋找',
-          Replace: '取代為',
-          next: '下一個',
-          previous: '上一個',
-          all: '全選',
-          'match case': '區分大小寫',
-          regexp: '正規表示式',
-          'by word': '全字',
-          replace: '取代',
-          'replace all': '全部取代',
-          close: '關閉',
-          'Go to line': '跳到行',
-          go: '前往',
-          'No diagnostics': '沒有問題'
-        }
-  )
+  EditorState.phrases.of({
+    Find: t('尋找', 'Find'),
+    Replace: t('取代為', 'Replace'),
+    next: t('下一個', 'next'),
+    previous: t('上一個', 'previous'),
+    all: t('全選', 'all'),
+    'match case': t('區分大小寫', 'match case'),
+    regexp: t('正規表示式', 'regexp'),
+    'by word': t('全字', 'by word'),
+    replace: t('取代', 'replace'),
+    'replace all': t('全部取代', 'replace all'),
+    close: t('關閉', 'close'),
+    'Go to line': t('跳到行', 'Go to line'),
+    go: t('前往', 'go'),
+    'No diagnostics': t('沒有問題', 'No diagnostics')
+  })
 const setMarks = StateEffect.define<{ now?: [number, number]; err?: number } | null>()
 const marks = StateField.define<DecorationSet>({
   create: () => Decoration.none,
@@ -95,13 +92,13 @@ const marks = StateField.define<DecorationSet>({
 })
 
 const SAY: Record<Finding['rule'], (n: string[]) => string> = {
-  'unknown-table': ([a]) => t(`目前的 schema 沒有「${a}」`, `There is no ${a} in the current schema`),
-  'unknown-column': ([a, b]) => t(`「${b}」沒有「${a}」這個欄位`, `${b} has no column ${a}`),
-  'null-compare': ([a]) => t(`與 NULL 比較永遠不成立，請改用 ${a}`, `A comparison with NULL is never true; use ${a}`),
-  'no-where': ([a]) => t(`${a} 沒有 WHERE，會影響所有資料列`, `${a} without WHERE changes every row`),
+  'unknown-table': ([a]) => t('目前的 schema 沒有「{0}」', 'There is no {0} in the current schema', a),
+  'unknown-column': ([a, b]) => t('「{0}」沒有「{1}」這個欄位', '{0} has no column {1}', b, a),
+  'null-compare': ([a]) => t('與 NULL 比較永遠不成立，請改用 {0}', 'A comparison with NULL is never true; use {0}', a),
+  'no-where': ([a]) => t('{0} 沒有 WHERE，會影響所有資料列', '{0} without WHERE changes every row', a),
   'no-join': () => t('資料表之間沒有連接條件，會產生所有組合', 'No condition joins these tables, so every combination is returned'),
-  'same-alias': ([a]) => t(`「${a}」重複使用`, `${a} is used twice`),
-  'values-count': ([a, b]) => t(`欄位有 ${a} 個，值有 ${b} 個`, `${a} columns but ${b} values`),
+  'same-alias': ([a]) => t('「{0}」重複使用', '{0} is used twice', a),
+  'values-count': ([a, b]) => t('欄位有 {0} 個，值有 {1} 個', '{0} columns but {1} values', a, b),
   unclosed: () => t('引號或註解沒有結尾', 'This quote or comment is not closed'),
   paren: () => t('括號不成對', 'Unbalanced parenthesis')
 }
@@ -190,7 +187,7 @@ function about(
     g.append(r)
   }
   box.append(g)
-  if (tb.columns.length > 20) box.append(el('div', t(`還有 ${tb.columns.length - 20} 欄`, `${tb.columns.length - 20} more`), 'dim'))
+  if (tb.columns.length > 20) box.append(el('div', t('還有 {0} 欄', '{0} more', tb.columns.length - 20), 'dim'))
   return box
 }
 /** Underlines a name while the key for following it is held. */
@@ -253,6 +250,8 @@ export function SqlEditor({
   const box = useRef<HTMLDivElement>(null),
     view = useRef<EditorView | null>(null),
     lang = useRef(new Compartment()),
+    words = useRef(new Compartment()),
+    own = () => [phrases(), ...(hint ? [placeholder(hint)] : [])],
     look = useRef(new Compartment()),
     cb = useRef({ onChange, onRun, onRunAll, onFormat, kind, model, joins, defaultSchema, onDefine })
   cb.current = { onChange, onRun, onRunAll, onFormat, kind, model, joins, defaultSchema, onDefine }
@@ -375,11 +374,10 @@ export function SqlEditor({
           syntaxHighlighting(colors),
           lang.current.of(language()),
           look.current.of(dark()),
-          phrases(),
+          words.current.of(own()),
           keymap.of([...closeBracketsKeymap, ...defaultKeymap, ...searchKeymap, ...historyKeymap, ...completionKeymap, indentWithTab]),
           EditorState.readOnly.of(!!readOnly),
           EditorState.allowMultipleSelections.of(true),
-          ...(hint ? [placeholder(hint)] : []),
           EditorView.updateListener.of((u) => {
             if (u.docChanged && !silent.current) cb.current.onChange?.(u.state.doc.toString())
             // A space opens no list by itself.
@@ -426,6 +424,7 @@ export function SqlEditor({
     }
   }, [])
   const silent = useRef(false)
+  useEffect(() => view.current?.dispatch({ effects: words.current.reconfigure(own()) }), [tag(), hint])
   useEffect(() => {
     const v = view.current
     if (!v) return
@@ -436,7 +435,7 @@ export function SqlEditor({
   }, [kind, schema, defaultSchema])
   useEffect(() => {
     if (view.current && model) forceLinting(view.current)
-  }, [model])
+  }, [model, tag()])
   // Only a change from outside, such as the file being written on disk, replaces the text. Comparing with `value` on
   // every render would put back what the person had typed one keystroke ago.
   useEffect(() => {

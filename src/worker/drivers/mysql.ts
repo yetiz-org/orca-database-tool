@@ -188,7 +188,7 @@ class MyConnection implements Connection {
         if (batch.length >= 500) flush()
       })
       q.on('error', (e: any) => {
-        failed ??= new DbError(e.sqlMessage ?? e.message, { code: e.code, pos: position(sql, e.sqlMessage) })
+        failed ??= new DbError(e.sqlMessage ?? e.message, { code: e.code, pos: position(sql, e.sqlMessage), theirs: e.sqlMessage })
       })
       const settle = () => busy.then(() => (failed ? fail(failed) : ok(affected !== undefined && !cols.length ? { affected } : {})), fail)
       q.on('end', () => {

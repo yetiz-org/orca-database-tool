@@ -36,7 +36,7 @@ export function setOutput(p: Partial<Output>): void {
 }
 
 /** Name, file ending and type; the groups of the menu. */
-const GROUPS: [ExportFormat, string, string, string][][] = [
+const groups = (): [ExportFormat, string, string, string][][] => [
   [
     ['csv', 'CSV', 'csv', 'text/csv'],
     ['tsv', 'TSV', 'tsv', 'text/tab-separated-values'],
@@ -62,9 +62,9 @@ const GROUPS: [ExportFormat, string, string, string][][] = [
     ['template', t('自訂範本', 'Your own template'), 'txt', 'text/plain']
   ]
 ]
-export const FORMATS = GROUPS.flat()
-const TEXT = t('文字（Tab 分隔）', 'Text with tabs')
-export const nameOf = (f: Output['format']): string => (f === 'text' ? TEXT : FORMATS.find((x) => x[0] === f)![1])
+export const formats = () => groups().flat()
+export const nameOf = (f: Output['format']): string =>
+  f === 'text' ? t('文字（Tab 分隔）', 'Text with tabs') : formats().find((x) => x[0] === f)![1]
 
 /** Every format to copy in. `key`: whether the rows have one, which UPDATE needs. */
 export function copyItems(key: boolean, run: (f: CopyFormat) => unknown, now?: Output['format']): MenuItem[] {
@@ -74,7 +74,7 @@ export function copyItems(key: boolean, run: (f: CopyFormat) => unknown, now?: O
     disabled: f === 'sql-update' && !key,
     run: () => run(f)
   })
-  return [item('text'), null, ...GROUPS.flatMap((g) => [...g.flatMap(([f]) => (f === 'xlsx' ? [] : [item(f)])), null])]
+  return [item('text'), null, ...groups().flatMap((g) => [...g.flatMap(([f]) => (f === 'xlsx' ? [] : [item(f)])), null])]
 }
 /** Chooses what copying gives, and what an export starts with. */
 export function FormatPick({ canUpdate, onExport }: { canUpdate: boolean; onExport?: (() => unknown) | undefined }) {

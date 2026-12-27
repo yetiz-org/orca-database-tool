@@ -33,13 +33,15 @@ export async function connectAll(l: DataSource[]): Promise<void> {
   const off = l.filter((s) => !connected.value.includes(s.id)),
     r = await Promise.allSettled(off.map((s) => call('tree.schemas', { ds: s.id })))
   // One that was disconnected meanwhile is no news.
-  const bad = r.flatMap((x, i) => (x.status === 'rejected' && x.reason?.code !== 'CLOSED' ? [`${off[i]!.name}: ${String(x.reason?.message).split('\n')[0]}`] : []))
+  const bad = r.flatMap((x, i) =>
+    x.status === 'rejected' && x.reason?.code !== 'CLOSED' ? [`${off[i]!.name}: ${String(x.reason?.message).split('\n')[0]}`] : []
+  )
   if (bad.length) toast(`${t('沒有連上：', 'Not connected:')}\n${bad.join('\n')}`, 'error')
 }
 export function loseTx(l: DataSource[]): Promise<boolean> {
   const names = l.map((s) => s.name).join(', ')
   return confirmBox({
-    title: t(`中斷 ${names}？`, `Disconnect ${names}?`),
+    title: t('中斷 {0}？', 'Disconnect {0}?', names),
     text: t('還有未提交的交易，中斷後會全部復原。', 'A transaction is still open; its changes will be lost.'),
     ok: t('中斷並復原', 'Disconnect'),
     danger: true
@@ -64,7 +66,7 @@ export async function removeSources(l: DataSource[]): Promise<void> {
   const names = l.map((s) => s.name).join(', ')
   if (
     !(await confirmBox({
-      title: t(`移除資料來源 ${names}？`, `Remove data source ${names}?`),
+      title: t('移除資料來源 {0}？', 'Remove data source {0}?', names),
       text: t(
         '只會移除連線設定與已存的密碼，資料庫本身不受影響。',
         'Only the connection settings and saved password are removed; the database is not touched.'

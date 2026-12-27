@@ -1,7 +1,7 @@
 import { isMy, isPg, literal, quoteId } from '../shared/dialects.ts'
 import { familyOf, skipToken, splitStatements, stripLeading } from '../shared/split.ts'
 import type { DbKind } from '../shared/types.ts'
-import { type Connection, DbError } from './drivers/base.ts'
+import { type Connection, DbError, theirsOf } from './drivers/base.ts'
 import { quiet } from './transfer.ts'
 
 const PIECE = 1 << 18
@@ -80,7 +80,7 @@ export class Script {
       this.statements++
     } catch (e: any) {
       const why = `Line ${line}: ${e.message}\n${sql.length > 200 ? sql.slice(0, 200) + '…' : sql}`
-      if (!this.o.optional?.test(sql)) throw new DbError(why, e.code ? { code: e.code } : {})
+      if (!this.o.optional?.test(sql)) throw new DbError(why, { code: e.code, theirs: theirsOf(e) })
       this.failed.push(why)
     }
   }

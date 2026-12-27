@@ -91,6 +91,8 @@ export interface DataSource {
   /** The only databases to list, besides the one it connects to; schemas or keyspaces where those are the top level. */
   databases?: string[]
   readOnly?: boolean
+  /** What is in it matters: consoles begin with manual commits, and what deletes has to be confirmed by its name. */
+  careful?: boolean
 }
 
 export interface Secrets {
@@ -229,6 +231,8 @@ export interface StatementResult {
   result?: ResultSet
   messages?: string[]
   error?: string
+  /** The part of the error that the database itself said, which is not translated. */
+  theirs?: string
   /** 1-based offset of the error inside `sql`, when the database reports it. */
   errorPos?: number
 }
@@ -241,6 +245,7 @@ export interface JobState {
   current: number
   total: number
   error?: string
+  theirs?: string
   /** Free-form progress for exports, imports and searches. */
   progress?: string
   value?: unknown
@@ -265,6 +270,37 @@ export interface HistoryItem {
   ok: boolean
   rows?: number
   /** An agent asked for it. */ agent?: boolean
+}
+
+/** The table behind a result, and which of its columns stand where. */
+export interface EditableResult {
+  ref: ObjRef
+  key: string[]
+  /** Where the key stands in the result. */ keyAt: number[]
+  /** By place in the result: null for what cannot be edited. */ columns: ((Column & { nullable: boolean }) | null)[]
+}
+/** A query with a name, kept on this computer. */
+export interface SavedQuery {
+  id: string
+  name: string
+  sql: string
+  ds?: string
+  catalog?: string
+  schema?: string
+  at: number
+}
+/** `ds` is without the place it is used from. */
+export interface Marks {
+  pins: { ds: string; ref: ObjRef }[]
+  /** The latest first. */ recent: { ds: string; ref: ObjRef }[]
+  queries: SavedQuery[]
+}
+/** How a person left a table: kept for the next time it is opened. */
+export interface TableLook {
+  widths?: Record<string, number>
+  hidden?: string[]
+  /** The columns up to this one stay in sight. '' for none. */ frozen?: string
+  /** Filters used before, the latest first. */ past?: string[]
 }
 
 /** One row edit in a data grid. */

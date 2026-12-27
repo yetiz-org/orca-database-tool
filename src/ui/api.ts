@@ -31,6 +31,7 @@ export function uuid(): string {
   b[8] = (b[8]! & 63) | 128
   return [...b].map((x, i) => ([4, 6, 8, 10].includes(i) ? '-' : '') + x.toString(16).padStart(2, '0')).join('')
 }
+/** Its message is in the language of the interface already. */
 export class ApiError extends Error {
   code?: string
   pos?: number
@@ -59,7 +60,7 @@ export async function call<K extends keyof Methods>(m: K, ...args: Params<K>): P
     r = await send({ m, pc: id })
   }
   if (r.error) {
-    const e = new ApiError(said(r.error.message))
+    const e = new ApiError(said(r.error.message, r.error.theirs))
     if (r.error.code) e.code = r.error.code
     if (r.error.pos) e.pos = r.error.pos
     throw e
@@ -72,8 +73,8 @@ export async function call<K extends keyof Methods>(m: K, ...args: Params<K>): P
 export async function follow(id: string, onState: (s: JobState) => void = () => {}): Promise<JobState> {
   for (;;) {
     const s = await call('job.wait', { id })
-    for (const x of s.statements) if (x.error) x.error = said(x.error)
-    if (s.error) s.error = said(s.error)
+    for (const x of s.statements) if (x.error) x.error = said(x.error, x.theirs)
+    if (s.error) s.error = said(s.error, s.theirs)
     onState(s)
     if (s.done) return s
   }
@@ -81,7 +82,7 @@ export async function follow(id: string, onState: (s: JobState) => void = () => 
 export async function runJob<T>(id: string, onState?: (s: JobState) => void): Promise<T> {
   const s = await follow(id, onState)
   if (s.error) {
-    const e = new ApiError(said(s.error))
+    const e = new ApiError(s.error)
     const c = (s.value as { code?: string } | undefined)?.code
     if (c) e.code = c
     throw e

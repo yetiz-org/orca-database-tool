@@ -130,8 +130,10 @@ class TdsConn implements Connection {
                 : line === 1
                   ? 1
                   : 0
+            const text = errors.map((x) => x.message).join('\n')
             return fail(
-              new DbError(errors.length ? errors.map((x) => x.message).join('\n') : e.message, {
+              new DbError(text || e.message, {
+                theirs: text,
                 code: String(first.number ?? e.code ?? ''),
                 pos
               })

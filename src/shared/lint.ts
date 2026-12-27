@@ -326,6 +326,76 @@ export function aliasOf(sql: string, alias: string, kind: DbKind): string | unde
     }
   return undefined
 }
+/** What a query reads, when that is one table and nothing but its rows as they are. */
+export interface PlainSelect {
+  /** As it is written, or folded the way the database does it for a name without quotes. */ name: string
+  schema?: string
+  /** By place in the result: `*` for all there are, a name, or undefined for what is worked out. */ columns: (string | undefined)[]
+}
+export function plainSelect(sql: string, kind: DbKind): PlainSelect | undefined {
+  if (splitStatements(sql, kind).length !== 1) return undefined
+  const { list, open } = tokens(sql, kind, 0),
+    L = list.filter((x, i) => x.k !== ';' || i < list.length - 1),
+    name = (x: Tok) => (x.k && familyOf(kind) === 'pg' ? x.v.toLowerCase() : x.k && kind === 'oracle' ? x.v.toUpperCase() : x.v)
+  if (open || L[0]?.k !== 'SELECT') return undefined
+  // At the top only: a subquery in a condition changes nothing about whose rows these are.
+  let depth = 0
+  const top = L.map((x) => {
+      if (x.k === ')') depth--
+      const at = depth
+      if (x.k === '(') depth++
+      return at === 0
+    }),
+    at = L.findIndex((x, i) => top[i] && x.k === 'FROM')
+  if (
+    at < 0 ||
+    L.some(
+      (x, i) =>
+        top[i] &&
+        /^(JOIN|UNION|EXCEPT|INTERSECT|MINUS|GROUP|HAVING|DISTINCT|UNIQUE|INTO|WINDOW|QUALIFY|CONNECT|PIVOT|UNPIVOT|APPLY|LATERAL|WITH|FINAL)$/.test(
+          x.k
+        )
+    )
+  )
+    return undefined
+  let i = at + 1
+  if (L[i]?.k === 'ONLY') i++
+  const parts: string[] = []
+  for (; L[i]?.t === 'id'; i += 2) {
+    parts.push(name(L[i]!))
+    if (L[i + 1]?.k !== '.') {
+      i++
+      break
+    }
+  }
+  if (!parts.length || parts.length > 2 || L[i]?.k === '(') return undefined
+  const own = parts.at(-1)!,
+    called = new Set([own])
+  if (L[i]?.k === 'AS') i++
+  if (L[i]?.t === 'id' && !STOP.has(L[i]!.k)) {
+    called.clear()
+    called.add(name(L[i++]!))
+  }
+  // Another table, or something nobody thought of.
+  if (L[i] && !/^(WHERE|ORDER|LIMIT|OFFSET|FETCH|FOR|OPTION)$/.test(L[i]!.k)) return undefined
+  const items: Tok[][] = [[]]
+  let j = 1
+  if (L[j]?.k === 'ALL') j++
+  if (L[j]?.k === 'TOP') j += L[j + 1]?.k === '(' ? L.slice(j).findIndex((x) => x.k === ')') + 1 : 2
+  for (; j < at; j++)
+    if (top[j] && L[j]!.k === ',') items.push([])
+    else items.at(-1)!.push(L[j]!)
+  const columns = items.map((l) => {
+    const x = l[1]?.k === '.' && called.has(name(l[0]!)) ? l.slice(2) : l
+    if (x.length === 1 && x[0]!.k === '*') return '*'
+    const [c, a, b] = x
+    return c?.t === 'id' &&
+      (x.length === 1 || (x.length === 2 && a!.t === 'id') || (x.length === 3 && a!.k === 'AS' && (b!.t === 'id' || b!.t === 'str')))
+      ? name(c)
+      : undefined
+  })
+  return { name: own, ...(parts.length > 1 ? { schema: parts[0]! } : {}), columns }
+}
 /** What can stand after the ON just before `pos`, by the foreign keys between the table joined last and those before it. */
 export function joinConditions(sql: string, pos: number, kind: DbKind, model: TableInfo[]): string[] {
   const L = tokens(sql.slice(0, pos), kind, 0).list,

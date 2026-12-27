@@ -227,7 +227,7 @@ export function Form({
             <option key={h.alias} value={`a:${h.alias}`} disabled={!!h.unsupported}>
               {h.alias} · {h.user}@{h.host}
               {h.port === 22 ? '' : `:${h.port}`}
-              {h.jump.length ? t(`（經由 ${h.jump.join(' → ')}）`, ` (via ${h.jump.join(' → ')})`) : ''}
+              {h.jump.length ? t('（經由 {0}）', ' (via {0})', h.jump.join(' → ')) : ''}
               {h.unsupported ? ` · ${t('不支援', 'not supported:')} ${h.unsupported}` : ''}
             </option>
           ))}
@@ -252,7 +252,7 @@ export function Form({
     }
   /** What is about this entry, or about the way to the server, and so in no URL. */
   const own = () => {
-    const { color, direct, folder, folderColor, readOnly, ssh, session, projects: p } = s
+    const { color, careful, direct, folder, folderColor, readOnly, ssh, session, projects: p } = s
     return {
       projects: undefined,
       ...(ssh ? { ssh } : {}),
@@ -262,6 +262,7 @@ export function Form({
       ...(folder ? { folder } : {}),
       ...(folderColor ? { folderColor } : {}),
       ...(readOnly ? { readOnly } : {}),
+      ...(careful ? { careful } : {}),
       ...(p ? { projects: p } : {})
     } as Partial<DataSource>
   }
@@ -550,7 +551,7 @@ export function Form({
                       <Btn
                         kind="line"
                         icon="save"
-                        label={t(`從 Maven Central 下載驅動程式`, 'Download driver from Maven Central')}
+                        label={t('從 Maven Central 下載驅動程式', 'Download driver from Maven Central')}
                         disabled={!!state.busy}
                         onClick={download}
                       />
@@ -622,7 +623,7 @@ export function Form({
                     class="in"
                     style={{ flex: 'none', width: 78 }}
                     type="number"
-                    aria-label="Port"
+                    aria-label={t('連接埠', 'Port')}
                     value={s.port}
                     onInput={(e) => set({ port: Number(e.currentTarget.value) })}
                   />
@@ -678,8 +679,9 @@ export function Form({
                   {by && !s.direct && onLoopback(s) && (
                     <Hint
                       text={t(
-                        `在 ${by} 上，localhost 是另一台資料庫伺服器，所以這裡的密碼只用於從 ${by} 連線。`,
-                        `On ${by}, localhost is another server, so this password is only used for connections from ${by}.`
+                        '在 {0} 上，localhost 是另一台資料庫伺服器，所以這裡的密碼只用於從 {0} 連線。',
+                        'On {0}, localhost is another server, so this password is only used for connections from {0}.',
+                        by
                       )}
                     />
                   )}
@@ -836,7 +838,7 @@ export function Form({
                         class="in"
                         style={{ flex: 'none', width: 78 }}
                         type="number"
-                        aria-label="SSH port"
+                        aria-label={t('SSH 連接埠', 'SSH port')}
                         value={ssh.port}
                         onInput={(e) => set({ ssh: { ...ssh, port: Number(e.currentTarget.value) } })}
                       />
@@ -931,6 +933,11 @@ export function Form({
               <input type="checkbox" checked={!!s.readOnly} onChange={(e) => set({ readOnly: e.currentTarget.checked })} />
               {t('只允許查詢，擋下所有寫入', 'Allow queries only and refuse every write')}
             </label>
+            <label>{t('正式環境', 'Needs care')}</label>
+            <label class="chk">
+              <input type="checkbox" checked={!!s.careful} onChange={(e) => set({ careful: e.currentTarget.checked })} />
+              {t('預設手動提交，刪除或清空前要輸入連線名稱', 'Manual commits by default; deleting asks for the name of the connection')}
+            </label>
             <label>{t('顏色', 'Colour')}</label>
             <Swatches value={s.color} set={(color) => set({ color })} />
             <label>{t('群組', 'Group')}</label>
@@ -952,12 +959,12 @@ export function Form({
                 />
               </>
             )}
-            <label>Session</label>
+            <label>{t('Session', 'Session')}</label>
             <div class="row">
               <select
                 class="sel"
                 style={{ maxWidth: 'none', flex: 1 }}
-                aria-label="Session"
+                aria-label={t('Session', 'Session')}
                 value={s.session?.shared ? 'all' : ''}
                 onChange={(e) => ses({ shared: e.currentTarget.value === 'all' })}
               >

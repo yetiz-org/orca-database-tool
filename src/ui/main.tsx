@@ -22,6 +22,7 @@ import {
   doc,
   failed,
   inView,
+  language,
   mode,
   narrow,
   openConsole,
@@ -83,6 +84,17 @@ function View({ tab }: { tab: Tab }) {
       return <Accounts tab={tab} />
   }
 }
+/** What the plugin itself named is in the language of today, not of the day it was opened. */
+const titleOf = (x: Tab): string =>
+  x.kind === 'compare'
+    ? t('比較結構', 'Compare')
+    : x.kind === 'history'
+      ? t('歷史', 'History')
+      : x.kind === 'accounts'
+        ? t('使用者與權限', 'Users')
+        : x.kind === 'search'
+          ? t('搜尋 {0}', 'Search {0}', x.schema)
+          : x.title
 const whereOf = (x: Tab) => ('ref' in x ? [x.ref.catalog, x.ref.schema].filter(Boolean).join('.') : '')
 let asking = false
 async function close(tabs: Tab[]): Promise<void> {
@@ -106,7 +118,7 @@ async function closeAsked(tabs: Tab[]): Promise<void> {
     bad.length &&
     !(await confirmBox({
       title: t('關閉分頁？', 'Close tab?'),
-      text: bad.map((x) => `${x.title}${t('：', ': ')}${why(x)}`).join('\n') + t('。關閉後會捨棄。', '. Closing discards it.'),
+      text: bad.map((x) => `${titleOf(x)}${t('：', ': ')}${why(x)}`).join('\n') + t('。關閉後會捨棄。', '. Closing discards it.'),
       ok: t('捨棄並關閉', 'Discard and close'),
       danger: true,
       // Of one, when that is all there is to lose.
@@ -262,10 +274,10 @@ function Tabs() {
               on={x.id === d.active}
               icon={ICON[x.kind]}
               color={'ds' in x ? resolveDs(x)?.color : undefined}
-              name={x.title}
+              name={titleOf(x)}
               // The same name in another schema.
               where={tabs.some((y) => y.title === x.title && whereOf(y) !== whereOf(x)) ? whereOf(x) : ''}
-              title={`${x.title}${'dsName' in x && x.dsName ? ` · ${x.dsName}` : ''}`}
+              title={`${titleOf(x)}${'dsName' in x && x.dsName ? ` · ${x.dsName}` : ''}`}
               pick={() => setDoc((o) => ({ ...o, active: x.id }))}
               shut={() => close([x])}
               others={() => close(tabs.filter((y) => y !== x))}
@@ -337,8 +349,9 @@ function App() {
         <div class="note" style={{ margin: 8 }}>
           <p style={{ marginTop: 0 }}>
             {t(
-              `這個工作區在另一台機器，外掛沒能在中間開啟工作台。請按分頁列的 +，選「資料庫工作台」一次：「${name}」會在那裡開啟，之後也都會開在中間。`,
-              `This workspace is on another machine, and the plugin could not open the workbench in the main area. Press + in the tab bar and choose Database Workbench once: “${name}” opens there, and so does everything after it.`
+              '這個工作區在另一台機器，外掛沒能在中間開啟工作台。請按分頁列的 +，選「Database Workbench」一次：「{0}」會在那裡開啟，之後也都會開在中間。',
+              'This workspace is on another machine, and the plugin could not open the workbench in the main area. Press + in the tab bar and choose Database Workbench once: “{0}” opens there, and so does everything after it.',
+              name
             )}
           </p>
           {stays?.why && <p class="dim">{stays.why}</p>}
@@ -386,6 +399,8 @@ function App() {
   )
 }
 function Root() {
+  // Everything is drawn again in another language, and nothing is lost: results, edits and typed SQL stay.
+  useCell(language)
   const [state, set] = useState<'loading' | 'ready' | string>('loading')
   const go = () => {
     set('loading')

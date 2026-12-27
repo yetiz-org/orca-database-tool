@@ -12,7 +12,7 @@ export interface RpcRequest {
 export interface RpcReply {
   s?: string
   more?: { id: string; n: number }
-  error?: { message: string; code?: string; pos?: number }
+  error?: { message: string; code?: string; pos?: number; /** What the database said in it. */ theirs?: string }
 }
 
 const MAX_PART = 900_000

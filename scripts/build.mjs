@@ -29,6 +29,8 @@ const ui = await build({
   jsx: 'automatic',
   jsxImportSource: 'preact',
   outdir: dist,
+  // Every other script would take six characters for one.
+  charset: 'utf8',
   loader: { '.css': 'css' },
   metafile: true,
   define: { 'process.env.NODE_ENV': '"production"' }

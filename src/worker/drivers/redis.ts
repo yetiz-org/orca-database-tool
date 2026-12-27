@@ -1,6 +1,6 @@
 import { Redis } from 'ioredis'
 import type { Cell, Column, ObjInfo } from '../../shared/types.ts'
-import { DbError, type ConnectConfig, type Connection, type Driver, type RunInfo, type RunOptions, type Sink } from './base.ts'
+import { DbError, type ConnectConfig, type Connection, type Driver, type RunInfo, type RunOptions, type Sink, quoted } from './base.ts'
 
 /** A command line split the way redis-cli does it. */
 function splitCommand(line: string): string[] {
@@ -65,7 +65,7 @@ class RedisConnection implements Connection {
       r = await (this.redis as any).callBuffer(args[0]!, ...args.slice(1))
     } catch (e: any) {
       if (/Connection is closed/.test(e.message)) this.open = false
-      throw new DbError(e.message)
+      throw new DbError(e.message, quoted(e))
     }
     if (Array.isArray(r)) {
       let rows: Cell[][]

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { aliasOf, joinConditions, lint, nameAt } from '../../src/shared/lint.ts'
+import { aliasOf, joinConditions, lint, nameAt, plainSelect } from '../../src/shared/lint.ts'
 import type { DbKind, TableInfo } from '../../src/shared/types.ts'
 
 const T = (name: string, ...cols: string[]): TableInfo => ({
@@ -115,4 +115,38 @@ test('a join is offered the foreign keys between its tables', () => {
     'select 1'
   ])
     assert.deepEqual(f(none), [], none)
+})
+test('whose rows a query shows', () => {
+  const f = (sql: string, kind: DbKind = 'postgres') => plainSelect(sql, kind)
+  assert.deepEqual(f('select * from Orders;'), { name: 'orders', columns: ['*'] })
+  assert.deepEqual(f('select * from Orders', 'oracle'), { name: 'ORDERS', columns: ['*'] })
+  assert.deepEqual(f('select * from `Orders` limit 5', 'mysql'), { name: 'Orders', columns: ['*'] })
+  assert.deepEqual(
+    f(
+      'select o.ID, "Ship To", o.total as t, total + 1, upper(name) n, count(*) over () from shop."Orders" as o where id in (select 1 from a join b on true) order by 1'
+    ),
+    {
+      name: 'Orders',
+      schema: 'shop',
+      columns: ['id', 'Ship To', 'total', undefined, undefined, undefined]
+    }
+  )
+  assert.deepEqual(f('select top (5) id, x.name from t', 'sqlserver'), { name: 't', columns: ['id', undefined] })
+  for (const no of [
+    'select 1',
+    'select * from a, b',
+    'select * from a join b on true',
+    'select distinct a from t',
+    'select a from t group by a',
+    'select * from t union select * from u',
+    'with t as (select 1) select * from t',
+    'select * from (select 1) t',
+    'select * from f(1)',
+    'select * from x.y.z',
+    'select * into u from t',
+    'select * from t; select 2',
+    'delete from t returning *',
+    "select * from t where a = 'x"
+  ])
+    assert.equal(f(no), undefined, no)
 })

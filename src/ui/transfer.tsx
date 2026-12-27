@@ -3,9 +3,9 @@ import { DIALECTS, kindOfType } from '../shared/dialects.ts'
 import { type Parsed, guessDelimiter, guessTypes, parseDelimited, parseJsonRows, typeFor } from '../shared/formats.ts'
 import type { Cell, Column, DataSource, ExportFormat, ObjRef, TableInfo } from '../shared/types.ts'
 import { call, host, runJob } from './api.ts'
-import { nRows, t } from './i18n.ts'
-import { FORMATS, Fields, type Output, output, setOutput } from './formats.tsx'
-import { Btn, Dlg, Hint, Spin, confirmBox, openDialog } from './kit.tsx'
+import { num, said, t } from './i18n.ts'
+import { formats, Fields, type Output, output, setOutput } from './formats.tsx'
+import { Btn, Dlg, Hint, Spin, byName, confirmBox, openDialog } from './kit.tsx'
 import { failed, toast } from './store.ts'
 
 type From = Parameters<typeof startExport>[0]['from']
@@ -60,7 +60,7 @@ function Export({ o: { ds, from: from0, name, ref, key, title }, close }: { o: E
       : o.format === 'text' || (o.format === 'sql-update' && !key?.length)
         ? 'csv'
         : o.format,
-    [, , ext, mimeType] = FORMATS.find((x) => x[0] === format)!
+    [, , ext, mimeType] = formats().find((x) => x[0] === format)!
   const [target, setTarget] = useState(ref?.name ?? 'table')
   const [dump, setDump] = useState({ ddl: true, data: true, empty: false }),
     [state, setState] = useState<{
@@ -216,11 +216,13 @@ function Export({ o: { ds, from: from0, name, ref, key, title }, close }: { o: E
                 value={format}
                 onChange={(e) => set({ ...o, format: e.currentTarget.value as ExportFormat })}
               >
-                {FORMATS.filter(([f]) => f !== 'sql-update' || key?.length).map(([f, l]) => (
-                  <option value={f} key={f}>
-                    {l}
-                  </option>
-                ))}
+                {formats()
+                  .filter(([f]) => f !== 'sql-update' || key?.length)
+                  .map(([f, l]) => (
+                    <option value={f} key={f}>
+                      {l}
+                    </option>
+                  ))}
               </select>
               <Fields o={o} set={(p) => set({ ...o, ...p })} only={format} />
               {sqlOut && !ref && (
@@ -270,7 +272,7 @@ function Import({
     try {
       return json ? parseJsonRows(file.text) : parseDelimited(file.text, { delimiter, header, nullText: nul })
     } catch (e) {
-      return { error: (e as Error).message }
+      return { error: said((e as Error).message) }
     }
   }, [file, delimiter, header, nul])
   const data = parsed && 'rows' in parsed ? parsed : undefined,
@@ -318,9 +320,10 @@ function Import({
       truncate &&
       !(await confirmBox({
         title: t('匯入前清空資料表？', 'Empty the table first?'),
-        text: t(`${ref!.name} 現有的資料會全部刪除。`, `All rows now in ${ref!.name} will be deleted.`),
+        text: t('{0} 現有的資料會全部刪除。', 'All rows now in {0} will be deleted.', ref!.name),
         ok: t('清空並匯入', 'Empty and import'),
-        danger: true
+        danger: true,
+        ...byName(ds)
       }))
     )
       return
@@ -359,7 +362,7 @@ function Import({
         setBusy(`${Math.min(rows.length, i + 1000)} / ${rows.length}`)
       }
       const n = await call('import.close', { id, commit: true })
-      toast(t(`已匯入 ${n} 列`, `Imported ${nRows(n)}`))
+      toast(t('已匯入 {0} 列', n === 1 ? 'Imported {0} row' : 'Imported {0} rows', num(n)))
       close(true)
     } catch (e) {
       if (id) await call('import.close', { id, commit: false }).catch(() => {})
@@ -383,7 +386,11 @@ function Import({
           <Btn kind="line" label={t('取消', 'Cancel')} disabled={!!busy} onClick={() => close()} />
           <Btn
             kind="go"
-            label={data ? t(`匯入 ${data.rows.length} 列`, `Import ${nRows(data.rows.length)}`) : t('匯入', 'Import')}
+            label={
+              data
+                ? t('匯入 {0} 列', data.rows.length === 1 ? 'Import {0} row' : 'Import {0} rows', num(data.rows.length))
+                : t('匯入', 'Import')
+            }
             disabled={!data?.rows.length || !used.length || dup || !!busy || (!ref && !name)}
             onClick={go}
           />

@@ -3,7 +3,8 @@ import { formatRows } from '../shared/formats.ts'
 import type { Cell, Column, DbKind, ObjRef } from '../shared/types.ts'
 import { copyText } from './api.ts'
 import { type Output, copyItems, output } from './formats.tsx'
-import { t } from './i18n.ts'
+import { num, t } from './i18n.ts'
+import { CellEditor, type Choices } from './celledit.tsx'
 import { Btn, Icon, type MenuItem, drag, mac, mod, openMenu } from './kit.tsx'
 import { failed, toast } from './store.ts'
 
@@ -19,6 +20,11 @@ export interface GridHandle {
   /** Selects a cell and brings it into sight. */
   go(r: number, c: number): void
   focus(): void
+}
+/** How its columns look: widths by `idsOf`, and the last of those that stay in sight. */
+export interface Look {
+  widths: Record<string, number>
+  frozen?: string
 }
 interface GridProps {
   columns: Column[]
@@ -49,6 +55,12 @@ interface GridProps {
   /** Ctrl+F. */
   onFind?: () => void
   handle?: { current: GridHandle | null }
+  /** Kept by whoever shows the grid; else it keeps it itself. */
+  look?: Look
+  onLook?: (l: Look) => void
+  /** More for the menu of a column. */
+  head?: (c: number) => MenuItem[]
+  choices?: (r: number, c: number) => Choices | undefined
 }
 
 const ROW = 24,
@@ -59,9 +71,19 @@ const show = (c: Cell): string => (c === null ? 'NULL' : typeof c === 'string' ?
 export function Grid(p: GridProps) {
   const box = useRef<HTMLDivElement>(null)
   const [port, setPort] = useState({ top: 0, left: 0, w: 600, h: 300 })
-  const [widths, setWidths] = useState<Record<string, number>>({})
+  const [own, setOwn] = useState<Look>({ widths: {} }),
+    look = p.look ?? own,
+    latest = useRef(look)
+  latest.current = look
+  const { widths } = look,
+    setLook = (f: (l: Look) => Look) => {
+      latest.current = f(latest.current)
+      if (p.onLook) p.onLook(latest.current)
+      else setOwn(latest.current)
+    }
   const [sel, setSel] = useState<Range | null>(null)
-  const [edit, setEdit] = useState<{ r: number; c: number; text: string } | null>(null)
+  const [edit, setEdit] = useState<{ r: number; c: number; first: string; fresh: boolean; many: { r: number; c: number }[] } | null>(null),
+    typing = useRef('')
   const ended = useRef<typeof edit>(null)
   const select = (s: Range | null) => {
     setSel(s)
@@ -69,7 +91,11 @@ export function Grid(p: GridProps) {
   }
 
   const cols = useMemo(
-    () => p.columns.map((col, i) => ({ col, i, id: `${i}:${col.name}` })).filter((x) => !p.hidden?.has(x.col.name)),
+    () =>
+      p.columns
+        // Results can have two columns of one name.
+        .map((col, i, l) => ({ col, i, id: l.findIndex((x) => x.name === col.name) === i ? col.name : `${col.name}\0${i}` }))
+        .filter((x) => !p.hidden?.has(x.col.name)),
     [p.columns, p.hidden]
   )
   const first = p.count > 0 ? p.row(0) : undefined
@@ -100,6 +126,11 @@ export function Grid(p: GridProps) {
   }, [cols, auto, widths])
   const num = Math.max(38, String(p.count).length * 7.5 + 18),
     total = (layout.at(-1)?.x ?? 0) + (layout.at(-1)?.w ?? 0)
+  /** The columns that stay in sight, as far as they leave room for the others. */
+  const still = Math.max(0, layout.findIndex((x) => x.id === look.frozen) + 1),
+    fits = layout.slice(0, still).findLastIndex((x) => x.x + x.w <= port.w - num - 80) + 1,
+    held = layout.slice(0, fits),
+    heldW = (held.at(-1)?.x ?? 0) + (held.at(-1)?.w ?? 0)
   // Browsers stop placing elements past a certain height, so a very long grid scrolls in proportion.
   const real = p.count * ROW,
     tall = Math.min(real, MAX_PX),
@@ -108,7 +139,9 @@ export function Grid(p: GridProps) {
     r0 = Math.max(0, Math.floor(topPx / ROW) - 4),
     r1 = Math.min(p.count, Math.ceil((topPx + port.h) / ROW) + 4)
   const shift = port.top - topPx
-  const seen = layout.filter((c) => c.x + c.w >= port.left - 200 && c.x <= port.left + port.w + 200)
+  // Those that stay come first: they stand in the row, and the others are placed over it.
+  const seen = [...held, ...layout.slice(fits).filter((c) => c.x + c.w >= port.left - 200 && c.x <= port.left + port.w + 200)],
+    stays = (id: string) => held.some((x) => x.id === id)
 
   useLayoutEffect(() => {
     const el = box.current!,
@@ -132,8 +165,8 @@ export function Grid(p: GridProps) {
     const y = r * ROW
     if (y < topPx) el.scrollTop = y / scale
     else if (y + ROW > topPx + port.h - HEAD - 12) el.scrollTop = (y + ROW - port.h + HEAD + 12) / scale
-    if (l) {
-      if (l.x < port.left) el.scrollLeft = l.x
+    if (l && !stays(l.id)) {
+      if (l.x < port.left + heldW) el.scrollLeft = l.x - heldW
       else if (l.x + l.w > port.left + port.w - num) el.scrollLeft = l.x + l.w - port.w + num
     }
   }
@@ -188,7 +221,7 @@ export function Grid(p: GridProps) {
                 },
                 g.rows
               )
-      if (copyText(text)) toast(t(`已複製 ${g.rows.length} 列`, `Copied ${g.rows.length} row(s)`))
+      if (copyText(text)) toast(t('已複製 {0} 列', 'Copied {0} row(s)', g.rows.length))
       else toast(t('無法複製，請再按一次', 'Could not copy; try again'), 'warn')
     } catch (e) {
       failed(e)
@@ -200,22 +233,32 @@ export function Grid(p: GridProps) {
       p.onOpen?.(r, c)
       return
     }
-    const have = p.row(r)?.[c]
-    const start = (v: Cell | undefined) => setEdit({ r, c, text: text ?? (v === null || v === undefined ? '' : String(v)) })
+    const have = p.row(r)?.[c],
+      // One of several selected cells stands for all of them.
+      all = sel && inSel(r, c) ? cellsOf(sel).filter((x) => p.editable!(x.r, x.c)) : [],
+      many = all.length > 1 ? all : [{ r, c }]
+    const start = (v: Cell | undefined) => {
+      const first = text ?? (v === null || v === undefined ? '' : String(v))
+      typing.current = first
+      setEdit({ r, c, first, fresh: text !== undefined, many })
+    }
     if (text === undefined && p.full) p.full(r, c).then(start, failed)
     else start(have)
   }
-  const finish = (save: boolean, dr = 0, dc = 0) => {
+  const finish = (save: boolean, dr = 0, dc = 0, picked?: { value: Cell }) => {
     // Giving the focus back takes it from the editor, which ends it once more.
     if (!edit || ended.current === edit) return
     ended.current = edit
-    const { r, c, text } = edit,
+    const { r, c, many } = edit,
+      text = typing.current,
       old = p.row(r)?.[c]
     setEdit(null)
     // Leaving a NULL cell untouched must not turn it into an empty string.
-    if (save && !(old === null && text === '') && text !== String(old ?? '')) p.onEdit?.([{ r, c }], text)
+    if (picked) p.onEdit?.(many, picked.value)
+    else if (save && !(old === null && text === '') && text !== String(old ?? '')) p.onEdit?.(many, text)
     box.current?.focus()
-    if (dr || dc) {
+    // The selection stays, to go on with it.
+    if ((dr || dc) && many.length < 2) {
       const i = pos(c) + dc
       pick(Math.max(0, Math.min(p.count - 1, r + dr)), layout[Math.max(0, Math.min(layout.length - 1, i))]!.i, false)
     }
@@ -303,6 +346,41 @@ export function Grid(p: GridProps) {
     }
     e.preventDefault()
   }
+  const width = (id: string, w?: number) =>
+      setLook((l) => {
+        const widths = { ...l.widths }
+        if (w === undefined) delete widths[id]
+        else widths[id] = w
+        return { ...l, widths }
+      }),
+    headItems = (id: string, i: number): MenuItem[] => [
+      ...(p.head ? [...p.head(i), null] : []),
+      look.frozen === id
+        ? { label: t('取消固定欄位', 'Unfreeze columns'), icon: 'lock', run: () => setLook((l) => ({ ...l, frozen: '' })) }
+        : { label: t('固定到這一欄', 'Freeze up to this column'), icon: 'lock', run: () => setLook((l) => ({ ...l, frozen: id })) },
+      ...(look.frozen && look.frozen !== id && still
+        ? [{ label: t('取消固定欄位', 'Unfreeze columns'), run: () => setLook((l) => ({ ...l, frozen: '' })) }]
+        : []),
+      { label: t('依內容調整寬度', 'Fit width to content'), disabled: widths[id] === undefined, run: () => width(id) },
+      {
+        label: t('所有欄位依內容調整寬度', 'Fit all widths to content'),
+        disabled: !Object.keys(widths).length,
+        run: () => setLook((l) => ({ ...l, widths: {} }))
+      },
+      null,
+      {
+        label: t('選取整欄', 'Select column'),
+        disabled: !p.count,
+        run: () => select({ r0: 0, r1: p.count - 1, c0: i, c1: i, r: 0, c: i })
+      },
+      {
+        label: t('複製欄位名稱', 'Copy column name'),
+        icon: 'copy',
+        run: () => {
+          if (copyText(p.columns[i]!.name)) toast(t('已複製', 'Copied'))
+        }
+      }
+    ]
   const needle = p.find?.toLowerCase()
   const ed = edit && layout.find((x) => x.i === edit.c)
   return (
@@ -344,8 +422,9 @@ export function Grid(p: GridProps) {
               <div
                 key={id}
                 role="columnheader"
-                class="hc"
+                class={`hc ${stays(id) ? 'fz' : ''}`}
                 style={{ left: num + x, width: w }}
+                onContextMenu={(e) => openMenu(e, headItems(id, i))}
                 title={`${col.name}\n${col.type}`}
                 onClick={(e) => {
                   if ((e.target as HTMLElement).className === 'rs') return
@@ -366,15 +445,9 @@ export function Grid(p: GridProps) {
                   class="rs"
                   onPointerDown={(e) => {
                     const w0 = w
-                    drag(e, (dx) => setWidths((o) => ({ ...o, [id]: Math.max(36, w0 + dx) })))
+                    drag(e, (dx) => width(id, Math.max(36, w0 + dx)))
                   }}
-                  onDblClick={() =>
-                    setWidths((o) => {
-                      const n = { ...o }
-                      delete n[id]
-                      return n
-                    })
-                  }
+                  onDblClick={() => width(id)}
                 />
               </div>
             )
@@ -403,13 +476,13 @@ export function Grid(p: GridProps) {
               >
                 {p.rowNumber?.(r) ?? r + 1}
               </div>
-              {seen.map(({ col, i, x, w }) => {
+              {seen.map(({ col, i, x, w, id }) => {
                 const v = row?.[i]
                 return (
                   <div
                     key={i}
                     role="gridcell"
-                    class={`c ${col.kind === 'number' ? 'num' : ''} ${inSel(r, i) ? 's' : ''} ${sel?.r === r && sel.c === i ? 'f' : ''} ${p.cellClass?.(r, i) ?? ''} ${needle && v !== undefined && v !== null && String(v).toLowerCase().includes(needle) ? 'hit' : ''}`}
+                    class={`c ${stays(id) ? 'fz' : ''} ${col.kind === 'number' ? 'num' : ''} ${inSel(r, i) ? 's' : ''} ${sel?.r === r && sel.c === i ? 'f' : ''} ${p.cellClass?.(r, i) ?? ''} ${needle && v !== undefined && v !== null && String(v).toLowerCase().includes(needle) ? 'hit' : ''}`}
                     style={{ left: num + x, width: w }}
                     onPointerDown={(e) => {
                       if (e.button === 0) {
@@ -434,40 +507,23 @@ export function Grid(p: GridProps) {
           )
         })}
         {edit && ed && (
-          <textarea
-            class="ed"
-            autofocus
-            value={edit.text}
-            ref={(el) => {
-              if (el && document.activeElement !== el) {
-                el.focus()
-                el.setSelectionRange(el.value.length, el.value.length)
-              }
+          <CellEditor
+            key={`${edit.r},${edit.c}`}
+            column={ed.col}
+            first={edit.first}
+            fresh={edit.fresh}
+            choices={p.choices?.(edit.r, edit.c)}
+            many={edit.many.length}
+            at={{ left: num + ed.x + (stays(ed.id) ? port.left : 0), top: HEAD + edit.r * ROW + shift, width: ed.w }}
+            above={edit.r * ROW - topPx + HEAD + ROW + 240 > port.h && edit.r * ROW - topPx > 240}
+            change={(s) => {
+              typing.current = s
             }}
-            style={{
-              left: num + ed.x,
-              top: HEAD + edit.r * ROW + shift,
-              width: Math.max(ed.w, 160),
-              height: edit.text.includes('\n') || edit.text.length > 60 ? 96 : ROW + 1,
-              lineHeight: edit.text.includes('\n') || edit.text.length > 60 ? '18px' : '20px'
-            }}
-            onInput={(e) => setEdit({ ...edit, text: e.currentTarget.value })}
-            onBlur={() => finish(true)}
-            onKeyDown={(e) => {
-              if (!e.isComposing && e.key === 'Enter' && (mac ? e.metaKey : e.ctrlKey)) return finish(true)
-              e.stopPropagation()
-              if (e.isComposing) return
-              if (e.key === 'Enter' && !e.shiftKey && !e.altKey) {
-                e.preventDefault()
-                finish(true, 1)
-              } else if (e.key === 'Tab') {
-                e.preventDefault()
-                finish(true, 0, e.shiftKey ? -1 : 1)
-              } else if (e.key === 'Escape') {
-                e.preventDefault()
-                setEdit(null)
-                box.current?.focus()
-              }
+            done={(dr, dc, picked) => finish(true, dr, dc, picked)}
+            leave={() => {
+              ended.current = edit
+              setEdit(null)
+              box.current?.focus()
             }}
           />
         )}
@@ -528,7 +584,7 @@ export function FindBox(p: {
             {p.hits.busy
               ? '…'
               : list.length
-                ? `${here < 0 ? '–' : (here + 1).toLocaleString()} / ${list.length.toLocaleString()}${p.hits.more ? '+' : ''}`
+                ? `${here < 0 ? '–' : num(here + 1)} / ${num(list.length)}${p.hits.more ? '+' : ''}`
                 : t('沒有', 'none')}
             {p.hits.but && (
               <span class="warn-t" title={p.hits.but}>

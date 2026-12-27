@@ -72,14 +72,23 @@ public class Bridge {
         break;
       }
       case "RUN": run(f); break;
-      case "BEGIN": db.setAutoCommit(false); if (f[1] != null) db.setTransactionIsolation(level(f[1])); ok(); break;
-      case "COMMIT": db.commit(); db.setAutoCommit(true); ok(); break;
-      case "ROLLBACK": db.rollback(); db.setAutoCommit(true); ok(); break;
+      case "BEGIN":
+        db.setAutoCommit(false);
+        if (f[1] != null) try { db.setTransactionIsolation(level(f[1])); } catch (Exception e) { undo(); throw e; }
+        ok();
+        break;
+      case "COMMIT": try { db.commit(); } catch (Exception e) { undo(); throw e; } db.setAutoCommit(true); ok(); break;
+      case "ROLLBACK": undo(); ok(); break;
       case "SCHEMA": db.setSchema(f[1]); ok(); break;
       case "META": meta(f); break;
       case "CLOSE": db.close(); ok(); OUT.flush(); Runtime.getRuntime().halt(0); break;
       default: throw new IllegalArgumentException("Unknown request " + f[0]);
     }
+  }
+  /** What runs next is committed by itself again. Never without the rollback: the switch alone would commit what is open. */
+  static void undo() throws SQLException {
+    db.rollback();
+    db.setAutoCommit(true);
   }
   static int level(String s) {
     switch (s) { case "READ UNCOMMITTED": return 1; case "READ COMMITTED": return 2; case "REPEATABLE READ": return 4; default: return 8; }

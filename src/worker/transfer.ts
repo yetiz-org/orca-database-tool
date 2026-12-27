@@ -8,7 +8,7 @@ import { type Template, createFormatter, longForOracle, typeFor } from '../share
 import { changeSql } from '../shared/sqlgen.ts'
 import { splitStatements } from '../shared/split.ts'
 import type { Cell, Column, ColumnInfo, ColumnMap, DbKind, ExportFormat, ObjRef, RowChange, TableInfo } from '../shared/types.ts'
-import { aliasType, DbError, type Connection, type Driver, type Sink, query } from './drivers/base.ts'
+import { aliasType, DbError, type Connection, type Driver, type Sink, query, theirsOf } from './drivers/base.ts'
 import { XlsxWriter } from './xlsx.ts'
 
 export const quiet: Sink = { columns() {}, rows: () => true }
@@ -390,7 +390,7 @@ export class RowWriter {
       try {
         for (const x of isCql(this.kind) ? splitStatements(text, this.kind) : [{ text }]) await this.conn.run(x.text, quiet)
       } catch (e: any) {
-        throw new DbError(`Rows ${this.written + 1}–${this.written + n}: ${e.message}`, { code: e.code })
+        throw new DbError(`Rows ${this.written + 1}–${this.written + n}: ${e.message}`, { code: e.code, theirs: theirsOf(e) })
       }
       this.written += n
       n = 0
@@ -409,7 +409,7 @@ export class RowWriter {
         try {
           await this.conn.run(b.sql, quiet, { params: b.params })
         } catch (e: any) {
-          throw new DbError(`Row ${this.written + 1}: ${e.message}`, { code: e.code })
+          throw new DbError(`Row ${this.written + 1}: ${e.message}`, { code: e.code, theirs: theirsOf(e) })
         }
         this.written++
         continue

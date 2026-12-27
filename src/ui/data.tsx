@@ -1,11 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
-import { DIALECTS, literal, numbered, prettyId } from '../shared/dialects.ts'
-import type { Cell, Column, PageResult, RowChange, TableInfo } from '../shared/types.ts'
+import { DIALECTS, isPg, literal, numbered, prettyId } from '../shared/dialects.ts'
+import { type Op, both, condition, countedBy, opsOf } from '../shared/filters.ts'
+import type { Cell, Column, PageResult, TableInfo, TableLook } from '../shared/types.ts'
 import { type ApiError, call, copyText, uuid } from './api.ts'
+import { type Choices, choicesOf } from './celledit.tsx'
+import { filterDialog, opName } from './filter.tsx'
+import { type Edits, type Val, askToSubmit, cellOf, changesOf, copyOf, count, discard, freeze, none, put as putIn, thaw } from './edits.ts'
 import { FormatPick } from './formats.tsx'
 import { geoDialog, isGeo } from './geo.tsx'
 import { FindBox, Grid, type GridHandle, type Range, summarize } from './grid.tsx'
-import { t } from './i18n.ts'
+import { num, t, tag } from './i18n.ts'
 import { Btn, Elapsed, Icon, type MenuItem, Spin, confirmBox, mac, mod, openMenu, promptBox } from './kit.tsx'
 import {
   type Tab,
@@ -22,20 +26,11 @@ import {
   useCell,
   useReader
 } from './store.ts'
+import { PanelButton, RowPanel, panel, togglePanel } from './rowpanel.tsx'
 import { exportDialog, exportSelection, importDialog } from './transfer.tsx'
 import { valueDialog } from './value.tsx'
 
 type DataTab = Extract<Tab, { kind: 'data' }>
-type Val = Cell | { default: true }
-interface Edits {
-  changed: Map<number, Record<string, Val>>
-  deleted: Set<number>
-  added: Record<string, Val>[]
-}
-const none = (): Edits => ({ changed: new Map(), deleted: new Set(), added: [] })
-const freeze = (e: Edits) => ({ changed: [...e.changed], deleted: [...e.deleted], added: e.added })
-const thaw = (x: ReturnType<typeof freeze>): Edits => ({ changed: new Map(x.changed), deleted: new Set(x.deleted), added: x.added })
-const count = (e: Edits) => e.added.length + e.deleted.size + [...e.changed.keys()].filter((r) => !e.deleted.has(r)).length
 const REASON: Record<string, () => string> = {
   view: () => t('檢視表不能直接編輯', 'Views cannot be edited here'),
   'read-only': () => t('這個資料來源是唯讀的', 'This data source is read-only'),
@@ -46,6 +41,7 @@ const REASON: Record<string, () => string> = {
 
 export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> }) {
   useCell(sources)
+  const side = useCell(panel)
   const ds = resolveDs(tab),
     [page, setPage] = useState<PageResult | undefined>(kept['edits'] ? kept['page'] : undefined),
     [offset, setOffset] = useState<number>(kept['at']?.offset ?? 0),
@@ -62,11 +58,14 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
     [order, setOrder] = useState(tab.orderBy ?? ''),
     [edits, setEdits] = useState<Edits>(() => (kept['edits'] ? thaw(kept['edits']) : none())),
     [sel, setSel] = useState<Range | null>(null),
-    [hidden, setHidden] = useState(new Set<string>()),
+    [look, setLook] = useState<TableLook>({}),
+    [enums, setEnums] = useState<Record<string, string[]>>({}),
+    hidden = useMemo(() => new Set(look.hidden), [look.hidden]),
     [find, setFind] = useState(''),
     [flip, setFlip] = useState(false),
     taken: NonNullable<Parameters<typeof Grid>[0]['taken']> = useRef(undefined),
     undo = useRef<Edits[]>([]),
+    redo = useRef<Edits[]>([]),
     run = useRef(0)
   /** As of now, for work that ends after the render it began in. */
   const live = useRef({ edits, sel, page, reading: 0, sending: false })
@@ -74,8 +73,8 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
   const n = count(edits),
     waits = useRef(!!kept['edits'])
   useEffect(() => {
-    setDirty(tab.id, n ? t(`有 ${n} 個未送出的變更`, `has ${n} unsaved change(s)`) : undefined)
-  }, [n])
+    setDirty(tab.id, n ? t('有 {0} 個未送出的變更', 'has {0} unsaved change(s)', n) : undefined)
+  }, [n, tag()])
   // The page goes along: edits name a row by its place in it.
   useEffect(() => {
     if (n) keep(tab.id, 'page', page)
@@ -85,6 +84,37 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
     if (n || waits.current) keep(tab.id, 'edits', n ? freeze(edits) : null)
     waits.current = n > 0
   }, [edits])
+
+  /** Shown at once, and kept a little later: a width changes with every move of the pointer. */
+  const lookNow = useRef<TableLook>({}),
+    later = useRef<{ id?: ReturnType<typeof setTimeout>; part: TableLook }>({ part: {} }),
+    keepLook = () => {
+      clearTimeout(later.current.id)
+      const { part } = later.current
+      later.current = { part: {} }
+      if (ds && Object.keys(part).length) void call('look.set', { ds: ds.id, ref: tab.ref, look: part }).catch(() => {})
+    },
+    relook = (part: TableLook) => {
+      setLook((lookNow.current = { ...lookNow.current, ...part }))
+      clearTimeout(later.current.id)
+      later.current = { part: { ...later.current.part, ...part }, id: setTimeout(keepLook, 400) }
+    },
+    setHidden = (l: Iterable<string>) => relook({ hidden: [...l] }),
+    atEnd = useRef(keepLook)
+  atEnd.current = keepLook
+  useEffect(() => {
+    if (!ds) return
+    let live = true
+    call('look.get', { ds: ds.id, ref: tab.ref }).then(
+      // What was changed meanwhile stays.
+      (l) => live && setLook((lookNow.current = { ...l, ...later.current.part })),
+      () => {}
+    )
+    return () => {
+      live = false
+    }
+  }, [ds?.id])
+  useEffect(() => () => atEnd.current(), [])
 
   /** The query ends in the database too, and not only here. */
   const stop = async () => {
@@ -186,6 +216,11 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
       keep(tab.id, 'at', { offset: q.offset, limit: q.limit, starts: starts.current })
       setEdits(none())
       undo.current = []
+      redo.current = []
+      const used = q.where.trim()
+      // Not the way of a foreign key, which nobody wrote.
+      if (used && o.where !== undefined && lookNow.current.past?.[0] !== used)
+        relook({ past: [used, ...(lookNow.current.past ?? []).filter((x) => x !== used)].slice(0, 20) })
       if (q.where !== (tab.where ?? '') || q.orderBy !== (tab.orderBy ?? ''))
         patchTab(tab.id, { where: q.where, orderBy: q.orderBy } as Partial<Tab>)
     } catch (e) {
@@ -214,18 +249,26 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
     }
     if (
       n &&
-      !(await confirmBox({
-        title: t('捨棄未送出的變更？', 'Discard unsaved changes?'),
-        text: t(`有 ${n} 個變更尚未送出。`, `${n} change(s) were not submitted.`),
-        ok: t('捨棄', 'Discard'),
-        danger: true
-      }))
+      !(await discard(n))
     )
       return
     if (o?.where !== undefined || o?.orderBy !== undefined || o?.fresh) setTotal(undefined)
     await load(o)
   }
   useReader(tab.id, () => go({ fresh: true }))
+  // What a type allows is asked for once there is a column of a type somebody made.
+  const typed = !!ds && isPg(ds.kind) && !!page?.columns.some((c) => c.kind === 'text' && !/^(text|varchar|character|char|bpchar|uuid|name|citext|inet|cidr|interval|time)/i.test(c.type))
+  useEffect(() => {
+    if (!typed) return
+    let on = true
+    call('data.enums', { ds: ds!.id, ref: tab.ref }).then(
+      (l) => on && setEnums(l),
+      () => {}
+    )
+    return () => {
+      on = false
+    }
+  }, [typed, ds?.id])
   const onEnter = (e: KeyboardEvent) => {
     if (e.key !== 'Enter' || e.isComposing) return
     e.stopPropagation()
@@ -256,17 +299,16 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
     base = page?.rows.length ?? 0,
     rows = base + edits.added.length
   const auto = useMemo(() => new Set(page?.table?.columns.filter((c) => c.generated).map((c) => c.name)), [page?.table])
-  const cell = (v: Val | undefined, old: Cell): Cell => (v === undefined ? old : v !== null && typeof v === 'object' ? 'DEFAULT' : v)
   const row = useCallback(
     (r: number): Cell[] | undefined => {
       if (!page) return undefined
       if (r >= base) {
         const a = edits.added[r - base]
-        return a && page.columns.map((c) => cell(a[c.name], a[c.name] === undefined ? '' : null))
+        return a && page.columns.map((c) => cellOf(a[c.name], a[c.name] === undefined ? '' : null))
       }
       const raw = page.rows[r],
         ch = edits.changed.get(r)
-      return raw && ch ? raw.map((v, i) => cell(ch[page.columns[i]!.name], v)) : raw
+      return raw && ch ? raw.map((v, i) => cellOf(ch[page.columns[i]!.name], v)) : raw
     },
     [page, edits]
   )
@@ -285,26 +327,32 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
         ...(long
           ? {
               but: t(
-                `有 ${long.toLocaleString()} 個很長的值只載入了開頭，後面的部分沒有找`,
-                `${long.toLocaleString()} long value(s) are loaded with their beginning only; the rest was not looked through`
+                '有 {0} 個很長的值只載入了開頭，後面的部分沒有找',
+                '{0} long value(s) are loaded with their beginning only; the rest was not looked through',
+                num(long)
               )
             }
           : {})
       }
-    }, [find, row, rows, hidden, flip])
+    }, [find, row, rows, hidden, flip, tag()])
   const cut = useMemo(() => new Set(page?.cut), [page])
   const canInsert = !!ds && !ds.readOnly && page?.readOnlyReason !== 'view' && page?.readOnlyReason !== 'redis',
     canEdit = canInsert && !!page?.key.length
   const change = (f: (e: Edits) => void) => {
     if (live.current.sending) return
-    undo.current.push(edits)
+    undo.current.push(live.current.edits)
     if (undo.current.length > 200) undo.current.shift()
-    const e: Edits = {
-      changed: new Map([...edits.changed].map(([k, v]) => [k, { ...v }])),
-      deleted: new Set(edits.deleted),
-      added: edits.added.map((a) => ({ ...a }))
-    }
+    redo.current = []
+    const e = copyOf(live.current.edits)
     f(e)
+    live.current.edits = e
+    setEdits(e)
+  }
+  const step = (from: Edits[], to: Edits[]) => {
+    if (live.current.sending) return
+    const e = from.pop()
+    if (!e) return
+    to.push(live.current.edits)
     live.current.edits = e
     setEdits(e)
   }
@@ -313,19 +361,8 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
       e.added[r - base]![c.name] = v
       return
     }
-    const i = cols.indexOf(c),
-      same =
-        v === page!.rows[r]![i] ||
-        (v !== null &&
-          typeof v !== 'object' &&
-          page!.rows[r]![i] !== null &&
-          String(v) === String(page!.rows[r]![i]) &&
-          !cut.has(`${r},${i}`)),
-      now = e.changed.get(r) ?? {}
-    if (same) delete now[c.name]
-    else now[c.name] = v
-    if (Object.keys(now).length) e.changed.set(r, now)
-    else e.changed.delete(r)
+    const i = cols.indexOf(c)
+    putIn(e, r, c, v, page!.rows[r]![i]!, cut.has(`${r},${i}`))
   }
   const editable = (r: number, c: number) =>
     !!cols[c] && !auto.has(cols[c]!.name) && cols[c]!.name !== 'rowid' && !edits.deleted.has(r) && (r >= base ? canInsert : canEdit)
@@ -347,40 +384,17 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
       }, 100)
     }
   }
-  const changes = (edits: Edits): RowChange[] => [
-    ...[...edits.deleted].map((r): RowChange => ({ type: 'delete', key: keyOf(r) })),
-    ...[...edits.changed]
-      .filter(([r]) => !edits.deleted.has(r))
-      .map(([r, values]): RowChange => ({ type: 'update', key: keyOf(r), values })),
-    ...edits.added.map((values): RowChange => ({ type: 'insert', values }))
-  ]
   const submit = async () => {
     // As of now: the cell being typed in was finished by the same key.
     const { edits, page } = live.current,
       n = count(edits)
     if (!ds || !n || !page || live.current.sending) return
-    const p = { ds: ds.id, ref: tab.ref, changes: changes(edits), types: Object.fromEntries(cols.map((c) => [c.name, c.type])) }
+    const p = { ds: ds.id, ref: tab.ref, changes: changesOf(edits, keyOf), types: Object.fromEntries(cols.map((c) => [c.name, c.type])) }
     // From here on, so that a second press sends nothing twice and nothing is typed that would not go along.
     live.current.sending = true
     try {
-      const sql = await call('data.changes', { ...p, dryRun: true }),
-        of = (type: RowChange['type']) => p.changes.filter((c) => c.type === type).length
-      if (
-        !(await confirmBox({
-          title: t(`送出 ${n} 個變更到 ${tab.ref.name}？`, `Submit ${n} change(s) to ${tab.ref.name}?`),
-          text: [
-            of('insert') && t(`新增 ${of('insert')} 列`, `${of('insert')} row(s) added`),
-            of('update') && t(`修改 ${of('update')} 列`, `${of('update')} changed`),
-            of('delete') && t(`刪除 ${of('delete')} 列`, `${of('delete')} deleted`)
-          ]
-            .filter(Boolean)
-            .join(t('、', ', ')),
-          sql: sql.join(';\n'),
-          ok: t('送出', 'Submit'),
-          danger: edits.deleted.size > 0,
-          enter: !edits.deleted.size
-        }))
-      ) {
+      const sql = await call('data.changes', { ...p, dryRun: true })
+      if (!(await askToSubmit(ds, tab.ref.name, p.changes, sql))) {
         live.current.sending = false
         return
       }
@@ -391,12 +405,13 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
         ...page,
         rows: page.rows.map((r, y) => {
           const ch = edits.changed.get(y)
-          return ch ? r.map((v, x) => cell(ch[page.columns[x]!.name], v)) : r
+          return ch ? r.map((v, x) => cellOf(ch[page.columns[x]!.name], v)) : r
         })
       })
       live.current.edits = none()
       setEdits(live.current.edits)
       undo.current = []
+      redo.current = []
       live.current.sending = false
       const open =
         ds.session?.shared &&
@@ -407,8 +422,8 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
         )?.inTx
       toast(
         open
-          ? t(`${n} 個變更已寫入目前的交易，在主控台提交後才生效`, `${n} change(s) are in the open transaction; commit it in a console`)
-          : t(`已送出 ${n} 個變更`, `Submitted ${n} change(s)`)
+          ? t('{0} 個變更已寫入目前的交易，在主控台提交後才生效', '{0} change(s) are in the open transaction; commit it in a console', n)
+          : t('已送出 {0} 個變更', 'Submitted {0} change(s)', n)
       )
       setTotal(undefined)
       await load()
@@ -438,8 +453,12 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
   const sort = (column: string, add: boolean) => {
     if (!ds || ds.kind === 'redis') return
     const old = sorts.find((s) => s.column === column),
-      rest = add ? sorts.filter((s) => s.column !== column) : [],
-      next = !old ? [...rest, { column, desc: false }] : old.desc ? rest : [...rest, { column, desc: true }]
+      rest = add ? sorts.filter((s) => s.column !== column) : []
+    reorder(!old ? [...rest, { column, desc: false }] : old.desc ? rest : [...rest, { column, desc: true }])
+  }
+  const sortBy = (c: number, desc: boolean) => reorder([{ column: cols[c]!.name, desc }])
+  const reorder = (next: { column: string; desc: boolean }[]) => {
+    if (!ds) return
     const text =
       ds.kind === 'mongodb'
         ? next.length
@@ -470,25 +489,45 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
         }
       e.added = e.added.filter((_, i) => !gone.includes(i))
     })
-  const filterBy = (c: number, v: Cell, op: '=' | '<>') => {
-    const col = cols[c]!,
-      q = `${ds!.kind === 'couchbase' ? 'd.' : ''}${prettyId(ds!.kind, col.name)}`
-    const cond =
-      ds!.kind === 'mongodb'
-        ? `{ ${JSON.stringify(col.name)}: ${op === '=' ? '' : '{ $ne: '}${v === null ? 'null' : col.type === 'objectId' ? `ObjectId("${v}")` : col.type === 'date' ? `ISODate("${v}")` : JSON.stringify(v)}${op === '=' ? '' : ' }'} }`
-        : v === null
-          ? `${q} IS ${op === '=' ? '' : 'NOT '}NULL`
-          : `${q} ${op} ${literal(ds!.kind, v, col.type, col.kind)}`
-    const text = where.trim() && ds!.kind !== 'mongodb' ? `(${where.trim()}) AND ${cond}` : cond
-    setWhere(text)
-    void go({ where: text, offset: 0 })
-  }
+  const narrow = (cond: string) => {
+      const text = both(ds!.kind, where, cond)
+      setWhere(text)
+      void go({ where: text, offset: 0 })
+    },
+    filterBy = (c: number, v: Cell, op: Op) => narrow(condition(ds!.kind, cols[c]!, op, [v])),
+    /** Asks for a condition on a column, with the values there are. */
+    filterOn = async (c: number) => {
+      const col = cols[c]!,
+        n = new Map<Cell, number>()
+      for (const [r, x] of page!.rows.entries()) if (!cut.has(`${r},${c}`)) n.set(x[c]!, (n.get(x[c]!) ?? 0) + 1)
+      const cond = await filterDialog({
+        kind: ds!.kind,
+        column: col,
+        here: [...n].map(([value, count]) => ({ value, count })).sort((a, b) => b.count - a.count),
+        ...(countedBy(ds!.kind, col)
+          ? {
+              all: (stopped) =>
+                read((run) => {
+                  stopped(() => void call('data.stop', { run }).catch(() => {}))
+                  return call('data.values', { ds: ds!.id, ref: tab.ref, column: col, run, ...(tab.where ? { where: tab.where } : {}) })
+                })
+            }
+          : {})
+      })
+      if (cond) narrow(cond)
+    },
+    choices = (r: number, c: number): Choices | undefined => {
+      const info = page?.table?.columns.find((x) => x.name === cols[c]!.name)
+      return choicesOf(cols[c]!, enums, info?.nullable !== false && editable(r, c))
+    }
   const menu = (s: Range): MenuItem[] => {
     const c = cols[s.c],
       v = row(s.r)?.[s.c] ?? null,
       table = page?.table,
       fk = table?.foreignKeys.filter((f) => f.columns.includes(c?.name ?? '')) ?? [],
-      canCell = c && editable(s.r, s.c)
+      canCell = c && editable(s.r, s.c),
+      ops = c ? opsOf(ds!.kind, c) : [],
+      several = s.r0 !== s.r1 || s.c0 !== s.c1
     const setAll = (x: Val) =>
       change((e) => {
         for (let r = s.r0; r <= s.r1; r++) for (let i = s.c0; i <= s.c1; i++) if (editable(r, i)) put(e, r, cols[i]!, x)
@@ -518,6 +557,9 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
             }
           ]
         : []),
+      ...(several && canCell && !cut.has(`${s.r},${s.c}`)
+        ? [{ label: t('選取的格子都填入這個值', 'Fill the selection with this value'), run: () => setAll(v) }]
+        : []),
       { label: t('設為 NULL', 'Set NULL'), key: 'Del', disabled: !canCell, run: () => setAll(null) },
       ...(s.r >= base ? [{ label: t('設為 DEFAULT', 'Set DEFAULT'), run: () => setAll({ default: true }) }] : []),
       { label: t('產生 UUID', 'Generate UUID'), disabled: !canCell, run: () => setAll(uuid()) },
@@ -532,12 +574,29 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
       null,
       ...(DIALECTS[ds!.kind].sql || ds!.kind === 'mongodb'
         ? [
-            { label: t('只看相同的值', 'Filter by this value'), icon: 'filter', run: () => filterBy(s.c, v, '=') },
-            { label: t('排除這個值', 'Exclude this value'), run: () => filterBy(s.c, v, '<>') }
+            ...(ops.includes('=') || v === null
+              ? [{ label: t('只看相同的值', 'Filter by this value'), icon: 'filter', run: () => filterBy(s.c, v, '=') }]
+              : []),
+            ...(ops.includes('<>') || (v === null && ops.includes('notnull')) ? [{ label: t('排除這個值', 'Exclude this value'), run: () => filterBy(s.c, v, '<>') }] : []),
+            {
+              label: t('更多篩選', 'More filters'),
+              items: [
+                ...ops
+                  .filter((x) => !/^(=|<>|in|notin|null|notnull)$/.test(x))
+                  .map((x) => ({
+                    label: `${opName(x)} ${String(v ?? '').slice(0, 30)}`,
+                    disabled: v === null || cut.has(`${s.r},${s.c}`),
+                    run: () => filterBy(s.c, v, x)
+                  })),
+                null,
+                ...ops.filter((x) => /null$/.test(x)).map((x) => ({ label: opName(x), run: () => filterBy(s.c, null, x) })),
+                { label: t('選擇條件或值…', 'Choose a condition or values…'), icon: 'filter', run: () => filterOn(s.c) }
+              ]
+            }
           ]
         : []),
       ...fk.map((f) => ({
-        label: `${t('前往', 'Go to')} ${f.refTable}`,
+        label: t('前往 {0}', 'Go to {0}', f.refTable),
         icon: 'fk',
         disabled: f.columns.some((x) => row(s.r)![cols.findIndex((y) => y.name === x)] === null),
         run: () => {
@@ -565,7 +624,7 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
         ? [{ label: t('引用這一列的資料…', 'Rows that refer to this one…'), icon: 'fk', run: () => related(s.r, table) }]
         : []),
       null,
-      ...(c ? [{ label: t(`隱藏欄位 ${c.name}`, `Hide column ${c.name}`), run: () => setHidden(new Set([...hidden, c.name])) }] : [])
+      ...(c ? [{ label: t('隱藏欄位 {0}', 'Hide column {0}', c.name), run: () => setHidden([...hidden, c.name]) }] : [])
     ]
   }
   const related = async (r: number, me: TableInfo) => {
@@ -629,10 +688,10 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
       k = e.key.toLowerCase(),
       typing = (e.target as HTMLElement).tagName === 'INPUT' || (e.target as HTMLElement).tagName === 'TEXTAREA'
     if (m && k === 'enter') void submit()
-    else if (m && k === 'z' && !typing) {
-      const u = undo.current.pop()
-      if (u) setEdits(u)
-    } else if (m && k === 'r' && !typing) void go({ fresh: true })
+    else if (m && !typing && ((k === 'z' && e.shiftKey) || (k === 'y' && !mac))) step(redo.current, undo.current)
+    else if (m && k === 'z' && !typing) step(undo.current, redo.current)
+    else if (m && k === 'r' && !typing) void go({ fresh: true })
+    else if (e.key === 'F4') togglePanel()
     else return
     e.preventDefault()
     e.stopPropagation()
@@ -662,6 +721,23 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
     )
   const mongo = ds.kind === 'mongodb',
     filterable = ds.kind !== 'redis'
+  const pastMenu = (e: { preventDefault(): void }, at: HTMLElement) =>
+    openMenu(
+      { clientX: 0, clientY: 0, preventDefault: () => e.preventDefault() },
+      [
+        ...look.past!.map((x) => ({
+          label: x.replace(/\s+/g, ' ').slice(0, 90),
+          icon: x === tab.where ? 'check' : '',
+          run: () => {
+            setWhere(x)
+            return go({ where: x, offset: 0 })
+          }
+        })),
+        null,
+        { label: t('清除這些紀錄', 'Forget these'), icon: 'trash', run: () => relook({ past: [] }) }
+      ],
+      at
+    )
   // Transposed: each field becomes a row, each record a column.
   const shown = cols.filter((c) => !hidden.has(c.name)),
     flipCols: Column[] = [
@@ -691,10 +767,13 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
           icon="undo"
           title={`${t('復原', 'Undo')} (${mod}Z)`}
           disabled={!undo.current.length}
-          onClick={() => {
-            live.current.edits = undo.current.pop() ?? none()
-            setEdits(live.current.edits)
-          }}
+          onClick={() => step(undo.current, redo.current)}
+        />
+        <Btn
+          icon="redo"
+          title={`${t('重做', 'Redo')} (${mac ? '⌘⇧Z' : 'Ctrl+Y'})`}
+          disabled={!redo.current.length}
+          onClick={() => step(redo.current, undo.current)}
         />
         {n > 0 && (
           <>
@@ -702,7 +781,7 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
             <Btn
               icon="up"
               kind="go"
-              label={t(`送出 ${n} 個變更`, `Submit ${n}`)}
+              label={t('送出 {0} 個變更', 'Submit {0}', n)}
               title={`${mod}Enter`}
               disabled={busy}
               onClick={submit}
@@ -716,9 +795,10 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
           canUpdate={!!page?.key.length}
           onExport={sel && !flip ? () => exportSelection(ds, tab.ref.name, taken, tab.ref, page?.key) : undefined}
         />
+        <PanelButton />
         <Btn icon="flip" title={t('行列互換', 'Transpose')} on={flip} onClick={() => setFlip(!flip)} />
         {hidden.size > 0 && (
-          <Btn label={t(`顯示 ${hidden.size} 個隱藏欄位`, `Show ${hidden.size} hidden`)} onClick={() => setHidden(new Set())} />
+          <Btn label={t('顯示 {0} 個隱藏欄位', 'Show {0} hidden', hidden.size)} onClick={() => setHidden([])} />
         )}
         <span class="div" />
         <Btn
@@ -770,12 +850,12 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
         <Btn
           icon="clock"
           on={every > 0}
-          title={every ? t(`自動重新整理：每 ${every} 秒`, `Refresh every ${every} s`) : t('自動重新整理…', 'Refresh automatically…')}
+          title={every ? t('自動重新整理：每 {0} 秒', 'Refresh every {0} s', every) : t('自動重新整理…', 'Refresh automatically…')}
           onClick={(e) =>
             openMenu(
               e,
               [0, 5, 15, 60, 300].map((s) => ({
-                label: s ? t(`每 ${s} 秒`, `Every ${s} s`) : t('關閉', 'Off'),
+                label: s ? t('每 {0} 秒', 'Every {0} s', s) : t('關閉', 'Off'),
                 icon: s === every ? 'check' : '',
                 run: () => setEvery(s)
               })),
@@ -785,7 +865,7 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
         />
         <Btn
           icon="rows"
-          title={t(`每頁列數：${limit}…`, `Rows per page: ${limit}…`)}
+          title={t('每頁列數：{0}…', 'Rows per page: {0}…', limit)}
           disabled={busy || held}
           onClick={() => void size().catch(failed)}
         />
@@ -794,7 +874,29 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
         <div class="filter">
           <label>
             {mongo ? 'filter' : 'WHERE'}
-            <input value={where} spellcheck={false} onInput={(e) => setWhere(e.currentTarget.value)} onKeyDown={onEnter} />
+            <input
+              value={where}
+              spellcheck={false}
+              onInput={(e) => setWhere(e.currentTarget.value)}
+              onKeyDown={(e) => {
+                if (e.key !== 'ArrowDown' || !look.past?.length) return onEnter(e)
+                pastMenu(e, e.currentTarget.parentElement!)
+              }}
+            />
+            {(where || tab.where) && (
+              <Btn
+                icon="x"
+                title={t('清除篩選', 'Clear the filter')}
+                onClick={(e) => {
+                  e.preventDefault()
+                  setWhere('')
+                  if (tab.where) void go({ where: '', offset: 0 })
+                }}
+              />
+            )}
+            {!!look.past?.length && (
+              <Btn icon="down" title={t('用過的篩選', 'Filters used before')} onClick={(e) => pastMenu(e, e.currentTarget.parentElement!)} />
+            )}
           </label>
           <label>
             {mongo ? 'sort' : 'ORDER BY'}
@@ -841,11 +943,29 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
           }}
         />
       ) : (
+        <div class="beside">
         <Grid
           columns={cols}
           count={rows}
           row={row}
           hidden={hidden}
+          look={{ widths: look.widths ?? {}, ...(look.frozen ? { frozen: look.frozen } : {}) }}
+          onLook={(l) => relook({ widths: l.widths, frozen: l.frozen ?? '' })}
+          choices={choices}
+          head={(c) => [
+            ...(filterable
+              ? [
+                  { label: t('由小到大排序', 'Sort ascending'), icon: 'up', run: () => sortBy(c, false) },
+                  { label: t('由大到小排序', 'Sort descending'), icon: 'save', run: () => sortBy(c, true) },
+                  ...(sorts.length ? [{ label: t('取消排序', 'Clear the order'), run: () => reorder([]) }] : []),
+                  null,
+                  { label: t('篩選…', 'Filter…'), icon: 'filter', run: () => filterOn(c) },
+                  null
+                ]
+              : []),
+            { label: t('隱藏欄位', 'Hide column'), icon: 'view', run: () => setHidden([...hidden, cols[c]!.name]) },
+            ...(hidden.size ? [{ label: t('顯示所有欄位', 'Show all columns'), run: () => setHidden([]) }] : [])
+          ]}
           keyColumns={page.key}
           sort={sorts}
           {...(filterable ? { onSort: sort } : {})}
@@ -875,6 +995,19 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
           rowClass={(r) => (r >= base ? 'new' : edits.deleted.has(r) ? 'del' : '')}
           cellClass={(r, c) => (r < base && edits.changed.get(r)?.[cols[c]!.name] !== undefined ? 'chg' : '')}
         />
+        {side.on && (
+          <RowPanel
+            columns={cols}
+            hidden={hidden}
+            at={sel}
+            row={sel ? row(sel.r) : undefined}
+            full={full}
+            editable={editable}
+            set={(r, c, v) => change((e) => put(e, r, cols[c]!, v))}
+            go={(c) => sel && grid.current?.go(sel.r, c)}
+          />
+        )}
+        </div>
       )}
       <div class="status">
         <Btn
@@ -884,8 +1017,8 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
           onClick={() => go({ offset: starts.current.at(-1) ?? Math.max(0, offset - limit) })}
         />
         <span>
-          {base ? `${(offset + 1).toLocaleString()}–${(offset + base).toLocaleString()}` : '0'}
-          {total != null ? ` / ${total.toLocaleString()}` : page?.hasMore ? '+' : ''}
+          {base ? `${num(offset + 1)}–${num(offset + base)}` : '0'}
+          {total != null ? ` / ${num(total)}` : page?.hasMore ? '+' : ''}
         </span>
         <Btn label="›" title={t('下一頁', 'Next page')} disabled={!page?.hasMore || busy} onClick={() => go({ offset: offset + base })} />
         {page && <span>{page.ms} ms</span>}

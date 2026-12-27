@@ -12,7 +12,8 @@ import {
   TableSet,
   exactNumber,
   hex,
-  utcText
+  utcText,
+  quoted
 } from './base.ts'
 
 const { Client, types, auth, policies } = cassandraDriver as any
@@ -186,6 +187,7 @@ export class CqlConnection implements Connection {
       if (e instanceof DbError) throw e
       const at = /line (\d+):(\d+)/.exec(e.message)
       throw new DbError(reason(e), {
+        ...quoted(e, reason(e)),
         code: e.code ? String(e.code) : '',
         pos: at
           ? sql

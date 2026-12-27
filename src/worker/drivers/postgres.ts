@@ -18,7 +18,8 @@ import {
   list,
   planFromText,
   query,
-  tryQuery
+  tryQuery,
+  quoted
 } from './base.ts'
 
 const { Client } = pgModule
@@ -166,7 +167,8 @@ class PgConnection implements Connection {
     } catch (e: any) {
       await close().catch(() => {})
       const hint = [e.detail, e.hint && `Hint: ${e.hint}`].filter(Boolean).join('\n')
-      throw new DbError(e.message + (hint ? `\n${hint}` : ''), { code: e.code, pos: Number(e.position) || 0 })
+      const text = e.message + (hint ? `\n${hint}` : '')
+      throw new DbError(text, { code: e.code, pos: Number(e.position) || 0, ...quoted(e, text) })
     } finally {
       wire.off('errorMessage', late)
       this.client.off('end', lost)
@@ -212,7 +214,10 @@ class PgConnection implements Connection {
     await this.client.query(`BEGIN${isolation ? ` ISOLATION LEVEL ${isolation}` : ''}`)
   }
   async commit(): Promise<void> {
-    const r = await this.client.query('COMMIT')
+    // Ended in either case; the server says so a moment after its error.
+    const r = await this.client.query('COMMIT').finally(() => {
+      this.tx = false
+    })
     // PostgreSQL answers ROLLBACK to a COMMIT of a failed transaction, without an error.
     if (r.command === 'ROLLBACK') throw new DbError('A statement in this transaction had failed, so the database rolled everything back')
   }

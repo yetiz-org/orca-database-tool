@@ -214,9 +214,7 @@ export function Diagram({ tab }: { tab: Extract<Tab, { kind: 'diagram' }> }) {
           {t('只顯示鍵', 'Keys only')}
         </label>
         <span class="sp" />
-        <span class="dim">
-          {model?.length ?? ''} {model && t('張資料表', 'tables')}
-        </span>
+        <span class="dim">{model && t('{0} 張資料表', '{0} tables', model.length)}</span>
         <Btn
           label={t('複製 Mermaid', 'Copy Mermaid')}
           disabled={!model?.length}

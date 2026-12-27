@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, test } from 'node:test'
 import type { DataSource } from '../../src/shared/types.ts'
-import { SharedFolder } from '../../src/worker/shared-folder.ts'
+import { SharedFolder, alone } from '../../src/worker/shared-folder.ts'
 import { type Harness, start } from '../host.ts'
 
 let dir: string, box: string
@@ -327,6 +327,20 @@ test('a drive that hangs holds up nothing else', async () => {
     held.forEach(closeSync)
     await Promise.allSettled(asked)
   }
+})
+test('who asks for what hangs already waits no longer than the first', async () => {
+  let end = () => {}
+  const hung = new Promise<void>((ok) => (end = ok)),
+    t0 = Date.now(),
+    first = alone('/odbt/hung', false, () => hung)
+  await new Promise((ok) => setTimeout(ok, 1500))
+  await assert.rejects(
+    alone('/odbt/hung', false, async () => {}),
+    /does not answer/
+  )
+  assert.ok(Date.now() - t0 < 10_900)
+  end()
+  await first
 })
 test('a project on a drive that hangs holds up nothing, and others are still told by their remote', async () => {
   const url = 'https://git.example.com/org/shop',

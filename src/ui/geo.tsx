@@ -59,7 +59,7 @@ export function geoDialog(title: string, values: { label: string; value: Cell }[
   const n = values.filter((v) => isGeo(v.value)).length
   return openDialog((close) => (
     <Dlg
-      title={`${title} · ${n} ${t('筆圖形', 'shapes')}`}
+      title={`${title} · ${t('{0} 筆圖形', '{0} shapes', n)}`}
       width={820}
       footer={<Btn kind="line" label={t('關閉', 'Close')} onClick={() => close()} />}
     >

@@ -4,7 +4,7 @@ import { hasAccounts, recompile, toggleTrigger, toggles } from '../shared/admin.
 import { createSchema, dropObject, mongoColl, refreshView, renameObject, truncateTable } from '../shared/sqlgen.ts'
 import type { DataSource, ObjInfo, ObjKind, ObjRef, Project, TableInfo } from '../shared/types.ts'
 import { call, copyText, host } from './api.ts'
-import { said, t } from './i18n.ts'
+import { LANGUAGES, languageOf, said, t, tag } from './i18n.ts'
 import { Btn, Icon, type MenuItem, Spin, mod, openMenu, promptBox, Tinted } from './kit.tsx'
 import { detectDialog, settingsClosed, sourceDialog } from './manager.tsx'
 import { databasesDialog, fresh, listable, othersDialog } from './sources.tsx'
@@ -17,6 +17,7 @@ import {
   connecting,
   dirty,
   failed,
+  language,
   project,
   mode,
   openConsole,
@@ -40,6 +41,8 @@ import {
   joins,
   agents
 } from './store.ts'
+import { baseId } from '../shared/places.ts'
+import { marks, pinItem, queriesDialog, readMarks } from './marks.tsx'
 import { FolderNotes, folderDialog } from './folder.tsx'
 import { agentItem, agentsDialog, toAgents } from './agents.tsx'
 import { runSql, tableDialog } from './structure.tsx'
@@ -137,6 +140,7 @@ export function Explorer() {
     at = useCell(project),
     live = useCell(connected),
     toThem = useCell(agents),
+    marked = useCell(marks),
     mid = useCell(centre),
     [open, setOpen] = useState(new Set<string>()),
     [data, setData] = useState(new Map<string, unknown>()),
@@ -194,6 +198,7 @@ export function Explorer() {
     if (on) void load(n)
   }
 
+  useEffect(() => void readMarks().catch(failed), [])
   const nodes = useMemo(() => {
     const out: Node[] = [],
       q = filter.trim().toLowerCase()
@@ -219,6 +224,25 @@ export function Explorer() {
       const base = { ds: n.ds!, ...(n.catalog ? { catalog: n.catalog } : {}) },
         d = DIALECTS[n.ds!.kind]
       if (n.type === 'source' || n.type === 'catalog') {
+        // Pinned ones are at hand without opening their schema.
+        if (n.type === 'source')
+          for (const { ref } of marked.pins.filter((p) => p.ds === baseId(n.ds!.id) && (!q || p.ref.name.toLowerCase().includes(q))))
+            add({
+              ...base,
+              key: `${n.key}/pin:${JSON.stringify(ref)}`,
+              type: 'object',
+              name: ref.name,
+              icon: 'star',
+              color: 'var(--key)',
+              obj: { name: ref.name, kind: ref.kind, ...(ref.detail ? { detail: ref.detail } : {}) },
+              ref,
+              ...(ref.catalog ? { catalog: ref.catalog } : {}),
+              schema: ref.schema ?? '',
+              kind: ref.kind,
+              depth: dep,
+              leaf: true,
+              note: [ref.catalog, ref.schema].filter(Boolean).join('.')
+            })
         const x = v as { catalogs?: { name: string; current: boolean }[]; schemas?: { name: string; current: boolean }[] }
         for (const c of x.catalogs ?? [])
           add({
@@ -348,12 +372,13 @@ export function Explorer() {
         icon: 'db',
         note: [
           DIALECTS[s.kind].label,
+          s.careful && t('正式', 'care'),
           s.readOnly && 'RO',
           toAgents(s) && 'agent',
           via && (s.direct || !fromThere(s.kind)) && t('從這台電腦', 'from this computer'),
           !s.projects
             ? at && t('所有專案', 'all projects')
-            : at && s.projects.length > 1 && t(`${s.projects.length} 個專案`, `${s.projects.length} projects`)
+            : at && s.projects.length > 1 && t('{0} 個專案', '{0} projects', s.projects.length)
         ]
           .filter(Boolean)
           .join(' · '),
@@ -397,7 +422,7 @@ export function Explorer() {
       )
     }
     return out
-  }, [list, open, data, loading, filter, system, at, toThem])
+  }, [list, open, data, loading, filter, system, at, toThem, marked, tag()])
 
   const refresh = (n: Node) => {
     if (n.tab !== undefined) {
@@ -498,7 +523,7 @@ export function Explorer() {
       const { kind, name, detail } = n.ref!,
         all = await call('tree.objects', { ds: n.ds!.id, ...(n.catalog ? { catalog: n.catalog } : {}), schema: n.schema ?? '' })
       if (!all.some((x) => x.kind === kind && x.name === name && (x.detail ?? '') === detail))
-        throw new Error(t(`資料庫裡找不到「${name}」`, `${name} is not in the database`))
+        throw new Error(t('資料庫裡找不到「{0}」', '{0} is not in the database', name))
     }
     if (
       !(await runSql(n.ds!, n.catalog, sql, {
@@ -653,7 +678,7 @@ export function Explorer() {
         ...(at && s!.projects?.length !== 1
           ? [
               {
-                label: t(`移到專案「${at.name}」`, `Move to project ${at.name}`),
+                label: t('移到專案「{0}」', 'Move to project {0}', at.name),
                 icon: 'schema',
                 run: () => call('ds.assign', { id: s!.id, projects: [at] })
               }
@@ -662,7 +687,7 @@ export function Explorer() {
         ...(at && s!.projects && s!.projects.length > 1
           ? [
               {
-                label: t(`從專案「${at.name}」移除`, `Remove from project ${at.name}`),
+                label: t('從專案「{0}」移除', 'Remove from project {0}', at.name),
                 icon: 'schema',
                 run: () => call('ds.assign', { id: s!.id, projects: s!.projects!.filter((x) => x.key !== at.key) })
               }
@@ -699,7 +724,8 @@ export function Explorer() {
         run: () => {
           if (copyText(n.ref && n.type === 'object' ? prettyRef(s!.kind, n.ref) : n.name)) toast(t('已複製', 'Copied'))
         }
-      }
+      },
+      ...(n.type === 'object' && n.ref ? [pinItem(s!, n.ref)] : [])
     ]
     const accounts = {
       label: t('使用者與權限', 'Users and permissions'),
@@ -758,7 +784,7 @@ export function Explorer() {
             openTab({
               id: uid(),
               kind: 'search',
-              title: `${t('搜尋', 'Search')} ${n.schema ?? ''}`,
+              title: t('搜尋 {0}', 'Search {0}', n.schema ?? ''),
               ds: s!.id,
               dsName: s!.name,
               ...(n.catalog ? { catalog: n.catalog } : {}),
@@ -783,7 +809,7 @@ export function Explorer() {
                 exportDialog({
                   ds: s!,
                   name: `${n.schema || s!.name}`,
-                  title: `${t('匯出', 'Dump')} ${n.schema}`,
+                  title: t('匯出 {0}', 'Dump {0}', n.schema),
                   from: {
                     type: 'dump',
                     schema: n.schema ?? '',
@@ -912,7 +938,7 @@ export function Explorer() {
                           exportDialog({
                             ds: s!,
                             name: n.name,
-                            title: `${t('匯出', 'Dump')} ${n.name}`,
+                            title: t('匯出 {0}', 'Dump {0}', n.name),
                             from: {
                               type: 'dump',
                               schema: n.schema ?? '',
@@ -1031,7 +1057,7 @@ export function Explorer() {
               disabled: !write,
               run: async () => {
                 const v = await promptBox({
-                  title: `${t('重新命名', 'Rename')} ${n.name}`,
+                  title: t('重新命名 {0}', 'Rename {0}', n.name),
                   label: t('新名稱', 'New name'),
                   value: n.name,
                   ok: t('下一步', 'Next')
@@ -1049,7 +1075,7 @@ export function Explorer() {
               label: t('清空資料…', 'Truncate…'),
               danger: true,
               disabled: !write,
-              run: () => exec(n, [truncateTable(s!.kind, n.ref!)], t(`清空 ${n.name} 的所有資料？`, `Delete all rows of ${n.name}?`), true)
+              run: () => exec(n, [truncateTable(s!.kind, n.ref!)], t('清空 {0} 的所有資料？', 'Delete all rows of {0}?', n.name), true)
             }
           ]
         : []),
@@ -1064,7 +1090,7 @@ export function Explorer() {
                 exec(
                   n,
                   [dropObject(s!.kind, n.ref!)],
-                  t(`刪除 ${n.name}？此動作無法復原。`, `Drop ${n.name}? This cannot be undone.`),
+                  t('刪除 {0}？此動作無法復原。', 'Drop {0}? This cannot be undone.', n.name),
                   true,
                   () => {
                     // What was typed there may be the only copy now.
@@ -1158,8 +1184,7 @@ export function Explorer() {
     linked = !!row && someOn(row.members),
     pickedDs = chosen?.ds ?? (list.length === 1 ? list[0] : undefined)
   const seek = () => {
-      if (pickedDs) void findDialog(pickedDs, chosen?.catalog)
-      else toast(t('請先選擇資料來源', 'Pick a data source first'), 'warn')
+      void findDialog(pickedDs, chosen?.catalog)
     },
     seek_ = useRef(seek)
   seek_.current = seek
@@ -1173,6 +1198,13 @@ export function Explorer() {
     addEventListener('keydown', f)
     return () => removeEventListener('keydown', f)
   }, [])
+  const own = useCell(language),
+    spoken = (l: string | null, label: string): MenuItem => ({
+      label,
+      icon: l === own ? 'check' : '',
+      on: l === own,
+      run: () => call('language.set', { language: l })
+    })
   const tools: MenuItem[] = [
     ...(mode === 'panel'
       ? [
@@ -1187,7 +1219,7 @@ export function Explorer() {
           null
         ]
       : []),
-    { label: t('尋找物件…', 'Find object…'), icon: 'search', key: `${mod}⇧O`, disabled: !pickedDs, run: seek },
+    { label: t('尋找物件…', 'Find object…'), icon: 'search', key: `${mod}⇧O`, disabled: !list.length, run: seek },
     { label: t('從 .env 匯入…', 'Import from .env…'), icon: 'up', run: () => detectDialog() },
     ...(others ? [{ label: t('加入其他專案的連線…', 'Add from another project…'), icon: 'schema', run: () => othersDialog() }] : []),
     { label: t('連線存放位置…', 'Where connections are kept…'), icon: 'save', run: () => folderDialog() },
@@ -1198,10 +1230,21 @@ export function Explorer() {
       disabled: !list.length,
       run: () => openTab({ id: uid(), kind: 'compare', title: t('比較結構', 'Compare') })
     },
+    { label: t('已存查詢…', 'Saved queries…'), icon: 'star', run: () => queriesDialog() },
     {
       label: t('查詢歷史', 'Query history'),
       icon: 'clock',
       run: () => openTab({ id: uid(), kind: 'history', title: t('歷史', 'History') })
+    },
+    {
+      // Whoever cannot read the language set finds it all the same.
+      label: t('語言', 'Language') + (tag() === 'en' ? '' : ' (Language)'),
+      icon: 'globe',
+      items: [
+        spoken(null, `${t('跟隨 Orca', 'Same as Orca')} · ${LANGUAGES[languageOf(host.locale)]}`),
+        null,
+        ...Object.entries(LANGUAGES).map(([l, name]) => spoken(l, name))
+      ]
     }
   ]
   return (
@@ -1240,7 +1283,7 @@ export function Explorer() {
                   toast(
                     r.reason === 'remote'
                       ? t(
-                          '目前的工作區在另一台機器上，請在分頁列按 + 選「資料庫工作台」',
+                          '目前的工作區在另一台機器上，請在分頁列按 + 選「Database Workbench」',
                           'This workspace is on another machine: press + in the tab bar and choose Database Workbench'
                         ) + (r.why ? `\n${said(r.why)}` : '')
                       : t('請先開啟一個工作區', 'Open a workspace first'),
@@ -1271,8 +1314,8 @@ export function Explorer() {
                     null,
                     {
                       label: joined.now
-                        ? t(`和其他主機的「${joined.name}」分開`, `Separate from “${joined.name}” on other machines`)
-                        : t(`和其他主機的「${joined.name}」合併`, `Join with “${joined.name}” on other machines`),
+                        ? t('和其他主機的「{0}」分開', 'Separate from “{0}” on other machines', joined.name)
+                        : t('和其他主機的「{0}」合併', 'Join with “{0}” on other machines', joined.name),
                       run: () => call('project.same', { key: joined.key, at: joined.at, yes: !joined.now })
                     }
                   ]
