@@ -1,10 +1,13 @@
 import {
+  type CompletionContext,
+  acceptCompletion,
   autocompletion,
   closeBrackets,
   closeBracketsKeymap,
   completeFromList,
   completionKeymap,
-  snippetCompletion
+  snippetCompletion,
+  startCompletion
 } from '@codemirror/autocomplete'
 import { defaultKeymap, history, historyKeymap, indentWithTab, toggleComment } from '@codemirror/commands'
 import { Cassandra, MSSQL, MariaSQL, MySQL, PLSQL, PostgreSQL, type SQLNamespace, SQLite, StandardSQL, sql } from '@codemirror/lang-sql'
@@ -27,7 +30,7 @@ import {
 import { tags as T } from '@lezer/highlight'
 import { useEffect, useRef } from 'preact/hooks'
 import { DIALECTS } from '../shared/dialects.ts'
-import { type Finding, aliasOf, lint, nameAt } from '../shared/lint.ts'
+import { type Finding, aliasOf, joinConditions, lint, nameAt } from '../shared/lint.ts'
 import { splitStatements, statementAt } from '../shared/split.ts'
 import type { DbKind, TableInfo } from '../shared/types.ts'
 import { t } from './i18n.ts'
@@ -217,6 +220,7 @@ export interface EditorHandle {
 export function SqlEditor({
   value,
   model,
+  joins,
   onDefine,
   kind,
   schema,
@@ -232,6 +236,7 @@ export function SqlEditor({
 }: {
   value: string
   /** Tables of the current schema, to check names against. */ model?: TableInfo[]
+  /** Those that can be joined, also of other schemas. */ joins?: TableInfo[]
   /** Go to what a name stands for. */ onDefine?: (parts: string[], sql: string) => void
   /** Counts the times `value` was replaced from outside. */ rev?: number
   kind: DbKind
@@ -249,8 +254,8 @@ export function SqlEditor({
     view = useRef<EditorView | null>(null),
     lang = useRef(new Compartment()),
     look = useRef(new Compartment()),
-    cb = useRef({ onChange, onRun, onRunAll, onFormat, kind, model, defaultSchema, onDefine })
-  cb.current = { onChange, onRun, onRunAll, onFormat, kind, model, defaultSchema, onDefine }
+    cb = useRef({ onChange, onRun, onRunAll, onFormat, kind, model, joins, defaultSchema, onDefine })
+  cb.current = { onChange, onRun, onRunAll, onFormat, kind, model, joins, defaultSchema, onDefine }
   const language = () => {
     const h = DIALECTS[kind].highlight
     return h === 'none'
@@ -266,6 +271,24 @@ export function SqlEditor({
       const all = view.state.doc.toString(),
         st = splitStatements(all, cb.current.kind).find((s) => pos >= s.start && pos <= s.end)
       return { parts: st ? nameAt(st.text, pos - st.start, cb.current.kind) : [], sql: st?.text ?? '' }
+    }
+    /** Conditions for a join, by the foreign keys. */
+    const links = (state: EditorState, pos: number): string[] => {
+      const l = cb.current.joins ?? cb.current.model
+      if (!l?.length || state.doc.length > 200_000 || !DIALECTS[cb.current.kind].foreignKeys) return []
+      const all = state.doc.toString(),
+        st = splitStatements(all, cb.current.kind).find((s) => pos >= s.start && pos <= s.end + 1)
+      return st ? joinConditions(all.slice(st.start, pos), pos - st.start, cb.current.kind, l) : []
+    }
+    const onKeys = (c: CompletionContext) => {
+      const word = c.matchBefore(/[\w$"`.]*$/),
+        l = links(c.state, c.pos)
+      return l.length
+        ? {
+            from: word?.from ?? c.pos,
+            options: l.map((label, i) => ({ label, type: 'keyword', detail: t('外鍵', 'foreign key'), boost: 99 - i }))
+          }
+        : null
     }
     const follow = (view: EditorView, pos: number) => {
       const n = near(view, pos)
@@ -291,7 +314,9 @@ export function SqlEditor({
             { key: 'Mod-Shift-Enter', run: run('onRunAll') },
             { key: 'Shift-Alt-f', run: run('onFormat') },
             { key: 'Mod-/', run: toggleComment },
-            { key: 'F12', run: (x) => follow(x, x.state.selection.main.head) }
+            { key: 'F12', run: (x) => follow(x, x.state.selection.main.head) },
+            // Without a list it indents, as before.
+            { key: 'Tab', run: acceptCompletion }
           ]),
           ...(readOnly
             ? []
@@ -334,7 +359,7 @@ export function SqlEditor({
               dom = n.parts.length && w ? about(n.parts, n.sql, cb.current.kind, cb.current.model, cb.current.defaultSchema) : undefined
             return dom && w ? { pos: w.from, end: w.to, create: () => ({ dom }) } : null
           }),
-          EditorState.languageData.of(() => (DIALECTS[cb.current.kind].sql ? [{ autocomplete: snippets }] : [])),
+          EditorState.languageData.of(() => (DIALECTS[cb.current.kind].sql ? [{ autocomplete: snippets }, { autocomplete: onKeys }] : [])),
           lineNumbers(),
           highlightActiveLineGutter(),
           history(),
@@ -357,6 +382,15 @@ export function SqlEditor({
           ...(hint ? [placeholder(hint)] : []),
           EditorView.updateListener.of((u) => {
             if (u.docChanged && !silent.current) cb.current.onChange?.(u.state.doc.toString())
+            // A space opens no list by itself.
+            const at = u.state.selection.main.head
+            if (
+              u.docChanged &&
+              u.transactions.some((x) => x.isUserEvent('input.type')) &&
+              /\bon $/i.test(u.state.sliceDoc(Math.max(0, at - 4), at)) &&
+              links(u.state, at).length
+            )
+              setTimeout(() => u.view.dom.isConnected && startCompletion(u.view))
           })
         ]
       })
@@ -393,7 +427,12 @@ export function SqlEditor({
   }, [])
   const silent = useRef(false)
   useEffect(() => {
-    view.current?.dispatch({ effects: lang.current.reconfigure(language()) })
+    const v = view.current
+    if (!v) return
+    v.dispatch({ effects: lang.current.reconfigure(language()) })
+    // The names after this dot may be what has just been read.
+    const at = v.state.selection.main.head
+    if (v.hasFocus && /[\w$"`\]]\.[\w$]*$/.test(v.state.sliceDoc(Math.max(0, at - 200), at))) startCompletion(v)
   }, [kind, schema, defaultSchema])
   useEffect(() => {
     if (view.current && model) forceLinting(view.current)

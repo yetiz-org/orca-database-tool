@@ -4,9 +4,9 @@ import type { Cell, Column, PageResult, RowChange, TableInfo } from '../shared/t
 import { type ApiError, call, copyText, uuid } from './api.ts'
 import { FormatPick } from './formats.tsx'
 import { geoDialog, isGeo } from './geo.tsx'
-import { Grid, type Range, summarize } from './grid.tsx'
+import { FindBox, Grid, type GridHandle, type Range, summarize } from './grid.tsx'
 import { t } from './i18n.ts'
-import { Btn, Icon, type MenuItem, Spin, confirmBox, mac, mod, openMenu, promptBox } from './kit.tsx'
+import { Btn, Elapsed, Icon, type MenuItem, Spin, confirmBox, mac, mod, openMenu, promptBox } from './kit.tsx'
 import {
   type Tab,
   failed,
@@ -270,6 +270,28 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
     },
     [page, edits]
   )
+  const grid = useRef<GridHandle>(null),
+    seek = useRef<HTMLInputElement>(null),
+    hits = useMemo(() => {
+      const want = find.toLowerCase(),
+        list: { r: number; c: number }[] = []
+      if (want && !flip)
+        for (let r = 0; r < rows; r++)
+          for (const [c, v] of (row(r) ?? []).entries())
+            if (v !== null && !hidden.has(cols[c]!.name) && String(v).toLowerCase().includes(want)) list.push({ r, c })
+      const long = page?.cut?.length
+      return {
+        list,
+        ...(long
+          ? {
+              but: t(
+                `有 ${long.toLocaleString()} 個很長的值只載入了開頭，後面的部分沒有找`,
+                `${long.toLocaleString()} long value(s) are loaded with their beginning only; the rest was not looked through`
+              )
+            }
+          : {})
+      }
+    }, [find, row, rows, hidden, flip])
   const cut = useMemo(() => new Set(page?.cut), [page])
   const canInsert = !!ds && !ds.readOnly && page?.readOnlyReason !== 'view' && page?.readOnlyReason !== 'redis',
     canEdit = canInsert && !!page?.key.length
@@ -689,6 +711,7 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
         )}
         <span class="sp" />
         {(busy || reads.length > 0) && <Spin />}
+        {reads.length > 0 && <Elapsed />}
         <FormatPick
           canUpdate={!!page?.key.length}
           onExport={sel && !flip ? () => exportSelection(ds, tab.ref.name, taken, tab.ref, page?.key) : undefined}
@@ -837,6 +860,8 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
           menu={menu}
           full={full}
           find={find}
+          onFind={() => seek.current?.select()}
+          handle={grid}
           onOpen={(r, c) => void full(r, c).then((v) => valueDialog(cols[c]!, v, false), failed)}
           taken={taken}
           sql={{
@@ -876,14 +901,7 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
           </span>
         )}
         <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis' }}>{summarize({ row, columns: cols }, sel)}</span>
-        <input
-          class="in"
-          style={{ height: 20, width: 100 }}
-          placeholder={t('尋找', 'Find')}
-          aria-label={t('尋找', 'Find')}
-          value={find}
-          onInput={(e) => setFind(e.currentTarget.value)}
-        />
+        <FindBox text={find} set={setFind} hits={hits} at={sel} grid={grid} box={seek} disabled={flip} />
       </div>
     </div>
   )

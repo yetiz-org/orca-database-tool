@@ -2,6 +2,7 @@
 import { build } from 'esbuild'
 import { spawnSync } from 'node:child_process'
 import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { beside, helper, workerOptions } from './bundle.mjs'
 
@@ -12,7 +13,9 @@ const files = (await readdir(join(root, 'test', suite))).filter(
 )
 // Inside node_modules, so the one package left out of the bundle still resolves.
 await mkdir(join(root, 'node_modules/.cache'), { recursive: true })
-const out = await mkdtemp(join(root, 'node_modules/.cache/test-'))
+const out = await mkdtemp(join(root, 'node_modules/.cache/test-')),
+  // What the plugin keeps in the home of the person goes here.
+  home = await mkdtemp(join(tmpdir(), 'odbt-'))
 try {
   await build({
     ...workerOptions(root),
@@ -32,9 +35,10 @@ try {
       '--test-timeout=170000',
       ...files.map((f) => join(out, f.replace(/\.ts$/, '.mjs')))
     ],
-    { stdio: 'inherit', env: { ...process.env, ODBT_ROOT: root } }
+    { stdio: 'inherit', env: { ...process.env, ODBT_ROOT: root, ODBT_HOME: process.env.ODBT_HOME ?? home } }
   )
   process.exitCode = r.status ?? 1
 } finally {
   await rm(out, { recursive: true, force: true })
+  await rm(home, { recursive: true, force: true })
 }

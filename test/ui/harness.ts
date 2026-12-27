@@ -1,5 +1,5 @@
 import http from 'node:http'
-import { readFile } from 'node:fs/promises'
+import { mkdtemp, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { type Browser, type Page, chromium } from 'playwright-core'
@@ -71,6 +71,8 @@ window.saved = []; window.docText = ${JSON.stringify(o.doc?.text ?? '')};
 
 /** `paths`: folders of workspaces that are really there. */
 export async function open(paths: Record<string, string> = {}) {
+  // Test files run at the same time, and agents reach a plugin by a file in the home.
+  process.env['ODBT_HOME'] = await mkdtemp(join(process.env['ODBT_HOME']!, 'h-'))
   const host = fakeHost(),
     handlers = new Map<string, (i: unknown) => Promise<unknown>>(),
     commands = new Map<string, () => unknown>(),

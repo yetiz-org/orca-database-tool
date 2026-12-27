@@ -453,6 +453,7 @@ export function History() {
           >
             <div class="dim">
               {new Date(h.at).toLocaleString()} · {h.dsName} · {h.ms} ms{h.rows !== undefined && ` · ${nRows(h.rows)}`}
+              {h.agent && ' · agent'}
               {!h.ok && <span class="bad-t"> · {t('失敗', 'failed')}</span>}
             </div>
             <div style={{ display: '-webkit-box', WebkitLineClamp: 4, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{h.sql}</div>

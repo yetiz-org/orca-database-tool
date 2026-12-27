@@ -79,6 +79,8 @@ export const project = new Cell_<Project | null>(null)
 export const unknown = new Cell_(false)
 /** Every project Orca has open. */
 export const projects = new Cell_<Project[]>([])
+/** The connections agents may read, without the place in their ids. */
+export const agents = new Cell_<string[]>([])
 /** The folder connections are kept in besides Orca. */
 export const folder = new Cell_<{ dir: string; trouble: string; odd: number } | null>(null)
 /** Projects of other computers that may be the one in view. */
@@ -414,6 +416,7 @@ async function readSources(): Promise<void> {
   joins.set(h.joins)
   allSources.set(h.sources)
   projects.set(h.projects)
+  agents.set(h.agents)
   unknown.set(h.unknown)
   folder.set(h.folder && { ...h.folder, trouble: said(h.folder.trouble) })
   twins.set(h.twins)

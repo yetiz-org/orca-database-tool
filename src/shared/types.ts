@@ -264,6 +264,7 @@ export interface HistoryItem {
   ms: number
   ok: boolean
   rows?: number
+  /** An agent asked for it. */ agent?: boolean
 }
 
 /** One row edit in a data grid. */

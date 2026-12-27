@@ -1,5 +1,6 @@
 import type { ComponentChildren, JSX } from 'preact'
-import { useLayoutEffect, useRef, useState } from 'preact/hooks'
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
+import { clock } from '../shared/clock.ts'
 import { t } from './i18n.ts'
 import { Cell_, toasts, useCell } from './store.ts'
 
@@ -46,6 +47,7 @@ const PATHS: Record<string, string> = {
   rows: 'M2 3h12v10H2zM2 6.300h12M2 9.700h12',
   flip: 'M3 5h8M8.500 2.500L11 5 8.500 7.500M13 11H5M7.500 8.500L5 11l2.500 2.500',
   plan: 'M8 2v3M4 11V8h8v3M2.500 11h3v3h-3zM10.500 11h3v3h-3zM6.500 2h3v3h-3z',
+  bot: 'M3.500 6h9v7h-9zM8 6V3M6.500 9v1M9.500 9v1M1.500 8.500v2M14.500 8.500v2',
   braces: 'M6 2.500C3.500 2.500 5.500 7 3 8c2.500 1 .5 5.500 3 5.500M10 2.500c2.500 0 .5 4.500 3 5.500-2.500 1-.5 5.500-3 5.500'
 }
 export function Icon({ n, c }: { n: string; c?: string }) {
@@ -112,6 +114,16 @@ export function Btn({
     </button>
   )
 }
+/** How long it has been at work, once that is a second. */
+export function Elapsed({ since }: { since?: number }) {
+  const [from] = useState(since ?? Date.now()),
+    [now, tick] = useState(Date.now())
+  useEffect(() => {
+    const id = setInterval(() => tick(Date.now()), 250)
+    return () => clearInterval(id)
+  }, [])
+  return now - from < 1000 ? null : <span class="dim">{clock(now - from)}</span>
+}
 export const Spin = () => <span class="spin" role="status" aria-label={t('載入中', 'Loading')} />
 
 // ---- dialogs: alert(), confirm() and prompt() do nothing in plugin frames --
@@ -140,11 +152,32 @@ export function Dialogs() {
     </>
   )
 }
+/** Enter that is still held after it closed a dialog would go on in what has the focus next. */
+function untilUp(): void {
+  const no = (e: KeyboardEvent) => {
+      if (e.key !== 'Enter') return
+      if (!e.repeat) return done()
+      e.preventDefault()
+      e.stopImmediatePropagation()
+    },
+    done = () => {
+      removeEventListener('keydown', no, true)
+      removeEventListener('keyup', done, true)
+      removeEventListener('blur', done)
+    }
+  addEventListener('keydown', no, true)
+  addEventListener('keyup', done, true)
+  addEventListener('blur', done)
+}
 function DialogFrame({ d }: { d: Dialog }) {
   const ref = useRef<HTMLDivElement>(null),
     /** Enter was pressed while it was there. */
-    pressed = useRef(false)
+    pressed = useRef(false),
+    /** Enter is down now. */
+    down = useRef(false)
   const close = (v?: unknown) => {
+    // A button is pressed before the key is up.
+    if (down.current) untilUp()
     dialogs.update((l) => l.filter((x) => x !== d))
     d.resolve(v)
   }
@@ -174,6 +207,12 @@ function DialogFrame({ d }: { d: Dialog }) {
         // The press that brought it up goes on here, and must not answer it.
         if (e.key === 'Enter' && !pressed.current) e.preventDefault()
       }}
+      onKeyDownCapture={(e) => {
+        if (e.key === 'Enter') down.current = true
+      }}
+      onKeyUpCapture={(e) => {
+        if (e.key === 'Enter') down.current = false
+      }}
       onKeyDown={(e) => {
         if (e.key === 'Escape' && !e.defaultPrevented) {
           e.stopPropagation()
@@ -184,7 +223,10 @@ function DialogFrame({ d }: { d: Dialog }) {
         else e.stopPropagation()
         // The press that closed it would go on in the editor that has the focus next.
         if (e.key === 'Enter' && !dialogs.value.includes(d)) e.preventDefault()
-        if (e.key === 'Enter' && !e.repeat) pressed.current = true
+        if (e.key === 'Enter') {
+          if (!e.repeat) pressed.current = true
+          else if (!pressed.current) e.preventDefault()
+        }
         if (e.key === 'Tab') {
           const f = [
             ...ref.current!.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select, textarea, [tabindex="0"]')

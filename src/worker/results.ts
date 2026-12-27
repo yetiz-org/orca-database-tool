@@ -46,6 +46,22 @@ export class Results {
     this.map.set(id, r)
     return r
   }
+  /** Where a text is, over all of each value, as row × columns + column; row by row. */
+  async find(id: string, text: string, max: number): Promise<{ at: number[]; more: boolean }> {
+    const { rows, columns } = this.get(id),
+      want = text.toLowerCase(),
+      at: number[] = []
+    for (const [r, row] of rows.entries()) {
+      // Other work gets its turn.
+      if (r % 5000 === 4999) await new Promise((ok) => setImmediate(ok))
+      for (const [c, v] of row.entries()) {
+        if (v === null || !String(v).toLowerCase().includes(want)) continue
+        if (at.length === max) return { at, more: true }
+        at.push(r * columns.length + c)
+      }
+    }
+    return { at, more: false }
+  }
   drop(id: string): void {
     const r = this.map.get(id)
     if (r) {

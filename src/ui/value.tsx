@@ -1,5 +1,6 @@
 import { useMemo, useRef, useState } from 'preact/hooks'
 import { isHex } from '../shared/dialects.ts'
+import { indentJson } from '../shared/json.ts'
 import type { Cell, Column } from '../shared/types.ts'
 import { copyText, host } from './api.ts'
 import { t } from './i18n.ts'
@@ -7,16 +8,7 @@ import { GeoView, isGeo } from './geo.tsx'
 import { Btn, Dlg, openDialog } from './kit.tsx'
 import { failed, toast } from './store.ts'
 
-const pretty = (s: string, c: Column): string => {
-  if (c.kind === 'json' || /^\s*[[{]/.test(s)) {
-    try {
-      return JSON.stringify(JSON.parse(s), null, 2)
-    } catch {
-      /* not JSON */
-    }
-  }
-  return s
-}
+const pretty = (s: string, c: Column): string => ((c.kind === 'json' || /^\s*[[{]/.test(s)) && indentJson(s)) || s
 const PAIRS = Array.from({ length: 256 }, (_, n) => n.toString(16).padStart(2, '0'))
 const hexOf = (b: Uint8Array): string => {
   const l: string[] = ['0x']
@@ -40,7 +32,12 @@ export function valueDialog(c: Column, value: Cell, editable: boolean): Promise<
   return openDialog((close) => <Value c={c} value={value} editable={editable} close={close} />)
 }
 function Value({ c, value, editable, close }: { c: Column; value: Cell; editable: boolean; close: (v?: { value: Cell }) => void }) {
-  const [text, set] = useState(value === null ? '' : String(value)),
+  // Closed again without a change it is the value it was, spaces and all.
+  const [first] = useState(() => {
+      const s = value === null ? '' : String(value)
+      return c.kind === 'json' && s.length <= SHOW_MAX ? pretty(s, c) : s
+    }),
+    [text, set] = useState(first),
     [nul, setNull] = useState(value === null),
     input = useRef<HTMLInputElement>(null)
   const bin = c.kind === 'binary' && isHex(text),
@@ -105,7 +102,13 @@ function Value({ c, value, editable, close }: { c: Column; value: Cell; editable
           )}
           {editable && <Btn kind="line" label="NULL" on={nul} onClick={() => setNull(!nul)} />}
           <Btn kind="line" label={editable ? t('取消', 'Cancel') : t('關閉', 'Close')} onClick={() => close()} />
-          {editable && <Btn kind="go" label={t('套用', 'Apply')} onClick={() => close({ value: nul ? null : text })} />}
+          {editable && (
+            <Btn
+              kind="go"
+              label={t('套用', 'Apply')}
+              onClick={() => close({ value: nul ? null : text === first ? (value ?? '') : text })}
+            />
+          )}
         </>
       }
     >

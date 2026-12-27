@@ -15,7 +15,7 @@ Needs the Orca desktop app 1.4.291 or later. The plugin runs on the computer tha
    orca plugin install yetiz-org/orca-database-tool
    ```
 
-   The first run lists the access it asks for and prints a command with `--approve`; check it, then run that command. Orca downloads with that computer's own git sign-in. The repo includes the built files, so `npm install` is not needed.
+   The first run lists the access it asks for and prints a command with `--approve`; check it, then run that command. An update that asks for more, as version 0.14.0 does for desktop notifications, needs this once again. Orca downloads with that computer's own git sign-in. The repo includes the built files, so `npm install` is not needed.
 
 To update, run `orca plugin update yetiz-org.database-tools`. This installs the newest version tag.
 
@@ -34,12 +34,13 @@ Installed from git, the plugin is `yetiz-org.database-tools`; loaded from a fold
 - **Data sources**: connections per project and the databases each one lists (see below), paste a connection URL, copy the URL of a saved connection, import from `.env`, SSL, SSH tunnel, read-only mode, colors for connections and groups, groups, one page to manage all of them, and an order of your own (drag a connection, or press `Alt+↑` / `Alt+↓`)
 - **Find objects**: `Ctrl+Shift+O` searches the selected database by name (system schemas excluded), without expanding it first
 - **Explorer**: schemas, tables, views, functions, procedures, sequences, triggers and types; the context menu generates SQL, copies the DDL of an object or of a whole schema or opens it in a console, creates schemas and databases, renames, truncates, drops, finds usages, disables or enables triggers and constraints, recompiles, runs functions and procedures, and refreshes materialized views
-- **Console**: syntax highlighting, completion from the actual schema, checks before running (missing tables or columns, updates or deletes without a condition, and more), a question before anything that inserts, updates or deletes rows (what a procedure does is not known), `F12` or `Ctrl+click` to go to a definition, multiple result tabs, parameters, manual transactions and isolation levels, cancel, execution plans (tree and flame graph), formatting, saving the text as a `.sql` file (closing a console asks first while its text is neither saved nor in the history), history, SQL snippets (type `sel`, `upd`, `cte` and so on, then pick one), and the structure of a table or column on hover
-- **Results**: bar or line charts, pin a result and compare it with another, sum and average of a selection
+- **Console**: syntax highlighting, completion from the actual schema and from others you name, with the conditions of a join taken from its foreign keys (`Tab` or `Enter` accepts), the time a query has been running and a desktop notification when one of 10 seconds or more ends out of sight, checks before running (missing tables or columns, updates or deletes without a condition, and more), a question before anything that inserts, updates or deletes rows (what a procedure does is not known), `F12` or `Ctrl+click` to go to a definition, multiple result tabs, parameters, manual transactions and isolation levels, cancel, execution plans (tree and flame graph), formatting, saving the text as a `.sql` file (closing a console asks first while its text is neither saved nor in the history), history, SQL snippets (type `sel`, `upd`, `cte` and so on, then pick one), and the structure of a table or column on hover
+- **Results**: find (`Ctrl+F`, then `Enter` and `Shift+Enter`) in all rows that were read, also in tables (there, only in the first 2000 characters of a value; a `*` beside the count says so); load more rows of a query that reached its limit; bar or line charts, pin a result and compare it with another, sum and average of a selection
 - **Table data**: 1000 rows at a time unless you choose another number, a stop button for queries that take long (Cassandra and Amazon Keyspaces may finish theirs in the background), edit, add, delete and undo, preview the SQL before submitting, WHERE / ORDER BY, follow foreign keys both ways, transpose, automatic refresh, a map view for spatial data, copy and export in the format you choose (see below), save a single value to a file or load it from one (up to 16 MB)
 - **Structure**: view DDL, create and alter tables, diagrams (SVG, Mermaid), compare two schemas, or one table in both, and generate the SQL to synchronize them
 - **Compare data**: compare two tables row by row, also across databases, and choose which inserts, updates and deletes to apply
 - **Users and permissions**: list users, roles and permissions; create, drop, change passwords, grant and revoke
+- **Agents**: an MCP server with which agents query the connections you open to them, read-only (see below)
 - **Moving data**: export to CSV, TSV, Excel, JSON, SQL, Python (pandas), Markdown, HTML, XML, a text table or your own template; import CSV, TSV and JSON; SQL dump; run an SQL file; copy a table or a whole schema to another connection (see below); full-text search
 
 ### Connections per project
@@ -139,6 +140,22 @@ Under **Also copy**, tick what goes along:
 
 **Run SQL file…**, under **Move data** in the context menu of a schema or a connection, runs a file of up to 1 GB, one statement after another, on a connection of its own. It stops at the first error and shows the line, or goes on and lists the errors. A transaction that the file opens and never commits is undone; that counts as an error, except on MySQL and MariaDB, where it goes unnoticed. It takes files of this plugin, `mysqldump` and `pg_dump` (plain format, including `COPY … FROM stdin`), and scripts with `GO` or `DELIMITER`. Files are UTF-8, or UTF-16 with a byte order mark.
 
+### Let agents query
+
+The plugin is also an MCP server, so that an agent such as Claude Code or Codex can look into a database by itself. No connection is open to agents until you open it: **⋯ → Let agents query…** in the explorer, or the context menu of a connection. The choice stays on this computer, also when connections are kept in a shared folder. Passwords never reach the agent, but what it reads becomes part of its conversation, and so goes to the model it uses.
+
+| Tool | What it does |
+|---|---|
+| `list_connections` | The connections open to agents: those of the project the agent works in, and those for all projects. An agent in a folder Orca does not know sees all that are open |
+| `search_objects` | Finds databases, schemas, tables, columns, indexes and routines by name, with columns and keys on request |
+| `execute_query` | Runs statements that only read, up to 1000 rows and 30 seconds each time |
+| `explain_query` | Shows the plan of a query without running it |
+
+- Agents started by Orca on this computer have the server by themselves (Settings → MCP servers → `database-tools`); it needs `node` 18 or later on the `PATH`. For other programs, the same dialog has a setup to copy. The plugin has to be running. Agents on other machines cannot reach it.
+- Everything not known to only read is refused, and so are functions that reach files, the network or other servers. Where the database has transactions, each query also runs in one that is read-only and rolled back. This is a guardrail and no boundary: a function of your own may still do more, so use an account that can only read for important databases.
+- What agents ran is in the query history, marked with `agent`.
+- The tools and the list of refused functions follow [DBHub](https://github.com/bytebase/dbhub) (MIT).
+
 ### Copy a connection URL
 
 The settings of a saved connection start with its URL, which follows the fields as you edit them. **Copy**, and **Copy URL** in the explorer's context menu, leave out the password, SSH settings, certificate files, and secret options such as a session token. A saved password cannot be shown or copied, only replaced. It is used only for the server it was entered for: after a change of the host, the port, the SSH host or the JDBC URL, enter it again. A host of `~/.ssh/config` goes by its name there, so leading that name to another machine is not noticed. Pasting another URL into the field updates the settings.
@@ -157,7 +174,7 @@ The database host on the **General** tab is the address as seen from the SSH hos
 
 Light or dark mode, colors and fonts follow Orca's settings. Open views change at once when you switch themes in Orca.
 
-Shortcuts (⌘ on a Mac): `Ctrl+Enter` runs the current statement or submits changes, `Ctrl+Shift+Enter` runs everything, `Shift+Alt+F` formats, `Ctrl+Z` undoes a table edit, `Ctrl+R` refreshes the table.
+Shortcuts (⌘ on a Mac): `Ctrl+Enter` runs the current statement or submits changes, `Ctrl+Shift+Enter` runs everything, `Shift+Alt+F` formats, `Ctrl+Z` undoes a table edit, `Ctrl+R` refreshes the table, `Ctrl+F` finds in a table or a result.
 
 ## Supported databases
 
@@ -257,6 +274,11 @@ Choose **Amazon DynamoDB** as the database type and enter the AWS region. Sign i
 - Read-only mode blocks statements that write, but a SELECT can still call a function in the database that writes. For important databases, use an account that can only read.
 - Without a system key store, passwords stay in memory only and must be entered again after a restart. The history skips statements that seem to contain a password (`CREATE USER`, `AUTH` or `crypt(…)`, for example) and keeps only their first word. This goes by how the statement is written and may miss some; clear the history after running anything sensitive.
 - SQLite runs in its own process, and stopping a query ends that process: the file is released at once, and unfinished writes and manual transactions are rolled back. If Orca's runtime does not allow another process, a thread is used instead. A stopped statement then finishes in the background before the file is released (writes may get `database is locked` meanwhile), and a query that never ends needs a restart of the plugin.
+
+**Agents**
+
+- The server listens on a socket in `~/.orca-database-tools` (a named pipe on Windows, which is not tested), open to your account only. Any program that runs under your account can use it, as it could read your files.
+- With two copies of the plugin running on one computer, agents reach the one that started first.
 
 **Not implemented**
 

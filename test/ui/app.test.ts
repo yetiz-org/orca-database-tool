@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { after, before, describe, test as nodeTest } from 'node:test'
 import type { Page } from 'playwright-core'
 import { PW, at, connect, ok } from '../db/env.ts'
+import { agent } from '../agent.ts'
 
 // A home of its own, so the SSH config is the test's and not the user's.
 const home = mkdtempSync(join(tmpdir(), 'odbt-home-')),
@@ -280,6 +281,162 @@ describe('the built plugin in a browser', { concurrency: false }, () => {
     await p.keyboard.press('Enter')
     await cell(0, 0).filter({ hasText: /^7$/ }).waitFor()
     assert.equal(await p.locator('.cm-content:visible .cm-line').count(), 1, 'the press does not go on in the editor')
+  })
+  test('console: joins, other schemas, time, results by themselves, more rows, and finding', async () => {
+    const pane = p.locator('.col[role=tabpanel]:visible'),
+      list = p.locator('.cm-tooltip-autocomplete li'),
+      results = async () => (await pane.locator('.sub .rt [role=tab]').allInnerTexts()).map((x) => x.trim()),
+      type = async (text: string) => {
+        await sql('')
+        await p.keyboard.type(text, { delay: 5 })
+      }
+    // The key between two tables is offered as soon as there is room for it, and Tab takes it.
+    await type('select * from orders o join customers c on ')
+    await list.first().filter({ hasText: 'c.id = o.customer_id' }).waitFor()
+    await shot(p, '05b-join')
+    await p.waitForTimeout(100)
+    await p.keyboard.press('Tab')
+    await pane.locator('.cm-content', { hasText: 'on c.id = o.customer_id' }).waitFor()
+    await sql('x')
+    await p.keyboard.press('Home')
+    await p.keyboard.press('Tab')
+    assert.match(await pane.locator('.cm-line').first().innerText(), /^\s+x$/, 'it still indents')
+    // A schema that is not the chosen one is read when it is named.
+    ok(await db.run('drop schema if exists odbt_other cascade; create schema odbt_other; create table odbt_other.parcels(id int, weight int)'))
+    await node('本機商店').click({ button: 'right' })
+    await menu('重新整理')
+    await pane.getByLabel('Schema').selectOption('public')
+    await pane.getByLabel('Schema').selectOption('shop')
+    await type('select * from public.')
+    await p.keyboard.press('Escape')
+    await node('本機商店').click({ button: 'right' })
+    await menu('新增主控台')
+    await pane.getByLabel('Schema').selectOption('shop')
+    await type('select * from odbt_oth')
+    await list.filter({ hasText: 'odbt_other' }).waitFor()
+    await type('select * from odbt_other.')
+    await list.filter({ hasText: 'parcels' }).waitFor()
+    await type('select * from odbt_other.parcels p where p.')
+    await list.filter({ hasText: 'weight' }).waitFor()
+    ok(await db.run('drop schema odbt_other cascade'))
+    // While it runs: what, and for how long.
+    await sql('select pg_sleep(2.4)')
+    await p.keyboard.press('Control+Enter')
+    await pane.locator('.sub', { hasText: /執行中\s*0:01/ }).waitFor()
+    assert.equal(await pane.getByText('執行游標所在的敘述').isVisible(), false)
+    await pane.locator('.sub .rt').waitFor()
+    assert.deepEqual(await results(), ['結果 1'])
+    await sql('select 1 as a; select 2 as b; select 3 as c')
+    await p.keyboard.press('Control+Shift+Enter')
+    await pane.locator('.sub .rt').nth(2).waitFor()
+    assert.deepEqual(await results(), ['結果 1', '結果 2', '結果 3'])
+    await pane.locator('.sub .rt [role=tab]').nth(1).click()
+    await pane.getByRole('button', { name: '關閉 結果 2' }).click()
+    assert.deepEqual(await results(), ['結果 1', '結果 3'])
+    await pane.locator('.sub [role=tab][aria-selected=true]', { hasText: '結果 3' }).waitFor()
+    await pane.locator('.sub .rt [role=tab]').nth(1).click({ button: 'middle' })
+    assert.deepEqual(await results(), ['結果 1'])
+    // Rows that were not fetched are found, in the order they are shown in.
+    await sql("select i as n, 'row ' || i || repeat(' ', 2500) || 'end' || i as t from generate_series(1, 3000) i")
+    await p.keyboard.press('Control+Enter')
+    await pane.locator('.status', { hasText: '已達列數上限' }).waitFor()
+    const find = pane.getByLabel('尋找'),
+      count = pane.locator('.find [aria-live]'),
+      cur = pane.locator('.grid .c.f')
+    await cell(0, 0).click()
+    await p.keyboard.press('Control+f')
+    await p.keyboard.type('end48')
+    await count.filter({ hasText: '– / 11' }).waitFor()
+    await find.press('Enter')
+    await count.filter({ hasText: '1 / 11' }).waitFor()
+    assert.match(await cur.innerText(), /^row 48/)
+    await find.press('Enter')
+    await count.filter({ hasText: '2 / 11' }).waitFor()
+    await cur.filter({ hasText: 'row 480' }).waitFor()
+    await shot(p, '06b-find')
+    await find.press('Shift+Enter')
+    await find.press('Shift+Enter')
+    await count.filter({ hasText: '11 / 11' }).waitFor()
+    await cur.filter({ hasText: 'row 489' }).waitFor()
+    await find.fill('nowhere')
+    await count.filter({ hasText: '沒有' }).waitFor()
+    await find.press('Escape')
+    assert.equal(await find.inputValue(), '')
+    assert.equal(await p.evaluate(() => document.activeElement?.getAttribute('role')), 'grid')
+    // More rows, in the same place.
+    await pane.getByRole('button', { name: '載入到 1,000 列' }).click()
+    await pane.locator('.status', { hasText: '1,000 列' }).waitFor()
+    await pane.getByRole('button', { name: '載入到 5,000 列' }).click()
+    await pane.locator('.status', { hasText: '3,000 列' }).waitFor()
+    assert.equal(await pane.locator('.status', { hasText: '已達列數上限' }).count(), 0)
+    assert.equal((await results()).length, 1)
+    // Enter that is held after it answered a question types nothing.
+    ok(await db.run('create table if not exists shop.held_key (a int)'))
+    for (const text of ['insert into held_key values (1)', 'delete from held_key where a = 9']) {
+      await sql(text)
+      await p.keyboard.press('Control+Enter')
+      await p.locator('.dlg').waitFor()
+      for (let i = 0; i < 8; i++) {
+        await p.keyboard.down('Enter')
+        await p.waitForTimeout(30)
+      }
+      await p.keyboard.up('Enter')
+      await p.locator('.dlg').waitFor({ state: 'detached' })
+      assert.equal(await pane.locator('.cm-line').count(), 1, text)
+      // It is a key like any other after that.
+      await pane.locator('.cm-content').click()
+      await p.keyboard.press('Control+End')
+      await p.keyboard.press('Enter')
+      assert.equal(await pane.locator('.cm-line').count(), 2)
+      for (let i = 0; i < 40 && Number((await db.rows('select count(*)::int from shop.held_key'))[0]![0]) !== 1; i++) await p.waitForTimeout(50)
+      assert.deepEqual(await db.rows('select count(*)::int from shop.held_key'), [[1]])
+    }
+    ok(await db.run('drop table shop.held_key'))
+    // An error on the way leaves what was there, and says so.
+    await sql('select i, 1 / (700 - i) as x from generate_series(1, 3000) i')
+    await p.keyboard.press('Control+Enter')
+    await pane.locator('.status', { hasText: '已達列數上限' }).waitFor()
+    await pane.getByRole('button', { name: '載入到 1,000 列' }).click()
+    await p.locator('.toast', { hasText: 'division by zero' }).waitFor()
+    await pane.locator('.status', { hasText: '500 列 · 已達列數上限' }).waitFor()
+    // It reads the table it read before, though another schema is chosen by now.
+    ok(await db.run("drop schema if exists odbt_other cascade; create schema odbt_other; create table odbt_other.customers as select -i as id, 'wrong' as name from generate_series(1, 2000) i"))
+    await sql('select id, name from customers order by id')
+    await p.keyboard.press('Control+Enter')
+    await pane.locator('.status', { hasText: '已達列數上限' }).waitFor()
+    const first = await cell(0, 0).innerText()
+    await node('本機商店').click({ button: 'right' })
+    await menu('重新整理')
+    await pane.getByLabel('Schema').selectOption('public')
+    await pane.getByRole('button', { name: '載入到 1,000 列' }).click()
+    await pane.locator('.status', { hasText: '1,000 列' }).waitFor()
+    assert.equal(await cell(0, 0).innerText(), first)
+    // After a statement that leads the session elsewhere nobody can tell, so it is not offered.
+    await sql('set search_path to odbt_other; select id, name from customers order by id')
+    await p.keyboard.press('Control+Shift+Enter')
+    await cell(0, 1).filter({ hasText: 'wrong' }).waitFor()
+    await pane.locator('.status', { hasText: '已達列數上限' }).waitFor()
+    assert.equal(await pane.getByRole('button', { name: /^載入到/ }).count(), 0)
+    ok(await db.run('drop schema odbt_other cascade'))
+    await pane.getByLabel('Schema').selectOption('shop')
+    await p.locator('.tabs:not(.conns) .tab.on .x').click()
+    await p.locator('.dlg').waitFor({ state: 'detached' })
+    // The same in a table; and JSON opens laid out, which is no change by itself.
+    await p.locator('.tabs:not(.conns) .tab', { hasText: 'customers' }).first().click()
+    await cell(0, 1).click()
+    await p.keyboard.press('Control+f')
+    await p.keyboard.type('c150@')
+    await count.filter({ hasText: '– / 1' }).waitFor()
+    await find.press('Enter')
+    await cur.filter({ hasText: 'c150@example.com' }).waitFor()
+    await find.press('Escape')
+    await cur.locator('xpath=following-sibling::*[2]').click({ button: 'right' })
+    await menu('在編輯器中開啟值')
+    assert.equal(await p.locator('.dlg textarea').inputValue(), '{\n  "tier": 1\n}')
+    await p.locator('.dlg').getByRole('button', { name: '套用' }).click()
+    assert.equal(await pane.locator('.c.chg').count(), 0)
+    await pane.locator('.grid').press('Control+Home')
+    await p.locator('.tabs:not(.conns) .tab', { hasText: '本機商店 1' }).click()
   })
   test('console: what a name is, short forms, a chart, two results side by side', async () => {
     const dlg = p.locator('.dlg'),
@@ -629,7 +786,7 @@ describe('the built plugin in a browser', { concurrency: false }, () => {
     await p.locator('.sub:visible button', { hasText: 'customers' }).waitFor()
     await p.locator('.side').getByRole('button', { name: '更多' }).click()
     await menu('查詢歷史')
-    await p.locator('.log:visible .e', { hasText: 'pg_sleep' }).waitFor()
+    await p.locator('.log:visible .e', { hasText: 'pg_sleep' }).first().waitFor()
   })
   test('closing a tab with edits asks first; the file keeps tabs, not secrets', async () => {
     const t = await p.evaluate(() => (window as any).docText as string),
@@ -870,7 +1027,7 @@ describe('the built plugin in a browser', { concurrency: false }, () => {
     const ssh = at('ssh', 2222),
       dlg = p.locator('.dlg')
     await p.getByRole('button', { name: '新增資料來源' }).first().click()
-    await p.getByPlaceholder(/postgres:\/\/user/).fill(`postgres://postgres:${PW}@odbt-postgres:5432/postgres`)
+    await p.getByPlaceholder(/postgres:\/\/user/).fill(`postgres://postgres:${PW}@${pg.host}:5432/postgres`)
     await dlg.locator('.form .in').nth(1).fill('經由 SSH')
     await dlg.getByRole('button', { name: 'SSL / SSH' }).click()
     await dlg.getByLabel('SSH 連線').selectOption('own')
@@ -893,7 +1050,7 @@ describe('the built plugin in a browser', { concurrency: false }, () => {
     await shot(p, '18-ssh-tree')
     // From ~/.ssh/config: pick the host, and nothing else about SSH has to be typed but the password this server wants.
     await p.getByRole('button', { name: '新增資料來源' }).first().click()
-    await p.getByPlaceholder(/postgres:\/\/user/).fill(`postgres://postgres:${PW}@odbt-postgres:5432/postgres`)
+    await p.getByPlaceholder(/postgres:\/\/user/).fill(`postgres://postgres:${PW}@${pg.host}:5432/postgres`)
     await dlg.locator('.form .in').nth(1).fill('挑選的主機')
     const pick = dlg.getByLabel('SSH 連線')
     await pick.locator('option', { hasText: 'bastion' }).first().waitFor({ state: 'attached' })
@@ -1197,6 +1354,38 @@ describe('the built plugin in a browser', { concurrency: false }, () => {
     await pane.getByRole('button', { name: '自動重新整理：' }).click()
     await p.getByRole('menuitem', { name: '關閉' }).click()
     ok(await db.run('drop table shop.held'))
+  })
+  test('agents read a connection only while it is open to them', async () => {
+    const a = agent(tmpdir()),
+      row = p.locator('.node', { has: p.locator('.nm', { hasText: /^本機商店$/ }) }).first(),
+      names = async () => (await a.tool('list_connections')).connections.map((x: { name: string }) => x.name)
+    try {
+      assert.deepEqual(await names(), [])
+      await row.click({ button: 'right' })
+      await menu('讓 agent 查詢…')
+      const dlg = p.getByRole('dialog', { name: '讓 agent 查詢' })
+      await dlg.locator('pre', { hasText: 'mcp.cjs' }).waitFor()
+      assert.equal(await dlg.getByRole('checkbox', { name: /^本機商店/ }).isChecked(), true)
+      assert.equal(await dlg.getByText('目前無法服務 agent').count(), 0)
+      await shot(p, '31-agents')
+      // Nothing is open before it is saved.
+      assert.deepEqual(await names(), [])
+      await dlg.getByRole('button', { name: '儲存' }).click()
+      await row.locator('.nt', { hasText: 'agent' }).waitFor()
+      assert.deepEqual(await names(), ['本機商店'])
+      assert.deepEqual((await a.tool('execute_query', { connection: '本機商店', query: 'select 40 + 2 as n' })).rows, [[42]])
+      await p.locator('.conns .tab', { hasText: '本機商店' }).first().click()
+      await p.locator('.side').getByRole('button', { name: '更多' }).click()
+      await menu('查詢歷史')
+      await p.locator('.log:visible').locator('..').getByRole('button', { name: '重新整理' }).click()
+      await p.locator('.log:visible .e', { hasText: 'select 40 + 2' }).getByText('· agent').waitFor()
+      await row.click({ button: 'right' })
+      await menu('不再讓 agent 查詢')
+      await row.locator('.nt', { hasText: 'agent' }).waitFor({ state: 'detached' })
+      assert.deepEqual(await names(), [])
+    } finally {
+      a.p.kill()
+    }
   })
   test('the theme follows Orca while the window is open', async () => {
     const pane = p.locator('[role=tabpanel]:visible'),

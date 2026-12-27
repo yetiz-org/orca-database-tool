@@ -36,6 +36,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     status: (text, tone) => {
       orca.host.call('statusBar.update', { id: 'connections', text, tone }).catch(() => {})
     },
+    log: (m) => orca.log(m),
+    notify: (title, body) => {
+      orca.host.call('notifications.show', { title, body }).catch(() => {})
+    },
     async workspaces() {
       const [listed, now] = await Promise.all([
           orca.host.call('workspace.list').then(
@@ -96,6 +100,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   process.on('unhandledRejection', (e) => orca.log(`Background error: ${(e as Error)?.message ?? e}`))
   const s = (service = new Service(host))
   const ready = s.start()
+  ready.then(
+    () => s.agents.start(),
+    () => {}
+  )
   ready.catch((e: Error) => orca.log(`Could not read saved data sources: ${e.message}`))
   const handle = createRpc(s, ready, (m) => orca.log(m))
   orca.panels.handle('rpc', (input) => handle(input as unknown as RpcRequest) as Promise<any>)

@@ -54,6 +54,8 @@ for (const n of [...names].sort()) {
   const file = (await readdir(join(root, dir)).catch(() => [])).find((f) => /^(licen[cs]e|copying)/i.test(f))
   text += `\n${'-'.repeat(72)}\n${name} ${pkg.version ?? ''} (${typeof pkg.license === 'string' ? pkg.license : JSON.stringify(pkg.license ?? '')})\n\n${file ? (await readFile(join(root, dir, file), 'utf8').catch(() => '')).trim() : ''}\n`
 }
+// Not a package: the functions refused to agents are after its lists.
+text += `\n${'-'.repeat(72)}\nDBHub (MIT)\n\n${(await readFile(join(root, 'src/worker/mcp/LICENSE-dbhub'), 'utf8')).trim()}\n`
 await writeFile(join(root, 'THIRD-PARTY-LICENSES.txt'), text)
 const size = (await Promise.all((await readdir(dist)).map(async (f) => (await readFile(join(dist, f))).length))).reduce((a, b) => a + b, 0)
 console.log(`built ${(await readdir(dist)).length} files, ${(size / 1048576).toFixed(1)} MiB, ${names.size} packages`)

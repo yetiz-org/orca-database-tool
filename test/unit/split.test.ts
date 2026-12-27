@@ -73,6 +73,9 @@ test('read-only: writes never pass as reads', () => {
     ['EXPLAIN PLAN FOR select 1 from dual', 'oracle'],
     ['/*! delete from t */', 'mysql'],
     ['/*!50000 drop table t */', 'mysql'],
+    ['/*M! insert into t */ select 1', 'mariadb'],
+    ["select 1 --1 into outfile '/tmp/x'", 'mysql'],
+    ["select 1 /*M!100100 into outfile '/tmp/x' */", 'mariadb'],
     ['PRAGMA user_version = 3', 'sqlite'],
     ['PRAGMA journal_mode=DELETE', 'sqlite'],
     ['select * from t for update', 'postgres'],
@@ -101,6 +104,53 @@ test('read-only: writes never pass as reads', () => {
   ])
     assert.equal(classify(s, 'sqlserver').read, false, s)
   for (const [s, k] of writes) if (k !== ('x' as DbKind)) assert.equal(classify(s, k).read, false, s)
+})
+test('a number that touches a word hides no statement', () => {
+  for (const [k, l] of [
+    [
+      'sqlserver',
+      [
+        'select 1drop table t',
+        'select 1commit select 1drop table t',
+        'select 1.5drop table t',
+        'select .5drop table t',
+        'select 0x1 delete from t',
+        'select 0xabinto t',
+        'select 1e5drop table t',
+        'select 1exec p',
+        'select 1execute p',
+        'select $1drop table t',
+        'select 11e--1.drop table t',
+        'select \\-- 0drop table t',
+        'select $ --0drop table t',
+        'select 1into t'
+      ]
+    ],
+    ['postgres', ['select 1into t from u', 'with x as (delete from t returning 1)select 1from x']]
+  ] as [DbKind, string[]][])
+    for (const s of l) assert.equal(classify(s, k).read, false, s)
+  assert.equal(classify('select 1delete from t where a = 1', 'sqlserver').danger, 'delete')
+  // Nothing of the kind where it is in quotes, or the remark began before.
+  for (const s of [
+    "select 'C:\\--test'",
+    "select '$--'",
+    'select 1 -- $--',
+    'select [1e--] from t -- 1e--',
+    'select 1 /* $ */ -- x',
+    'select t1e -- x\nfrom t'
+  ])
+    assert.equal(classify(s, 'sqlserver').read, true, s)
+  // A remark ends at a carriage return, too.
+  for (const k of ['sqlserver', 'postgres'] as DbKind[]) {
+    assert.equal(classify('select 1 -- x\rinto t from u', k).read, false)
+    assert.equal(classify('select 1 -- into t\r\nfrom u', k).read, true)
+  }
+  for (const [k, s] of [
+    ['sqlserver', "select 1e5, 0x1F, t1.a1, 1.5 as b, 'x1drop' from t1 where a=1and b=2"],
+    ['mysql', 'select 1drop from 2delete'],
+    ['postgres', 'select 1, a1b2 from t2']
+  ] as [DbKind, string][])
+    assert.equal(classify(s, k).read, true, s)
 })
 test('dangerous statements are flagged', () => {
   const f = (s: string, k: DbKind = 'postgres') => classify(s, k).danger
@@ -159,6 +209,8 @@ test('what changes rows is told from what does not, and what may delete from wha
     ['declare grant_ int := 1; deny int; begin delete from t where id = deny; end;', 'oracle'],
     ['explain analyze with s as (select 1 from acl where deny) delete from t where a = 1', 'postgres'],
     ['grant select, insert (a, b) on t to u delete from t where a = 1', 'sqlserver'],
+    ['grant view any definition to u delete from t where a = 1', 'sqlserver'],
+    ['select deny delete from t where a in (select 1 from b join c on 1 = 1)', 'sqlserver'],
     ['db.a.renameCollection("b", true)', 'mongodb'],
     ['XADD a MAXLEN 1 * f 1', 'redis'],
     ['select 1 truncate table t', 'sqlserver'],
@@ -200,6 +252,12 @@ test('what changes rows is told from what does not, and what may delete from wha
     ['grant insert, update on t to u', 'postgres'],
     ['alter default privileges grant delete on tables to u', 'postgres'],
     ['revoke grant option for delete on t from u', 'postgres'],
+    ['grant create temporary tables, delete, insert on shop.* to u', 'mysql'],
+    ['grant delete any table to u', 'oracle'],
+    ['grant alter delete on t to u', 'clickhouse'],
+    ['grant control, update on t to u', 'sqlserver'],
+    ['deny view any definition, delete on t to u', 'sqlserver'],
+    ['grant take ownership, insert on t to u', 'sqlserver'],
     ['revoke insert (a), update (a, b), delete on t from u', 'postgres'],
     ['deny delete on t to u', 'sqlserver'],
     ['create temp table t (a int) on commit delete rows', 'postgres'],

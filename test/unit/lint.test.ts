@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { aliasOf, lint, nameAt } from '../../src/shared/lint.ts'
+import { aliasOf, joinConditions, lint, nameAt } from '../../src/shared/lint.ts'
 import type { DbKind, TableInfo } from '../../src/shared/types.ts'
 
 const T = (name: string, ...cols: string[]): TableInfo => ({
@@ -68,4 +68,51 @@ test('the name under the cursor', () => {
   assert.deepEqual(nameAt('select * from [Odd Name]', 18, 'sqlserver'), ['Odd Name'])
   assert.deepEqual(nameAt('select 1', 7, 'postgres'), [])
   assert.equal(aliasOf('select o.id from shop.orders as o', 'o', 'postgres'), 'orders')
+})
+
+test('a join is offered the foreign keys between its tables', () => {
+  const key = (refTable: string, columns: string[], refColumns: string[], refSchema?: string) => ({
+      name: 'k',
+      columns,
+      refTable,
+      refColumns,
+      ...(refSchema ? { refSchema } : {})
+    }),
+    m: TableInfo[] = [
+      {
+        ...T('orders', 'id', 'customer_id', 'Ship To'),
+        schema: 'shop',
+        foreignKeys: [key('customers', ['customer_id'], ['id'], 'shop'), key('customers', ['Ship To'], ['id'])]
+      },
+      { ...T('customers', 'id', 'boss'), schema: 'shop', foreignKeys: [key('customers', ['boss'], ['id'])] },
+      { ...T('items', 'a', 'b'), schema: 'shop', foreignKeys: [key('orders', ['a', 'b'], ['x', 'y'])] },
+      { ...T('customers', 'id'), schema: 'other' }
+    ],
+    f = (sql: string, kind: DbKind = 'postgres') => joinConditions(sql, sql.length, kind, m)
+  assert.deepEqual(f('select * from orders o join customers c on '), ['c.id = o.customer_id', 'c.id = o."Ship To"'])
+  assert.deepEqual(f('select * from customers as c left join shop.orders on c'), ['orders.customer_id = c.id', 'orders."Ship To" = c.id'])
+  assert.deepEqual(f('select * from orders o join customers c on c.id = o.customer_id join items i on i.'), ['i.a = o.x AND i.b = o.y'])
+  assert.deepEqual(f('select * from customers a join customers b on ', 'mysql'), ['b.boss = a.id', 'b.id = a.boss'])
+  // One that stands inside is a query of its own.
+  assert.deepEqual(f('select * from items where exists (select 1 from orders o join customers c on '), [
+    'c.id = o.customer_id',
+    'c.id = o."Ship To"'
+  ])
+  assert.deepEqual(f('with q as (select 1) select * from orders o join customers c on '), ['c.id = o.customer_id', 'c.id = o."Ship To"'])
+  for (const none of [
+    'select * from orders o join customers c on c.id = ',
+    'select * from orders o join customers c ',
+    'select * from items i join customers c on ',
+    'create index x on ',
+    'with q as (select * from customers) select * from q join orders o on ',
+    'with customers as (select 1 id) select * from customers join orders o on ',
+    'with customers(a) as (select 1) select * from orders o join customers on ',
+    'with customers (a, b) as not materialized (select 1, 2) select * from orders o join customers on ',
+    'select * from (select * from customers) q join orders o on ',
+    'select * from customers union select * from orders o join items i2 on o.x = i2.a join customers2 c on ',
+    'select * from customers union select 1 from items i join orders2 o on ',
+    'select * from orders o join customers c on c.id = o.customer_id join (select 1) z on ',
+    'select 1'
+  ])
+    assert.deepEqual(f(none), [], none)
 })

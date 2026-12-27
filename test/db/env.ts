@@ -4,10 +4,10 @@ import type { DataSource, DbKind } from '../../src/shared/types.ts'
 import { type Harness, start } from '../host.ts'
 
 export const PW = 'Odbt_Pass_123'
-/** Where a test container answers (see scripts/dbs.sh): by name on a shared network, else on its published port. */
+/** Where a test container answers (see scripts/dbs.sh): by name on a shared network, where `ODBT_HOST_POSTGRES` and the like name another, else on its published port. */
 export const at = (name: string, inner: number): { host: string; port: number } =>
   process.env['ODBT_NETWORK']
-    ? { host: `odbt-${name}`, port: inner }
+    ? { host: process.env[`ODBT_HOST_${name.toUpperCase()}`] ?? `odbt-${name}`, port: inner }
     : {
         host: '127.0.0.1',
         port: Number(

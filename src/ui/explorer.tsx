@@ -37,9 +37,11 @@ import {
   useCell,
   within,
   exit,
-  joins
+  joins,
+  agents
 } from './store.ts'
 import { FolderNotes, folderDialog } from './folder.tsx'
+import { agentItem, agentsDialog, toAgents } from './agents.tsx'
 import { runSql, tableDialog } from './structure.tsx'
 import { findDialog } from './find.tsx'
 import { usagesDialog } from './tools.tsx'
@@ -134,6 +136,7 @@ export function Explorer() {
     others = useCell(allSources).length - list.length,
     at = useCell(project),
     live = useCell(connected),
+    toThem = useCell(agents),
     mid = useCell(centre),
     [open, setOpen] = useState(new Set<string>()),
     [data, setData] = useState(new Map<string, unknown>()),
@@ -346,6 +349,7 @@ export function Explorer() {
         note: [
           DIALECTS[s.kind].label,
           s.readOnly && 'RO',
+          toAgents(s) && 'agent',
           via && (s.direct || !fromThere(s.kind)) && t('從這台電腦', 'from this computer'),
           !s.projects
             ? at && t('所有專案', 'all projects')
@@ -393,7 +397,7 @@ export function Explorer() {
       )
     }
     return out
-  }, [list, open, data, loading, filter, system, at])
+  }, [list, open, data, loading, filter, system, at, toThem])
 
   const refresh = (n: Node) => {
     if (n.tab !== undefined) {
@@ -673,6 +677,7 @@ export function Explorer() {
               }
             ]
           : []),
+        agentItem(s!),
         groupItem([s!], n.row!.project ? list.filter((x) => within(x, n.row!.project!)) : list),
         { label: t('複製一份', 'Duplicate'), icon: 'copy', run: () => call('ds.duplicate', { id: s!.id }) },
         ...(tab
@@ -960,12 +965,7 @@ export function Explorer() {
             {
               label: t('重新整理實體化檢視表', 'Refresh materialized view'),
               disabled: !write,
-              run: () =>
-                exec(
-                  n,
-                  [refreshView(s!.kind, n.ref!)],
-                  t('重新整理', 'Refresh')
-                )
+              run: () => exec(n, [refreshView(s!.kind, n.ref!)], t('重新整理', 'Refresh'))
             }
           ]
         : []),
@@ -1191,6 +1191,7 @@ export function Explorer() {
     { label: t('從 .env 匯入…', 'Import from .env…'), icon: 'up', run: () => detectDialog() },
     ...(others ? [{ label: t('加入其他專案的連線…', 'Add from another project…'), icon: 'schema', run: () => othersDialog() }] : []),
     { label: t('連線存放位置…', 'Where connections are kept…'), icon: 'save', run: () => folderDialog() },
+    { label: t('讓 agent 查詢…', 'Let agents query…'), icon: 'bot', disabled: !allSources.value.length, run: () => agentsDialog() },
     {
       label: t('比較結構', 'Compare structure'),
       icon: 'diff',

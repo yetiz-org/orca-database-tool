@@ -291,8 +291,14 @@ describe('each project has its own connections', { concurrency: false }, () => {
       // The list is read again after a change, and is empty meanwhile.
       shows = async (want: string[]) => {
         const now = async () => (await p.locator('.node[aria-level="2"] .nm').allInnerTexts()).filter((x) => x.startsWith('odbt_'))
-        for (let n = 0; n < 40 && String(await now()) !== String(want); n++) await p.waitForTimeout(100)
-        assert.deepEqual(await now(), want)
+        // Right, and still right a moment later: it may be read again just after it was there.
+        let last: string[] = []
+        for (let n = 0, same = 0; n < 50 && same < 3; n++) {
+          last = await now()
+          same = String(last) === String(want) ? same + 1 : 0
+          await p.waitForTimeout(100)
+        }
+        assert.deepEqual(last, want)
       }
     try {
       for (const n of ['odbt_one', 'odbt_three', 'odbt_two']) ok(await db.run(`create database if not exists ${n}`))

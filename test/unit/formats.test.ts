@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { indentJson } from '../../src/shared/json.ts'
 import { formatRows } from '../../src/shared/formats.ts'
 import type { Cell, Column, ExportFormat } from '../../src/shared/types.ts'
 
@@ -29,4 +30,25 @@ test('formats to paste elsewhere', () => {
     'import pandas as pd\n\ndf = pd.DataFrame({\n    "id": [1, 22, 22],\n    "na me": ["O\'Neil", "中文\\nb", None],\n    "ok": [True, None, False],\n})\n'
   )
   assert.equal(as('csv', { delimiter: '|' }).split('\n')[0], 'id|na me|ok')
+})
+
+test('JSON is laid out without a change to what it says', () => {
+  assert.equal(
+    indentJson('{"a": 1.0,"n":12345678901234567890, "s":"x \\" { , :", "e": {}, "l":[ ], "k":[1,{"b":null}]}'),
+    `{
+  "a": 1.0,
+  "n": 12345678901234567890,
+  "s": "x \\" { , :",
+  "e": {},
+  "l": [],
+  "k": [
+    1,
+    {
+      "b": null
+    }
+  ]
+}`
+  )
+  assert.equal(indentJson(' "a" '), '"a"')
+  assert.equal(indentJson('{a:1}'), undefined)
 })

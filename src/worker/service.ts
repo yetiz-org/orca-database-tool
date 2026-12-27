@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream, existsSync } from 'node:fs'
-import { cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { cp, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { isDeepStrictEqual } from 'node:util'
 import {
@@ -19,6 +19,10 @@ import {
   quoteId
 } from '../shared/dialects.ts'
 import { classify, codeOnly, familyOf, hasComment, stripLeading } from '../shared/split.ts'
+import { clock } from '../shared/clock.ts'
+import pkg from '../../package.json'
+import { Agents } from './mcp/server.ts'
+import { bridgePath } from './mcp/link.ts'
 import {
   type Part,
   changeSql,
@@ -102,6 +106,9 @@ export interface Host {
   }
   post(event: string, payload: any): void
   status(text: string, tone: 'neutral' | 'warning'): void
+  log(message: string): void
+  /** On the desktop, if the person allows it. */
+  notify(title: string, body: string): void
   workspaces(): Promise<
     {
       id: string
@@ -124,6 +131,7 @@ interface Job {
   cancel: () => Promise<void>
   wake: (() => void)[]
   cancelled: boolean
+  seen?: boolean
   finishedAt?: number
   ended: Promise<void>
 }
@@ -152,6 +160,8 @@ const SECRET_FIELDS = ['password', 'sshPassword', 'sshPassphrase', 'options'] as
 export class Service {
   /** Changes with every worker start, so a panel can tell its sessions are gone. */
   readonly epoch = randomUUID()
+  /** What takes longer is worth a notification. */
+  longMs = 10_000
   /** As they are stored. What the rest sees is `sources`. */
   private raw: DataSource[] = []
   private projects = new Projects()
@@ -215,6 +225,17 @@ export class Service {
     }
   >()
   private history: HistoryItem[] = []
+  /** The connections agents may read, on this computer only: a shared folder must not open one here. */
+  private toAgents: string[] = []
+  readonly agents = new Agents(
+    {
+      sources: (cwd) => this.agentSources(cwd),
+      connect: (s, catalog) => this.connect(s, catalog),
+      remember: (h) => this.remember(h),
+      log: (m) => this.host.log(m)
+    },
+    pkg.version
+  )
   private saving: Promise<void> = Promise.resolve()
 
   constructor(private readonly host: Host) {
@@ -253,6 +274,7 @@ export class Service {
     // Not waited for: a drive that does not answer must not keep the window empty.
     void this.pull()
     this.history = ((await this.host.storage.get('history')) as HistoryItem[] | null) ?? []
+    this.toAgents = ((await this.host.storage.get('agents')) as string[] | null) ?? []
     this.announce()
   }
   private last = ''
@@ -718,6 +740,8 @@ export class Service {
         project: shown?.project ? this.projects.here(shown.project) : null,
         /** It shows one, but Orca does not tell whose. */
         unknown: shown ? !shown.project : !!workspaceId,
+        /** Those agents may read. */
+        agents: this.toAgents,
         projects: [...new Map(spaces?.flatMap((x) => (x.project ? [this.projects.here(x.project)] : [])).map((p) => [p.key, p])).values()],
         secrets: await this.host.secrets.available(),
         ...this.sessions.stats()
@@ -816,6 +840,7 @@ export class Service {
     },
     'ds.delete': async (p: { id: string }) => {
       const id = baseId(p.id)
+      await this.openTo([id], false)
       await this.update((l) => l.filter((x) => x.id !== id))
       this.sessions.closeWhere((d) => baseId(d) === id)
       for (const name of this.secretNames(id)) await this.keepSecret(name, undefined)
@@ -1010,9 +1035,12 @@ export class Service {
       statements: StatementInput[]
       maxRows: number
       keepGoing?: boolean
+      /** What to notify with when it took long and nobody saw it end. */
+      tell?: { ok: string; bad: string }
     }) => {
       const source = this.source(p.ds),
-        s = this.sessions.get(p.ds, p.catalog, `c:${p.session}`)
+        s = this.sessions.get(p.ds, p.catalog, `c:${p.session}`),
+        began = Date.now()
       for (const x of p.statements) guard(source, x.text)
       const all = p.statements.flatMap((x) => Array.from({ length: x.repeat ?? 1 }, () => x))
       let mine = false
@@ -1115,6 +1143,17 @@ export class Service {
         }
       )
       job.state.total = all.length
+      const j = this.jobs.get(job.id)!
+      if (p.tell)
+        void j.ended.then(() => {
+          const ms = Date.now() - began
+          if (j.cancelled || ms < this.longMs) return
+          // Time for the page to say that it is being looked at.
+          setTimeout(() => {
+            const bad = !!j.state.error || j.state.statements.some((x) => x.error)
+            if (!j.seen && !this.stopped) this.host.notify(bad ? p.tell!.bad : p.tell!.ok, `${source.name} · ${clock(ms)}`)
+          }, 1500)
+        })
       return job.id
     },
     'tx.mode': async (p: { ds: string; catalog?: string; session: string; mode: TxMode; isolation?: string }) => {
@@ -1144,6 +1183,7 @@ export class Service {
       return { rows: t.rows, cut: t.cut }
     },
     'result.cell': async (p: { id: string; row: number; col: number }) => this.results.get(p.id).rows[p.row]?.[p.col] ?? null,
+    'result.find': (p: { id: string; text: string }) => this.results.find(p.id, p.text, 20_000),
     'result.drop': async (p: { ids: string[] }) => {
       for (const id of p.ids) this.results.drop(id)
     },
@@ -1174,6 +1214,11 @@ export class Service {
       if (!j) throw new DbError('This job is unknown; the database worker may have restarted', { code: 'NO_JOB' })
       if (!j.state.done) await within(new Promise<void>((ok) => j.wake.push(ok)), 20000)
       return j.state
+    },
+    /** Somebody watched it end. */
+    'job.seen': async (p: { id: string }) => {
+      const j = this.jobs.get(p.id)
+      if (j) j.seen = true
     },
     'job.cancel': async (p: { id: string }) => {
       const j = this.jobs.get(p.id)
@@ -1882,6 +1927,12 @@ export class Service {
     },
     'search.start': async (p: { ds: string; catalog?: string; schema: string; text: string; tables?: string[] }) => this.search(p),
 
+    // ---- agents ----------------------------------------------------------
+    'agents.get': async () => ({ on: this.toAgents, bridge: bridgePath(), ready: this.agents.ready }),
+    'agents.set': async (p: { ids: string[]; on: boolean }) => {
+      await this.openTo(p.ids.map(baseId), p.on)
+      this.host.post('sources', {})
+    },
     // ---- history, workbench ---------------------------------------------
     'history.list': async () => this.history,
     'history.clear': async () => {
@@ -1990,7 +2041,11 @@ export class Service {
     }
     return (await show(benchFile(id)))
       ? { opened: true }
-      : { opened: false, reason: 'remote', why: 'The file is there, but Orca has not loaded it yet; if its tab shows an error, press Retry there' }
+      : {
+          opened: false,
+          reason: 'remote',
+          why: 'The file is there, but Orca has not loaded it yet; if its tab shows an error, press Retry there'
+        }
   }
   /** The workspaces; with a folder also what names their projects on every computer, if that is known within `patience` ms. */
   private async spaces(patience = this.folder ? 1000 : 0) {
@@ -2157,6 +2212,29 @@ export class Service {
   private chosen<T extends { name: string; current: boolean }>(ds: string, all: T[]): T[] {
     const only = this.source(ds).databases
     return only ? all.filter((x) => x.current || only.includes(x.name)) : all
+  }
+  private async openTo(ids: string[], on: boolean): Promise<void> {
+    const rest = this.toAgents.filter((x) => !ids.includes(x))
+    if (!on && rest.length === this.toAgents.length) return
+    this.toAgents = on ? [...rest, ...ids.filter((x) => this.raw.some((s) => s.id === x))] : rest
+    await this.host.storage.set('agents', this.toAgents)
+    if (!on) await this.agents.shut((id) => ids.includes(id))
+  }
+  /** Those open to agents: of the project whose folder this is in, and those for all projects. In no known folder it is all of them. */
+  private async agentSources(cwd: string): Promise<DataSource[]> {
+    const open = this.sources.filter((s) => this.toAgents.includes(s.id)),
+      real = (dir: string) => realpath(dir).catch(() => dir),
+      at = await real(cwd),
+      spaces = (await this.spaces().catch(() => [])).filter((x) => x.local && x.project && x.path),
+      home = (await Promise.all(spaces.map(async (x) => ({ ...x, path: await real(x.path) }))))
+        .filter((x) => {
+          const way = relative(x.path, at)
+          return way !== '..' && !way.startsWith(`..${sep}`) && !isAbsolute(way)
+        })
+        .sort((a, b) => b.path.length - a.path.length)[0]
+    if (!home) return open
+    const keys = [this.projects.here(home.project!).key, ...this.projects.also(home.project!, this.raw)]
+    return open.filter((s) => !s.projects || s.projects.some((p) => keys.includes(p.key)))
   }
   private meta<T>(ds: string, catalog: string | undefined, fn: (c: Connection, d: Driver) => Promise<T>): Promise<T> {
     return this.sessions.get(ds, catalog, 'meta').use(fn)
@@ -2414,8 +2492,13 @@ export class Service {
     // Statements that set passwords stay out of the stored history.
     if (hasSecret(h.sql, this.sources.find((s) => s.id === h.ds)?.kind))
       h = { ...h, sql: `${/^\s*[A-Za-z]+/.exec(h.sql)?.[0].trim() ?? ''} … (not kept: may contain a password)` }
-    if (this.history[0]?.sql === h.sql && this.history[0].ds === h.ds) this.history.shift()
+    if (this.history[0]?.sql === h.sql && this.history[0].ds === h.ds && this.history[0].agent === h.agent) this.history.shift()
     this.history.unshift(h)
+    // Agents ask a lot; what the person ran must not go for it.
+    if (h.agent) {
+      const theirs = this.history.filter((x) => x.agent)
+      if (theirs.length > 100) this.history.splice(this.history.lastIndexOf(theirs.at(-1)!), 1)
+    }
     this.history.length = Math.min(this.history.length, 300)
     this.historyTimer ??= setTimeout(() => {
       this.historyTimer = undefined
@@ -2824,8 +2907,11 @@ export class Service {
     ).id
   }
 
+  private stopped = false
   async stop(): Promise<void> {
+    this.stopped = true
     clearTimeout(this.again)
+    await this.agents.stop()
     if (this.historyTimer) {
       clearTimeout(this.historyTimer)
       await this.host.storage.set('history', this.history).catch(() => {})

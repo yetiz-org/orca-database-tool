@@ -324,6 +324,17 @@ textarea.in {
   gap: 5px;
   border-bottom: 2px solid transparent;
 }
+.sub .rt {
+  display: flex;
+  flex: none;
+}
+.sub .rt .x {
+  padding: 0 6px 0 0;
+  margin-left: -5px;
+}
+.sub .rt .x:hover {
+  color: var(--fg);
+}
 .sub button.on {
   color: var(--fg);
   border-bottom-color: var(--ring);
@@ -831,10 +842,21 @@ textarea.in {
   background: none;
   color: var(--bad);
 }
+.find {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.find .in {
+  height: 20px;
+  width: 110px;
+}
 .toasts {
   position: fixed;
   right: 12px;
-  bottom: 12px;
+  /* Above the status line of a view. */
+  bottom: 34px;
   z-index: 40;
   display: flex;
   flex-direction: column;
@@ -1188,6 +1210,19 @@ pre.code {
   gap: 4px 14px;
   max-height: 170px;
   overflow: auto;
+}
+.picks.col1 {
+  flex-direction: column;
+  flex-wrap: nowrap;
+  max-height: 220px;
+}
+.setup {
+  position: relative;
+}
+.setup > .btn {
+  position: absolute;
+  top: 4px;
+  right: 4px;
 }
 .chip {
   font-size: 11px;

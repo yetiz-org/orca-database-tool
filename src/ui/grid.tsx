@@ -4,7 +4,7 @@ import type { Cell, Column, DbKind, ObjRef } from '../shared/types.ts'
 import { copyText } from './api.ts'
 import { type Output, copyItems, output } from './formats.tsx'
 import { t } from './i18n.ts'
-import { Icon, type MenuItem, drag, mac, mod, openMenu } from './kit.tsx'
+import { Btn, Icon, type MenuItem, drag, mac, mod, openMenu } from './kit.tsx'
 import { failed, toast } from './store.ts'
 
 export interface Range {
@@ -14,6 +14,11 @@ export interface Range {
   c1: number
   /** Focused corner. */ r: number
   c: number
+}
+export interface GridHandle {
+  /** Selects a cell and brings it into sight. */
+  go(r: number, c: number): void
+  focus(): void
 }
 interface GridProps {
   columns: Column[]
@@ -41,6 +46,9 @@ interface GridProps {
   /** Gives the selected rows for an export. */
   taken?: { current: ((format: Output['format']) => Promise<{ columns: Column[]; rows: Cell[][] }>) | undefined }
   find?: string
+  /** Ctrl+F. */
+  onFind?: () => void
+  handle?: { current: GridHandle | null }
 }
 
 const ROW = 24,
@@ -143,6 +151,8 @@ export function Grid(p: GridProps) {
     reveal(r, c)
   }
 
+  if (p.handle) p.handle.current = { go: (r, c) => pick(r, c, false), focus: () => box.current?.focus() }
+
   /** The selected cells as they are written: SQL that makes or finds a row takes all of it. */
   const gather = async (s: Range, format: Output['format']): Promise<{ columns: Column[]; rows: Cell[][] }> => {
     const sql = /^sql-(insert|rows|update)$/.test(format),
@@ -219,7 +229,13 @@ export function Grid(p: GridProps) {
   /** The menu acts on the cell under the pointer, inside a selection or not; `at` says so before it has rendered. */
   const menuFor = (r: number, c: number) => items(inSel(r, c) ? { ...sel!, r, c } : { r0: r, r1: r, c0: c, c1: c, r, c })
   const onKey = (e: KeyboardEvent) => {
-    if (edit || !p.count || !layout.length) return
+    if (edit) return
+    if ((mac ? e.metaKey : e.ctrlKey) && e.key.toLowerCase() === 'f' && p.onFind) {
+      e.preventDefault()
+      p.onFind()
+      return
+    }
+    if (!p.count || !layout.length) return
     const s = sel ?? { r: 0, c: layout[0]!.i, r0: 0, r1: 0, c0: 0, c1: 0 },
       m = mac ? e.metaKey : e.ctrlKey,
       i = pos(s.c),
@@ -460,6 +476,74 @@ export function Grid(p: GridProps) {
   )
 }
 
+export interface Hits {
+  list: { r: number; c: number }[]
+  /** There are more than are listed. */ more?: boolean
+  /** Still looking. */ busy?: boolean
+  /** What was not looked through. */ but?: string
+}
+/** Where a text is: goes from one cell with it to the next. */
+export function FindBox(p: {
+  text: string
+  set: (s: string) => void
+  hits: Hits
+  at: Range | null
+  grid: { current: GridHandle | null }
+  box: { current: HTMLInputElement | null }
+  disabled?: boolean
+}) {
+  const { list } = p.hits,
+    here = p.at ? list.findIndex((h) => h.r === p.at!.r && h.c === p.at!.c) : -1
+  const go = (back: boolean) => {
+    const at = p.at,
+      past = (h: (typeof list)[0]) => (at ? h.r - at.r || h.c - at.c : 1),
+      to = back ? (list.findLast((h) => past(h) < 0) ?? list.at(-1)) : (list.find((h) => past(h) > 0) ?? list[0])
+    if (to) p.grid.current?.go(to.r, to.c)
+  }
+  return (
+    <span class="find">
+      <input
+        class="in"
+        ref={p.box}
+        placeholder={t('尋找', 'Find')}
+        aria-label={t('尋找', 'Find')}
+        title={`${mod}F`}
+        value={p.text}
+        disabled={!!p.disabled}
+        onInput={(e) => p.set(e.currentTarget.value)}
+        onKeyDown={(e) => {
+          if (e.isComposing) return
+          if (e.key === 'Enter') go(e.shiftKey)
+          else if (e.key === 'Escape') {
+            p.set('')
+            p.grid.current?.focus()
+          } else return
+          e.preventDefault()
+          e.stopPropagation()
+        }}
+      />
+      {p.text && !p.disabled && (
+        <>
+          <span class={list.length || p.hits.busy ? '' : 'warn-t'} aria-live="polite">
+            {p.hits.busy
+              ? '…'
+              : list.length
+                ? `${here < 0 ? '–' : (here + 1).toLocaleString()} / ${list.length.toLocaleString()}${p.hits.more ? '+' : ''}`
+                : t('沒有', 'none')}
+            {p.hits.but && (
+              <span class="warn-t" title={p.hits.but}>
+                {' '}
+                *
+              </span>
+            )}
+          </span>
+          <Btn label="‹" title={t('上一個', 'Previous')} disabled={!list.length} onClick={() => go(true)} />
+          <Btn label="›" title={t('下一個', 'Next')} disabled={!list.length} onClick={() => go(false)} />
+        </>
+      )}
+    </span>
+  )
+}
 /** Sum, average and count of the selected cells. */
 export function summarize(p: Pick<GridProps, 'row' | 'columns'>, s: Range | null): string {
   if (!s || (s.r0 === s.r1 && s.c0 === s.c1)) return ''

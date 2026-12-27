@@ -39,16 +39,19 @@ export function familyOf(kind: DbKind): Family {
   }
 }
 
+/** A remark up to the end of the line. In MySQL a blank has to follow: `1--1` is 2. */
+const isDashes = (sql: string, i: number, family: Family): boolean =>
+  sql.startsWith('--', i) && (family !== 'mysql' || !/\S/.test(sql[i + 2] ?? ''))
 /** Index just past the token (string, comment, quoted name) that starts at `i`, or `i` when none does. */
 export function skipToken(sql: string, i: number, family: Family): number {
   const c = sql[i],
     n = sql[i + 1]
-  if (c === '-' && n === '-') return lineEnd(sql, i)
+  if (isDashes(sql, i, family)) return family === 'mssql' || family === 'pg' ? eitherEnd(sql, i) : lineEnd(sql, i)
   if (c === '#' && family === 'mysql') return lineEnd(sql, i)
-  if (c === '/' && n === '/' && (family === 'mongo' || family === 'cql')) return lineEnd(sql, i)
+  if (c === '/' && n === '/' && (family === 'mongo' || family === 'cql' || family === 'clickhouse')) return lineEnd(sql, i)
   if (c === '/' && n === '*') {
-    // PostgreSQL and SQL Server nest block comments; the others end at the first */.
-    const nests = family === 'pg' || family === 'mssql'
+    // These nest block comments; the others end at the first */.
+    const nests = family === 'pg' || family === 'mssql' || family === 'clickhouse'
     let depth = 1,
       j = i + 2
     while (j < sql.length && depth > 0) {
@@ -115,10 +118,18 @@ export function skipToken(sql: string, i: number, family: Family): number {
   }
   return i
 }
+/** To these a line ends at a carriage return by itself, too. */
+const eitherEnd = (s: string, i: number) => {
+  const e = s.slice(i).search(/[\r\n]/)
+  return e < 0 ? s.length : i + e
+}
 const lineEnd = (s: string, i: number) => {
   const e = s.indexOf('\n', i)
   return e < 0 ? s.length : e
 }
+
+/** MySQL runs what is inside `/*! … *\/`, and MariaDB also `/*M! … *\/`, so these are no comments; but no server is of the version 99.99.99 that dumps of MariaDB begin with. */
+const isRun = (sql: string, i: number, family: Family): boolean => family === 'mysql' && /^\/\*M?!(?!999999)/i.test(sql.slice(i, i + 10))
 
 /** The statement without leading comments and blanks. */
 export function stripLeading(sql: string, family: Family): string {
@@ -126,12 +137,11 @@ export function stripLeading(sql: string, family: Family): string {
   for (;;) {
     while (i < sql.length && /\s/.test(sql[i]!)) i++
     const isComment =
-      sql.startsWith('--', i) ||
+      isDashes(sql, i, family) ||
       sql.startsWith('/*', i) ||
       (family === 'mysql' && sql[i] === '#') ||
-      (sql.startsWith('//', i) && (family === 'mongo' || family === 'cql'))
-    // MySQL runs what is inside /*! … */, so it is no comment.
-    if (!isComment || (family === 'mysql' && sql.startsWith('/*!', i)) || i >= sql.length) return sql.slice(i)
+      (sql.startsWith('//', i) && (family === 'mongo' || family === 'cql' || family === 'clickhouse'))
+    if (!isComment || isRun(sql, i, family) || i >= sql.length) return sql.slice(i)
     i = skipToken(sql, i, family)
   }
 }
@@ -332,25 +342,51 @@ export function statementAt(list: Statement[], pos: number): Statement | undefin
 }
 
 /** Code with strings, comments and quoted names blanked, for keyword checks. */
-export function codeOnly(sql: string, kind: DbKind): string {
+export const codeOnly = (sql: string, kind: DbKind): string => blanked(sql, kind, false)
+/** Only the comments blanked: a name can stand on both sides of one. */
+export const uncommented = (sql: string, kind: DbKind): string => blanked(sql, kind, true)
+function blanked(sql: string, kind: DbKind, quoted: boolean): string {
   const family = familyOf(kind)
   let out = '',
     i = 0
   while (i < sql.length) {
-    if (family === 'mysql' && sql.startsWith('/*!', i)) {
+    if (isRun(sql, i, family)) {
       out += ' '
-      i += 3
+      i = sql.indexOf('!', i) + 1
       while (/\d/.test(sql[i] ?? '')) i++
       continue
     }
     const j = skipToken(sql, i, family)
     if (j > i) {
-      out += ' '
+      out += quoted && !COMMENT.test(sql.slice(i, i + 2)) ? sql.slice(i, j) : ' '
       i = j
+    } else if (SPLITS_NUMBERS.has(family) && /\d/.test(sql[i]!) && !/[\w@#]/.test(sql[i - 1] ?? '')) {
+      // `1drop` is a number and a word to these.
+      const n = /^(?:0x[\da-f]*|\d+(?:\.\d*)?(?:e[+-]?\d+)?)/i.exec(sql.slice(i))![0],
+        next = /^[a-z_]+/i.exec(sql.slice(i + n.length))?.[0]
+      i += n.length
+      out += next ? `${n} ` : n
+      // `1e` is a number, too, so what comes after the e may be the word.
+      if (next && /^e./i.test(next)) out += `${next.slice(1)} `
     } else out += sql[i++]
   }
   return out
 }
+/** Whether -- begins no remark to SQL Server somewhere: the first - belongs to `1e-`, or to an amount of money, for which \ is a sign, too. */
+function falseRemark(sql: string): boolean {
+  let money = false
+  for (let i = 0; i < sql.length;) {
+    if (sql.startsWith('--', i) && (money || /(?<![\w@#$.])[\d.]+e$/i.test(sql.slice(Math.max(0, i - 400), i)))) return true
+    const j = skipToken(sql, i, 'mssql')
+    if (j === i) money = /[\\\p{Sc}]/u.test(sql[i]!) || (money && /[\s\0+\-.,]/.test(sql[i]!))
+    // What stands in quotes is no sign of money.
+    else if (!COMMENT.test(sql.slice(i, i + 2))) money = false
+    i = Math.max(j, i + 1)
+  }
+  return false
+}
+const SPLITS_NUMBERS = new Set<Family>(['mssql', 'pg', 'oracle', 'generic'])
+const COMMENT = /^(--|\/\*|#|\/\/)/
 
 /** A comment could hide what is put after the text. */
 export function hasComment(sql: string, kind: DbKind): boolean {
@@ -358,7 +394,7 @@ export function hasComment(sql: string, kind: DbKind): boolean {
   for (let i = 0; i < sql.length;) {
     const j = skipToken(sql, i, family)
     if (j > i) {
-      if (/^(--|\/\*|#|\/\/)/.test(sql.slice(i, i + 2))) return true
+      if (COMMENT.test(sql.slice(i, i + 2))) return true
       i = j
     } else i++
   }
@@ -397,12 +433,14 @@ const MAKES_CODE =
   /^(CREATE|ALTER)( OR (REPLACE|ALTER))?( DEFINER ?=.*?)?( ((NON)?EDITIONABLE|AGGREGATE|CONSTRAINT|TEMP|TEMPORARY))* (PROC|PROCEDURE|FUNCTION|TRIGGER|PACKAGE|TYPE BODY|EVENT|RULE|POLICY)\b/
 /** Words that stand for no statement: what foreign keys, columns and temporary tables do, locks, and lists of permissions. Only what cannot be anything else: a column may be called `deny`. */
 const NO_CHANGE =
-  /\bON\s+(UPDATE|DELETE)\s+(CASCADE|RESTRICT|NO\s+ACTION|SET\s+(NULL|DEFAULT)|CURRENT_TIMESTAMP|NOW|LOCALTIME|LOCALTIMESTAMP)\b|\bON\s+COMMIT\s+DELETE\s+ROWS\b|\bFOR\s+(NO\s+KEY\s+)?UPDATE\b|\b(GRANT|REVOKE|DENY)\s+(GRANT\s+OPTION\s+FOR\s+)?(SELECT|INSERT|UPDATE|DELETE|TRUNCATE|REFERENCES|TRIGGER|EXECUTE|USAGE|ALTER|INDEX|ALL|MERGE)(\s*\([^()]*\))?(\s*,\s*(SELECT|INSERT|UPDATE|DELETE|TRUNCATE|REFERENCES|TRIGGER|EXECUTE|USAGE|ALTER|INDEX|MERGE|[A-Z]+(\s+[A-Z]+)?)(\s*\([^()]*\))?)*\s+(ON|TO)\b/g
+  /\bON\s+(UPDATE|DELETE)\s+(CASCADE|RESTRICT|NO\s+ACTION|SET\s+(NULL|DEFAULT)|CURRENT_TIMESTAMP|NOW|LOCALTIME|LOCALTIMESTAMP)\b|\bON\s+COMMIT\s+DELETE\s+ROWS\b|\bFOR\s+(NO\s+KEY\s+)?UPDATE\b|\b(GRANT|REVOKE|DENY)\s+(GRANT\s+OPTION\s+FOR\s+)?(SELECT|INSERT|UPDATE|DELETE|TRUNCATE|REFERENCES|TRIGGER|EXECUTE|USAGE|ALTER|INDEX|ALL|MERGE|(VIEW|TAKE|CONTROL|CONNECT|CREATE|ALTER|IMPERSONATE|RECEIVE|SEND|UNMASK|ADMINISTER|BACKUP|AUTHENTICATE|EXTERNAL)(\s+[A-Z]+){0,3})(\s*\([^()]*\))?(\s*,\s*(SELECT|INSERT|UPDATE|DELETE|TRUNCATE|REFERENCES|TRIGGER|EXECUTE|USAGE|ALTER|INDEX|MERGE|[A-Z]+(\s+[A-Z]+){0,3})(\s*\([^()]*\))?)*\s+(ON|TO)\b/g
 
 /** Whether it inserts, updates or deletes rows, as far as the text tells: what a procedure does is not known. `up`: its code, in capitals. */
-function changesRows(sql: string, up: string, first: string): 'write' | 'delete' | undefined {
+function changesRows(sql: string, up: string, first: string, kind: DbKind): 'write' | 'delete' | undefined {
   if (/^(REPLACE|LOAD)$/.test(first) || /^COPY\b[^()]*(\([^()]*\))?\s*FROM\b/.test(up)) return 'write'
   if (first === 'EXPLAIN' && !/\bANALY[SZ]E\b/.test(up)) return undefined
+  // Only T-SQL lets another statement follow without a sign between them.
+  if (/^(GRANT|REVOKE|DENY)$/.test(first) && kind !== 'sqlserver') return undefined
   // Made now, and run some other time.
   if (MAKES_CODE.test(up)) return undefined
   // What a block runs may be in a string.
@@ -486,12 +524,13 @@ export function classify(sql: string, kind: DbKind): Classified {
   if (
     family === 'mssql' &&
     (writes.test(up) ||
+      falseRemark(sql) ||
       /\b(INTO|DENY|BACKUP|RESTORE|KILL|SHUTDOWN|DBCC|RECONFIGURE|WRITETEXT|UPDATETEXT|RECEIVE|CONVERSATION|(ENABLE|DISABLE) TRIGGER|ADD (SENSITIVITY|SIGNATURE|COUNTER))\b/.test(
         up
       ))
   )
     read = false
-  const danger = read ? undefined : changesRows(sql, up, first)
+  const danger = read ? undefined : changesRows(sql, up, first, kind)
   return { read, ...(danger ? { danger } : {}) }
 }
 

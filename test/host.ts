@@ -10,18 +10,21 @@ export function fakeHost(
   posts: { event: string; payload: unknown }[]
   opened: string[]
   state: string[]
+  told: string[]
 } {
   const data = new Map<string, unknown>(),
     secretData = new Map<string, string>(),
     posts: { event: string; payload: unknown }[] = [],
     opened: string[] = [],
-    state: string[] = []
+    state: string[] = [],
+    told: string[] = []
   return {
     data,
     secretData,
     posts,
     opened,
     state,
+    told,
     storage: {
       get: async (k) => structuredClone(data.get(k) ?? null),
       set: async (k, v) => {
@@ -47,6 +50,10 @@ export function fakeHost(
     },
     status: (t) => {
       state.push(t)
+    },
+    log: () => {},
+    notify: (title, body) => {
+      told.push(`${title} | ${body}`)
     },
     workspaces: async () => (o.workspaces ?? []).map((w) => ({ place: w.local ? '' : w.project?.key, ...w })), // Orca refuses any path but one relative to the workspace.
     machineOf: o.machineOf ?? (async () => undefined),

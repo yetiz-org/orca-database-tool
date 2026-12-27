@@ -2,14 +2,14 @@ import type { SQLNamespace } from '@codemirror/lang-sql'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { format as formatSql } from 'sql-formatter'
 import { DIALECTS } from '../shared/dialects.ts'
-import { classify, codeOnly, findParams, splitStatements } from '../shared/split.ts'
+import { classify, codeOnly, familyOf, findParams, splitStatements, stripLeading } from '../shared/split.ts'
 import { aliasOf } from '../shared/lint.ts'
 import type { Cell, DataSource, JobState, PlanNode, ResultSet, StatementResult, TableInfo } from '../shared/types.ts'
 import { ApiError, call, copyText, follow, host } from './api.ts'
 import { type EditorHandle, SqlEditor } from './editor.tsx'
-import { Grid, type Range, summarize } from './grid.tsx'
+import { FindBox, Grid, type GridHandle, type Hits, type Range, summarize } from './grid.tsx'
 import { nRows, t } from './i18n.ts'
-import { Btn, Dlg, Icon, Spin, confirmBox, drag, mod, openDialog, openMenu, promptBox } from './kit.tsx'
+import { Btn, Dlg, Elapsed, Icon, Spin, confirmBox, drag, mod, openDialog, openMenu, promptBox } from './kit.tsx'
 import {
   type Tab,
   connected,
@@ -41,6 +41,8 @@ import { valueDialog } from './value.tsx'
 import { Exit } from './route.tsx'
 
 type ConsoleTab = Extract<Tab, { kind: 'console' }>
+/** Where a statement ran. */
+type Place = { ds: string; session: string; catalog?: string; schema?: string }
 type Out =
   | {
       id: string
@@ -50,6 +52,8 @@ type Out =
       set: ResultSet
       ms: number
       /** Stays when the next statement runs. */ pin?: boolean
+      from?: Place | undefined
+      /** The session was led elsewhere since, so the same text may read another table. */ moved?: boolean
     }
   | { id: string; type: 'plan'; title: string; nodes: PlanNode[]; sql: string }
 interface LogEntry {
@@ -58,41 +62,82 @@ interface LogEntry {
   r?: StatementResult
   note?: string
 }
-type Model = { ns: SQLNamespace; tables: TableInfo[] }
+/** What can change the table a name stands for. */
+const MOVES =
+  /^(use|create\s+(or\s+replace\s+)?((global|local)\s+)?temp(orary)?|alter\s+session|reset|discard|do|call|exec|execute|declare|begin\s+\S)\b|^set\s+[^=]*\b(search_path|schema|current_schema|catalog|database|role|authorization)\b|\bset_config\s*\(/i
+type Model = { ns: Record<string, SQLNamespace>; tables: TableInfo[] }
 const models = new Map<string, { at: number; m: Model }>()
 
-/** Tables and columns for completion, read once per schema. */
+/** Tables and columns of a schema, read once in a while. */
+async function modelOf(ds: DataSource, catalog: string | undefined, schema: string | undefined): Promise<Model> {
+  const id = JSON.stringify([ds.id, catalog, schema]),
+    have = models.get(id)
+  if (have && Date.now() - have.at < 5 * 60_000) return have.m
+  const tables = await call('tree.model', { ds: ds.id, ...(catalog ? { catalog } : {}), schema: schema ?? '' }),
+    m: Model = {
+      tables,
+      ns: Object.fromEntries(tables.map((x) => [x.name, x.columns.map((c) => ({ label: c.name, type: 'property', detail: c.type }))]))
+    }
+  models.set(id, { at: Date.now(), m })
+  return m
+}
+/** What the text can name. `tables` are those of the schema at hand, `all` also those of others that the text mentions. */
 function useCompletion(
   ds: DataSource | undefined,
   catalog: string | undefined,
   schema: string | undefined,
-  ready: boolean
-): Model | undefined {
-  const [ns, set] = useState<Model>()
+  schemas: string[],
+  sql: string
+): { ns: SQLNamespace; tables: TableInfo[]; all: TableInfo[] } | undefined {
+  const ready = schemas.length > 0,
+    [own, set] = useState<Model>(),
+    [others, setOthers] = useState<Record<string, Model>>({}),
+    names = schemas.filter((s) => s && s !== schema),
+    // Read only once it is written, with its dot.
+    wanted = useMemo(
+      () =>
+        schema
+          ? names
+              .filter((s) => new RegExp(`(?<![\\w$])["\`[]?${s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}["\`\\]]?\\s*\\.`, 'i').test(sql))
+              .slice(0, 5)
+          : [],
+      [sql, schema, names.join('\0')]
+    )
   useEffect(() => {
     set(undefined)
     if (!ds || !ready || !DIALECTS[ds.kind].sql || (!schema && DIALECTS[ds.kind].schemas)) return
-    const id = JSON.stringify([ds.id, catalog, schema]),
-      have = models.get(id)
-    if (have && Date.now() - have.at < 5 * 60_000) {
-      set(have.m)
-      return
-    }
     let live = true
-    call('tree.model', { ds: ds.id, ...(catalog ? { catalog } : {}), schema: schema ?? '' }).then(
-      (m) => {
-        const v = Object.fromEntries(m.map((x) => [x.name, x.columns.map((c) => ({ label: c.name, type: 'property', detail: c.type }))]))
-        const n: Model = { ns: schema ? { [schema]: v } : v, tables: m }
-        models.set(id, { at: Date.now(), m: n })
-        if (live) set(n)
-      },
+    modelOf(ds, catalog, schema).then(
+      (m) => live && set(m),
       () => {}
     )
     return () => {
       live = false
     }
   }, [ds?.id, catalog, schema, ready])
-  return ns
+  useEffect(() => setOthers({}), [ds?.id, catalog])
+  useEffect(() => {
+    if (!ds || !DIALECTS[ds.kind].sql) return
+    let live = true
+    for (const s of wanted)
+      if (!others[s])
+        modelOf(ds, catalog, s).then(
+          (m) => live && setOthers((o) => ({ ...o, [s]: m })),
+          () => {}
+        )
+    return () => {
+      live = false
+    }
+  }, [ds?.id, catalog, wanted.join('\0')])
+  return useMemo(
+    () =>
+      own && {
+        ns: schema ? { ...Object.fromEntries(names.map((s) => [s, others[s]?.ns ?? {}])), [schema]: own.ns } : own.ns,
+        tables: own.tables,
+        all: [...own.tables, ...Object.values(others).flatMap((m) => m.tables)]
+      },
+    [own, others, schema, names.join('\0')]
+  )
 }
 
 const LIMITS = [100, 500, 1000, 5000, 10000, 100000]
@@ -108,7 +153,7 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
   const [outs, setOuts] = useState<Out[]>(kept['outs'] ?? []),
     [active, setActive] = useState<string>(kept['active'] ?? 'log'),
     [log, setLog] = useState<LogEntry[]>(() => (kept['log'] ?? []).map((x: LogEntry) => ({ ...x, at: new Date(x.at) }))),
-    [run, setRun] = useState<{ job?: string; text: string } | null>(null)
+    [run, setRun] = useState<{ job?: string; text: string; at: number } | null>(null)
   const [tx, setTx] = useState<{ mode: 'auto' | 'manual'; isolation: string; open: boolean }>({
       mode: 'auto',
       isolation: '',
@@ -120,7 +165,14 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
     counter = useRef<number>(kept['counter'] ?? 0),
     live = useRef<string[]>((kept['outs'] ?? []).flatMap((o: Out) => (o.type === 'result' ? [o.id] : [])))
   const schema = tab.schema ?? schemas.find((s) => s.current)?.name ?? d?.defaultSchema,
-    ns = useCompletion(ds, tab.catalog, schema, schemas.length > 0)
+    visible = schemas.filter((s) => !d?.systemSchemas?.test(s.name) || s.name === schema),
+    ns = useCompletion(
+      ds,
+      tab.catalog,
+      schema,
+      visible.map((s) => s.name),
+      tab.sql
+    )
   const at = ds ? { ds: ds.id, session: tab.id, ...(tab.catalog ? { catalog: tab.catalog } : {}) } : undefined
   const note = (text: string) => setLog((l) => [...l.slice(-400), { id: ++counter.current, at: new Date(), note: text }])
 
@@ -173,26 +225,38 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
     keep(tab.id, 'log', log.slice(-100))
     keep(tab.id, 'counter', counter.current)
   }, [log])
-  const absorb = (seen: { n: number }, s: JobState, titles: string[], offsets: number[] | undefined, isLast: boolean) => {
+  const absorb = (
+    seen: { n: number; moved?: boolean },
+    s: JobState,
+    from: Place | undefined,
+    offsets: number[] | undefined,
+    isLast: boolean
+  ) => {
     // The newest entry can still grow, so it waits until the next one starts.
     const ready = isLast ? s.statements.length : Math.max(0, s.statements.length - 1)
     for (; seen.n < ready; seen.n++) {
       const r = s.statements[seen.n]!,
         i = seen.n
       setLog((l) => [...l.slice(-400), { id: ++counter.current, at: new Date(), r }])
+      if (ds && MOVES.test(stripLeading(r.sql, familyOf(ds.kind)))) {
+        seen.moved = true
+        setOuts((l) => l.map((x) => (x.type === 'result' ? { ...x, moved: true } : x)))
+      }
       if (r.result) {
         const o: Out = {
           id: r.result.id,
           type: 'result',
-          title: titles[i] ?? tableOf(r.sql) ?? `${t('結果', 'Result')} ${++counter.current}`,
+          title: tableOf(r.sql) ?? '',
           sql: r.sql,
           set: r.result,
-          ms: r.ms
+          ms: r.ms,
+          from,
+          ...(seen.moved ? { moved: true } : {})
         }
         live.current.push(r.result.id)
         setOuts((l) => {
-          let title = o.title
-          for (let n = 2; l.some((x) => x.title === title); n++) title = `${o.title} (${n})`
+          let title = o.title || `${t('結果', 'Result')} 1`
+          for (let n = 2; l.some((x) => x.title === title); n++) title = o.title ? `${o.title} (${n})` : `${t('結果', 'Result')} ${n}`
           return [...l, { ...o, title }]
         })
         setActive(o.id)
@@ -203,13 +267,23 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
       }
     }
   }
-  const watch = async (job: string, seen: { n: number }, offsets?: number[]) => {
-    keep(tab.id, 'job', { job, n: seen.n })
+  /** What goes on in the bar meanwhile. `at`: since when. */
+  const going = (job: string, x: Pick<JobState, 'current' | 'total'> | undefined, at: number) =>
+    setRun({ job, at, text: x && x.total > 1 ? `${x.current + 1} / ${x.total}` : t('執行中', 'Running') })
+  /** Nobody has to be told of what they saw. */
+  const saw = (job: string) => {
+    // A tab behind another one is not seen either.
+    if (!document.hidden && document.hasFocus() && box.current?.offsetParent) void call('job.seen', { id: job }).catch(() => {})
+  }
+  const tell = { ok: t('查詢完成', 'Query finished'), bad: t('查詢失敗', 'Query failed') }
+  const watch = async (job: string, seen: { n: number }, at: number, from: Place | undefined, offsets?: number[]) => {
+    keep(tab.id, 'job', { job, n: seen.n, at, from })
     const s = await follow(job, (x) => {
-      setRun({ job, text: x.total > 1 ? `${x.current + 1} / ${x.total}` : t('執行中', 'Running') })
-      absorb(seen, x, [], offsets, x.done)
-      keep(tab.id, 'job', x.done ? null : { job, n: seen.n })
+      going(job, x, at)
+      absorb(seen, x, from, offsets, x.done)
+      keep(tab.id, 'job', x.done ? null : { job, n: seen.n, at, from })
     })
+    saw(job)
     if (s.error) {
       note(s.error)
       setActive('log')
@@ -218,10 +292,10 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
   }
   // What was running when the page was closed ran on.
   useEffect(() => {
-    const j = kept['job'] as { job: string; n: number } | null | undefined
+    const j = kept['job'] as { job: string; n: number; at?: number; from?: Place } | null | undefined
     if (!j) return
-    setRun({ job: j.job, text: '' })
-    watch(j.job, { n: j.n })
+    going(j.job, undefined, j.at ?? Date.now())
+    watch(j.job, { n: j.n }, j.at ?? Date.now(), j.from)
       .catch((e) => note((e as Error).message))
       .finally(() => {
         setRun(null)
@@ -280,18 +354,20 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
     live.current = [...stay]
     if (old.length) void call('result.drop', { ids: old }).catch(() => {})
     setOuts(kept)
-    setRun({ text: t('連線中', 'Connecting') })
-    const seen = { n: 0 }
+    const began = Date.now(),
+      seen = { n: 0 },
+      from: Place = { ...at, ...(schema && (tab.schema || d?.defaultSchema !== schema) ? { schema } : {}) }
+    setRun({ text: t('連線中', 'Connecting'), at: began })
     try {
       const job = await call('exec.start', {
-        ...at,
-        ...(schema && (tab.schema || d?.defaultSchema !== schema) ? { schema } : {}),
+        ...from,
         statements,
         maxRows: limit,
-        keepGoing
+        keepGoing,
+        tell
       })
-      setRun({ job, text: '' })
-      await watch(job, seen, list.some((y) => y.repeat) ? undefined : list.map((y) => base + y.start))
+      going(job, undefined, began)
+      await watch(job, seen, began, from, list.some((y) => y.repeat) ? undefined : list.map((y) => base + y.start))
       if (list.some((x) => /^\s*(create|alter|drop|rename)\b/i.test(x.text))) models.clear()
     } catch (e) {
       note((e as Error).message)
@@ -310,7 +386,7 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
   const explain = async (analyze: boolean) => {
     const c = editor.current?.current()
     if (!c?.text || !ds || !at || run) return
-    setRun({ text: 'EXPLAIN' })
+    setRun({ text: 'EXPLAIN', at: Date.now() })
     try {
       const nodes = await call('plan', { ...at, ...(tab.schema ? { schema: tab.schema } : {}), sql: c.text.replace(/;\s*$/, ''), analyze })
       const o: Out = {
@@ -425,7 +501,48 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
     live.current = live.current.filter((id) => id !== o.id)
     if (o.type === 'result') void call('result.drop', { ids: [o.id] }).catch(() => {})
     setOuts((l) => l.filter((x) => x !== o))
-    setActive('log')
+    // The one beside it comes to the front.
+    const i = outs.indexOf(o)
+    if (active === o.id) setActive((outs[i + 1] ?? outs[i - 1])?.id ?? 'log')
+  }
+  /** Asks a query that reached its limit again, for more rows, in the place of its result. */
+  const more = async (o: Extract<Out, { type: 'result' }>, maxRows: number) => {
+    if (!o.from || run || busy.current) return
+    busy.current = true
+    const began = Date.now()
+    setRun({ text: t('連線中', 'Connecting'), at: began })
+    try {
+      const job = await call('exec.start', {
+        // Where it ran, whatever is chosen above by now.
+        ...o.from,
+        statements: [{ text: o.sql }],
+        maxRows,
+        tell
+      })
+      going(job, undefined, began)
+      const s = await follow(job),
+        r = s.statements.find((x) => x.result)
+      saw(job)
+      const id = r?.result?.id,
+        bad = s.error ?? s.statements.find((x) => x.error)?.error
+      if (!r?.result || !id || bad) {
+        // Rows that came before an error or a stop are not all there are; those from before stay.
+        if (id) void call('result.drop', { ids: [id] }).catch(() => {})
+        throw new Error(bad ?? t('沒有結果', 'No result'))
+      }
+      // Closed meanwhile.
+      if (!live.current.includes(o.id)) return void call('result.drop', { ids: [id] }).catch(() => {})
+      live.current = [...live.current.filter((x) => x !== o.id), id]
+      setOuts((l) => l.map((x) => (x.id === o.id ? { ...o, id, set: r.result!, ms: r.ms } : x)))
+      setActive((a) => (a === o.id ? id : a))
+      void call('result.drop', { ids: [o.id] }).catch(() => {})
+      setTx((x) => ({ ...x, open: !!s.inTransaction }))
+    } catch (e) {
+      failed(e)
+    } finally {
+      busy.current = false
+      setRun(null)
+    }
   }
   const against = async (a: Extract<Out, { type: 'result' }>, b: Extract<Out, { type: 'result' }>) => {
     try {
@@ -467,7 +584,6 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
     },
     { label: t('關閉', 'Close'), icon: 'x', run: () => shut(o) }
   ]
-  const visible = schemas.filter((s) => !d?.systemSchemas?.test(s.name) || s.name === schema)
   return (
     <div class="col" ref={box}>
       <div class="bar">
@@ -675,7 +791,7 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
           onRun={runCurrent}
           onRunAll={() => runAll()}
           onFormat={tidy}
-          {...(ns ? { schema: ns.ns, model: ns.tables } : {})}
+          {...(ns ? { schema: ns.ns, model: ns.tables, joins: ns.all } : {})}
           onDefine={(p, s) => void define(p, s).catch(failed)}
           {...(schema ? { defaultSchema: schema } : {})}
           hint={ds?.kind === 'mongodb' ? 'db.collection.find({ })' : ds?.kind === 'redis' ? 'GET key' : `SELECT …  (${mod}Enter)`}
@@ -701,37 +817,45 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
           {t('輸出', 'Output')}
         </button>
         {outs.map((o) => (
-          <button
-            type="button"
-            role="tab"
-            aria-selected={active === o.id}
-            key={o.id}
-            class={active === o.id ? 'on' : ''}
-            title={o.sql}
-            onClick={() => setActive(o.id)}
-            onContextMenu={(e) => {
-              setActive(o.id)
-              openMenu(e, outMenu(o))
-            }}
-          >
-            <Icon n={o.type === 'plan' ? 'plan' : 'table'} />
-            {o.title}
-            {o.type === 'result' && o.pin && <span class="chip">{t('固定', 'pinned')}</span>}
-          </button>
+          <span class="rt" key={o.id}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={active === o.id}
+              class={active === o.id ? 'on' : ''}
+              title={o.sql}
+              onClick={() => setActive(o.id)}
+              onAuxClick={(e) => {
+                if (e.button === 1) shut(o)
+              }}
+              onContextMenu={(e) => {
+                setActive(o.id)
+                openMenu(e, outMenu(o))
+              }}
+            >
+              <Icon n={o.type === 'plan' ? 'plan' : 'table'} />
+              {o.title}
+              {o.type === 'result' && o.pin && <span class="chip">{t('固定', 'pinned')}</span>}
+            </button>
+            <button type="button" class="x" aria-label={`${t('關閉', 'Close')} ${o.title}`} onClick={() => shut(o)}>
+              <Icon n="x" />
+            </button>
+          </span>
         ))}
         {run && (
           <span class="chk dim" style={{ padding: '0 10px' }}>
             <Spin />
             {run.text}
+            <Elapsed key={run.at} since={run.at} />
           </span>
         )}
       </div>
       {cur?.type === 'result' && ds ? (
-        <ResultView key={cur.id} o={cur} ds={ds} />
+        <ResultView key={cur.id} o={cur} ds={ds} {...(run ? {} : { more: (n) => void more(cur, n) })} />
       ) : cur?.type === 'plan' ? (
         <PlanView key={cur.id} nodes={cur.nodes} />
       ) : (
-        <Log entries={log} onClear={() => setLog([])} />
+        <Log entries={log} busy={!!run} onClear={() => setLog([])} />
       )}
       {sqlFile.value && !ds && (
         <div class="status">
@@ -824,13 +948,13 @@ async function fillParams(
 }
 const remembered = new Map<string, string>()
 
-function Log({ entries, onClear }: { entries: LogEntry[]; onClear: () => void }) {
+function Log({ entries, busy, onClear }: { entries: LogEntry[]; busy: boolean; onClear: () => void }) {
   const end = useRef<HTMLDivElement>(null)
   useEffect(() => end.current?.scrollIntoView({ block: 'end' }), [entries.length])
   if (!entries.length)
     return (
       <div class="empty">
-        <p>
+        <p hidden={busy}>
           {t(
             `${mod}Enter 執行游標所在的敘述，選取範圍則只執行選取部分。`,
             `${mod}Enter runs the statement at the cursor, or just the selection.`
@@ -877,7 +1001,7 @@ function Log({ entries, onClear }: { entries: LogEntry[]; onClear: () => void })
 const describe = (r: StatementResult) =>
   `${r.result ? t(`${r.result.rowCount} 列${r.result.truncated ? '（已達上限）' : ''}`, `${nRows(r.result.rowCount)}${r.result.truncated ? ' (limit reached)' : ''}`) : r.affected !== undefined ? t(`影響 ${r.affected} 列`, `${nRows(r.affected)} affected`) : t('完成', 'Done')} · ${r.ms} ms`
 
-function ResultView({ o, ds }: { o: Extract<Out, { type: 'result' }>; ds: DataSource }) {
+function ResultView({ o, ds, more }: { o: Extract<Out, { type: 'result' }>; ds: DataSource; more?: (rows: number) => void }) {
   const rows = useRef(new Map<number, Cell[]>()),
     cut = useRef(new Set<string>()),
     loading = useRef(new Set<number>()),
@@ -939,6 +1063,35 @@ function ResultView({ o, ds }: { o: Extract<Out, { type: 'result' }>; ds: DataSo
     )
   }
   const row = useCallback((r: number) => rows.current.get(index?.[r] ?? r), [index])
+  // Looked for where all rows are, and all of each value.
+  const grid = useRef<GridHandle>(null),
+    seek = useRef<HTMLInputElement>(null),
+    [found, setFound] = useState<{ text: string; at: number[]; more: boolean }>()
+  useEffect(() => {
+    if (!find) return
+    let live = true
+    const id = setTimeout(
+      () =>
+        call('result.find', { id: o.set.id, text: find }).then(
+          (x) => live && setFound({ text: find, ...x }),
+          (e) => live && failed(e)
+        ),
+      150
+    )
+    return () => {
+      live = false
+      clearTimeout(id)
+    }
+  }, [find])
+  const hits = useMemo((): Hits => {
+    if (!find || found?.text !== find) return { list: [], busy: !!find }
+    const n = o.set.columns.length,
+      place = index && new Map(index.map((r, i) => [r, i])),
+      list = found.at.map((x) => ({ r: place?.get(Math.floor(x / n)) ?? Math.floor(x / n), c: x % n }))
+    return { list: place ? list.sort((a, b) => a.r - b.r || a.c - b.c) : list, more: found.more }
+  }, [find, found, index])
+  const next = LIMITS.find((n) => n > o.set.rowCount),
+    canMore = !!more && !!next && !!o.set.truncated && !!o.from && !o.moved && classify(o.sql, ds.kind).read
   const full = async (r: number, c: number): Promise<Cell> =>
     cut.current.has(`${at(r)},${c}`) ? call('result.cell', { id: o.set.id, row: at(r), col: c }) : (row(r)?.[c] ?? null)
   const open = async (r: number, c: number) => {
@@ -963,6 +1116,8 @@ function ResultView({ o, ds }: { o: Extract<Out, { type: 'result' }>; ds: DataSo
         onOpen={open}
         full={full}
         find={find}
+        onFind={() => seek.current?.select()}
+        handle={grid}
         taken={taken}
         sql={{ kind: ds.kind, ref: { name: tableOf(o.sql) ?? 'result', kind: 'table' }, key: [] }}
         menu={(s) => [
@@ -988,17 +1143,21 @@ function ResultView({ o, ds }: { o: Extract<Out, { type: 'result' }>; ds: DataSo
       <div class="status">
         <span>
           {nRows(o.set.rowCount)}
-          {o.set.truncated && <b class="warn-t"> · {t('已達列數上限', 'row limit reached')}</b>} · {o.ms} ms
+          {o.set.truncated && (
+            <b class="warn-t" title={t('排序、尋找與加總只包含這些列', 'Sorting, finding and sums cover only these rows')}>
+              {' '}
+              · {t('已達列數上限', 'row limit reached')}
+            </b>
+          )}{' '}
+          · {o.ms} ms
         </span>
+        {canMore && (
+          <button type="button" class="link" title={t('重新執行這個查詢', 'Runs this query again')} onClick={() => more(next)}>
+            {t(`載入到 ${next.toLocaleString()} 列`, `Load up to ${next.toLocaleString()} rows`)}
+          </button>
+        )}
         <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis' }}>{summarize({ row, columns: o.set.columns }, sel)}</span>
-        <input
-          class="in"
-          style={{ height: 20, width: 110 }}
-          placeholder={t('尋找', 'Find')}
-          aria-label={t('尋找', 'Find')}
-          value={find}
-          onInput={(e) => setFind(e.currentTarget.value)}
-        />
+        <FindBox text={find} set={setFind} hits={hits} at={sel} grid={grid} box={seek} />
         <FormatPick canUpdate={false} onExport={sel ? () => exportSelection(ds, tableOf(o.sql) ?? 'result', taken) : undefined} />
         <Btn
           icon="seq"

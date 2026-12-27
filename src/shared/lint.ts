@@ -1,5 +1,5 @@
 import type { DbKind, TableInfo } from './types.ts'
-import { DIALECTS } from './dialects.ts'
+import { DIALECTS, prettyId } from './dialects.ts'
 import { familyOf, skipToken, splitStatements } from './split.ts'
 
 export interface Finding {
@@ -325,4 +325,73 @@ export function aliasOf(sql: string, alias: string, kind: DbKind): string | unde
       if (L[j]?.t === 'id' && L[j]!.v.toLowerCase() === alias.toLowerCase()) return table
     }
   return undefined
+}
+/** What can stand after the ON just before `pos`, by the foreign keys between the table joined last and those before it. */
+export function joinConditions(sql: string, pos: number, kind: DbKind, model: TableInfo[]): string[] {
+  const L = tokens(sql.slice(0, pos), kind, 0).list,
+    on = L.findLastIndex((x) => x.k === 'ON'),
+    eq = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
+  // Nothing but the start of one name since.
+  if (on < 0 || L.slice(on + 1).some((x) => x.t !== 'id' && x.k !== '.')) return []
+  // Only what this query itself names: not a subquery, nor the part before a UNION or after WITH.
+  const own: number[] = []
+  for (let i = on - 1, depth = 0; i >= 0 && (depth || !/^(SELECT|UNION|EXCEPT|INTERSECT|MINUS|;)$/.test(L[i]!.k)); i--)
+    if (L[i]!.k === ')') depth++
+    else if (L[i]!.k === '(') {
+      if (!depth--) break
+    } else if (!depth) own.unshift(i)
+  const named = new Set(
+      L.flatMap((x, i) => {
+        if (x.t !== 'id') return []
+        let j = i + 1
+        // It may name its columns first.
+        if (L[j]?.k === '(') while (j < L.length && L[j++]!.k !== ')');
+        if (L[j]?.k !== 'AS') return []
+        while (/^(NOT|MATERIALIZED)$/.test(L[++j]?.k ?? ''));
+        return L[j]?.k === '(' ? [x.v.toLowerCase()] : []
+      })
+    ),
+    refs: { name: string; info: TableInfo | undefined }[] = []
+  for (const i of own) {
+    if (!/^(FROM|JOIN|UPDATE|,)$/.test(L[i]!.k)) continue
+    if (L[i + 1]?.t !== 'id') {
+      refs.push({ name: '', info: undefined })
+      continue
+    }
+    let j = i + 1
+    while (L[j + 1]?.k === '.' && L[j + 2]?.t === 'id') j += 2
+    const name = L[j]!.v,
+      schema = j > i + 1 ? L[j - 2]!.v : undefined,
+      info =
+        !schema && named.has(name.toLowerCase())
+          ? undefined
+          : model.find((x) => eq(x.name, name) && (!schema || !x.schema || eq(x.schema, schema)))
+    j++
+    if (L[j]?.k === 'AS') j++
+    refs.push({ name: L[j]?.t === 'id' && !STOP.has(L[j]!.k) ? L[j]!.v : name, info })
+  }
+  const last = refs.pop(),
+    out = new Set<string>()
+  if (!last?.info) return []
+  const link = (from: typeof last, to: typeof last, fromFirst: boolean) => {
+    if (from.info && to.info)
+      for (const f of from.info.foreignKeys) {
+        if (!eq(f.refTable, to.info.name) || (f.refSchema && to.info.schema && !eq(f.refSchema, to.info.schema))) continue
+        out.add(
+          f.columns
+            .map((c, i) => {
+              const a = `${prettyId(kind, from.name)}.${prettyId(kind, c)}`,
+                b = `${prettyId(kind, to.name)}.${prettyId(kind, f.refColumns[i]!)}`
+              return fromFirst ? `${a} = ${b}` : `${b} = ${a}`
+            })
+            .join(' AND ')
+        )
+      }
+  }
+  // The table joined last comes first.
+  for (const x of refs.reverse()) {
+    link(last, x, true)
+    link(x, last, false)
+  }
+  return [...out]
 }
