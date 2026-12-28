@@ -1,19 +1,22 @@
 #!/usr/bin/env bash
-# Starts / stops the databases the integration tests use. Every container carries the label odbt=1.
+# Starts / stops the databases the integration tests use. Every container carries the label odbt-set, and down removes only what has that of its set.
+# ODBT_SET=name makes a set of its own beside others, name-postgres and so on; the tests use it with the same variable.
 # Inside a container, set ODBT_NETWORK to that container's network: tests then use container names instead of published ports.
 set -euo pipefail
 PW='Odbt_Pass_123'
-NET="${ODBT_NETWORK:-odbt}"
+SET="${ODBT_SET:-odbt}"
+LABEL="odbt-set=$SET"
+NET="${ODBT_NETWORK:-$SET}"
 run() { # name image port args...
   local name=$1 image=$2 port=$3; shift 3
-  docker inspect "odbt-$name" >/dev/null 2>&1 && return 0
+  docker inspect "$SET-$name" >/dev/null 2>&1 && return 0
   local opts=() cmd=() seen=0
   for a in "$@"; do if [ "$a" = -- ]; then seen=1; elif [ $seen = 0 ]; then opts+=("$a"); else cmd+=("$a"); fi; done
-  docker run -d --name "odbt-$name" --label odbt=1 --memory "${MEM:-4g}" --network "$NET" -p "127.0.0.1::$port" "${opts[@]}" "$image" "${cmd[@]}" >/dev/null
+  docker run -d --name "$SET-$name" --label "$LABEL" --memory "${MEM:-4g}" --network "$NET" -p "127.0.0.1::$port" "${opts[@]}" "$image" "${cmd[@]}" >/dev/null
 }
 case "${1:-up}" in
   up)
-    docker network inspect "$NET" >/dev/null 2>&1 || docker network create --label odbt=1 "$NET" >/dev/null
+    docker network inspect "$NET" >/dev/null 2>&1 || docker network create --label "$LABEL" "$NET" >/dev/null
     run postgres postgres:17 5432 -e POSTGRES_PASSWORD=$PW &
     run mysql mysql:8.4 3306 -e MYSQL_ROOT_PASSWORD=$PW -e MYSQL_DATABASE=app &
     run mariadb mariadb:10.11 3306 -e MARIADB_ROOT_PASSWORD=$PW -e MARIADB_DATABASE=app &
@@ -36,8 +39,8 @@ case "${1:-up}" in
     wait
     # The image forbids forwarding until told otherwise.
     # Not before it has finished setting itself up: it writes the same file.
-    for _ in $(seq 60); do docker logs odbt-ssh 2>&1 | grep -q 'sshd is listening' && break; sleep 1; done
-    if docker exec odbt-ssh sed -i 's/^AllowTcpForwarding no/AllowTcpForwarding yes/w /dev/stdout' /config/sshd/sshd_config | grep -q yes; then docker restart odbt-ssh >/dev/null; fi ;;
-  down) docker ps -aq --filter label=odbt=1 | xargs -r docker rm -fv >/dev/null; docker network rm odbt >/dev/null 2>&1 || true ;;
-  ports) docker ps --filter label=odbt=1 --format '{{.Names}} {{.Ports}} {{.Status}}' ;;
+    for _ in $(seq 60); do docker logs "$SET-ssh" 2>&1 | grep -q 'sshd is listening' && break; sleep 1; done
+    if docker exec "$SET-ssh" sed -i 's/^AllowTcpForwarding no/AllowTcpForwarding yes/w /dev/stdout' /config/sshd/sshd_config | grep -q yes; then docker restart "$SET-ssh" >/dev/null; fi ;;
+  down) docker ps -aq --filter label="$LABEL" | xargs -r docker rm -fv >/dev/null; docker network ls -q --filter label="$LABEL" | xargs -r docker network rm >/dev/null 2>&1 || true ;;
+  ports) docker ps --filter label="$LABEL" --format '{{.Names}} {{.Ports}} {{.Status}}' ;;
 esac

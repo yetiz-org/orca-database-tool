@@ -51,11 +51,13 @@
 - SQL 不會刪除任何資料表。包含 **結構** 的檔案要用在還沒有這些資料表的地方；沒有包含的內容（例如擁有者與儲存設定）會列在開頭。
 - **先清空既有資料列** 要用在已經有這些資料表的地方。它只會取代資料列，不會更動資料表、權限與觸發程序，而且全部成功才會生效，即使用戶端在出錯後會繼續執行也一樣。有兩個例外：`mysql --force` 會提交已成功的部分，請不要使用；SQLite 在磁碟已滿或遇到 `ON CONFLICT ROLLBACK` 時會自行結束交易，後面的敘述仍會寫入，所以請用 `sqlite3 -bail` 執行。
 - 所有資料表都取自同一個時間點。SQL Server 需要開啟 `ALLOW_SNAPSHOT_ISOLATION`，否則請避免在匯出期間寫入。ClickHouse 與 JDBC 連線沒有這項保證。
+- 自動編號的欄位，以及欄位預設值使用的序列，會接在資料列之後繼續編號，不會往回。獨立的序列會包含在整個 schema 的檔案裡；只匯出部分資料表時，檔案開頭會列出它的名稱，執行前必須已經存在。在 Greenplum，只有資料列的檔案不會推進任何編號。
+- `GENERATED ALWAYS` 欄位會使用檔案裡的編號。只有資料列的檔案，在 CockroachDB 與 Oracle 會先把欄位改成 `BY DEFAULT`，寫入後再改回來，因此需要修改資料表的權限；如果檔案執行到一半停止，請自行改回來。
 - SQLite 的虛擬資料表（例如全文索引）不會包含在內，會列在檔案開頭。
 
 ### 什麼情況會拒絕匯出
 
-- 無法保證結果正確時會拒絕匯出並說明原因：會影響檔案以外的資料（例如 MySQL 有其他資料表參照它）、無法暫停觸發程序（MySQL、Oracle、CockroachDB），或 MySQL 的儲存引擎無法回復（例如 MyISAM）。
+- 無法保證結果正確時會拒絕匯出並說明原因：會影響檔案以外的資料（例如 MySQL 有其他資料表參照它）、無法暫停觸發程序（MySQL、Oracle、CockroachDB），或 MySQL 的儲存引擎無法回復（例如 MyISAM）。Oracle 含有 `GENERATED ALWAYS` 欄位的資料表也無法先清空。
 - 帳號因為資料列安全政策或欄位遮罩而看不到完整資料時，也會拒絕匯出。有兩種情況無法偵測：Oracle 帳號沒有權限查詢 Data Redaction 設定，以及 ClickHouse 的 row policy。請用看得到所有資料的帳號匯出。
 
 ### 執行這個檔案
@@ -86,6 +88,7 @@ schema 或連線右鍵選單 **匯出與匯入** 底下的 **執行 SQL 檔…**
 **⋯ → 比較結構** 會比較兩個 schema，或兩邊的同一張資料表，並產生讓一邊變成和另一邊相同的 SQL。
 
 - 會比較欄位、主鍵、索引、外鍵與檢查條件；PostgreSQL、Oracle、MySQL 與 MariaDB 還會比較註解。不比較檢視表、程序、觸發程序、分割區與權限。
+- 讀不到的部分不會比較。如果另一邊缺少這樣的資料表，一開始不會勾選它，產生的 SQL 開頭也會寫明可能少了什麼。
 
 ## 自動編號的欄位
 
@@ -97,4 +100,4 @@ schema 或連線右鍵選單 **匯出與匯入** 底下的 **執行 SQL 檔…**
 - SQL Server、MariaDB 與 Oracle 以獨立的序列當欄位預設值時，序列不會往前推進。
 - 資料列寫入現有的資料表時，Oracle 的 `IDENTITY` 序列不會往前推進；請自行執行 `ALTER TABLE … MODIFY (… GENERATED … AS IDENTITY (START WITH LIMIT VALUE))`。複製到新的資料表時會自動處理。
 
-CockroachDB 與 Oracle 的 `GENERATED ALWAYS` 欄位不接受指定的編號，匯入時請略過。
+CockroachDB 與 Oracle 的 `GENERATED ALWAYS` 欄位不接受指定的編號，匯入時請略過。[SQL 傾印](#sql-傾印)會自行處理。

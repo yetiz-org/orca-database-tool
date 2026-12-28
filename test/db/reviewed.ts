@@ -1,0 +1,67 @@
+/**
+ * Functions with side effects, or of a server's own, that somebody has looked at and that agents may call: they only tell
+ * something, or take time. What a new version of a server brings is in no list, so the test asks for it to be looked at.
+ */
+const words = (s: string) => new Set(s.trim().toLowerCase().split(/\s+/))
+/** Volatile functions of pg_catalog. */
+export const POSTGRES = words(`
+  amvalidate array_sample array_shuffle clock_timestamp current_query currtid2 currval gen_random_uuid lastval lo_close lo_get
+  lo_lseek lo_lseek64 lo_open lo_tell lo_tell64 loread pg_available_wal_summaries pg_blocking_pids pg_collation_actual_version
+  pg_control_checkpoint pg_control_init pg_control_recovery pg_control_system pg_current_logfile pg_current_wal_flush_lsn
+  pg_current_wal_insert_lsn pg_current_wal_lsn pg_database_collation_actual_version pg_database_size
+  pg_get_backend_memory_contexts pg_get_multixact_members pg_get_shmem_allocations pg_get_wait_events
+  pg_get_wal_replay_pause_state pg_get_wal_resource_managers pg_get_wal_summarizer_state pg_indexes_size pg_is_in_recovery
+  pg_is_wal_replay_paused pg_isolation_test_session_is_blocked pg_jit_available pg_last_committed_xact pg_last_wal_receive_lsn
+  pg_last_wal_replay_lsn pg_last_xact_replay_timestamp pg_lock_status pg_notification_queue_usage pg_partition_ancestors
+  pg_partition_tree pg_prepared_xact pg_relation_size pg_safe_snapshot_blocking_pids pg_sequence_last_value
+  pg_show_replication_origin_status pg_sleep pg_sleep_for pg_sleep_until pg_stat_clear_snapshot pg_stat_force_next_flush
+  pg_stat_get_io pg_stat_get_recovery_prefetch pg_stat_get_xact_blocks_fetched pg_stat_get_xact_blocks_hit
+  pg_stat_get_xact_function_calls pg_stat_get_xact_function_self_time pg_stat_get_xact_function_total_time
+  pg_stat_get_xact_numscans pg_stat_get_xact_tuples_deleted pg_stat_get_xact_tuples_fetched pg_stat_get_xact_tuples_hot_updated
+  pg_stat_get_xact_tuples_inserted pg_stat_get_xact_tuples_newpage_updated pg_stat_get_xact_tuples_returned
+  pg_stat_get_xact_tuples_updated pg_stat_have_stats pg_table_size pg_tablespace_size pg_total_relation_size
+  pg_wal_summary_contents pg_xact_commit_timestamp pg_xact_commit_timestamp_origin pg_xact_status plpgsql_call_handler
+  plpgsql_validator random random_normal timeofday txid_status
+`)
+/** Table functions. */
+export const CLICKHOUSE = words(`
+  format fuzzJSON fuzzQuery generateRandom generateSeries generate_series merge mergeTreeIndex null numbers numbers_mt values view
+  viewExplain zeros zeros_mt
+`)
+/** Functions in the schema sys. */
+export const SQLSERVER = words(`
+  dm_cryptographic_provider_algorithms dm_cryptographic_provider_keys dm_cryptographic_provider_sessions
+  dm_db_database_page_allocations dm_db_incremental_stats_properties dm_db_index_operational_stats dm_db_index_physical_stats
+  dm_db_log_info dm_db_log_stats dm_db_missing_index_columns dm_db_objects_disabled_on_compatibility_level_change dm_db_page_info
+  dm_db_stats_histogram dm_db_stats_properties dm_db_stats_properties_internal dm_db_xtp_hash_index_approx_stats
+  dm_exec_cached_plan_dependent_objects dm_exec_cursors dm_exec_describe_first_result_set
+  dm_exec_describe_first_result_set_for_object dm_exec_input_buffer dm_exec_plan_attributes dm_exec_query_plan
+  dm_exec_query_plan_stats dm_exec_query_statistics_xml dm_exec_sql_text dm_exec_text_query_plan dm_exec_xml_handles
+  dm_fts_index_keywords dm_fts_index_keywords_by_document dm_fts_index_keywords_by_property
+  dm_fts_index_keywords_position_by_document dm_fts_parser dm_io_virtual_file_stats dm_logconsumer_cachebufferrefs
+  dm_logconsumer_privatecachebuffers dm_logpool_consumers dm_logpool_sharedcachebuffers dm_logpoolmgr_freepools
+  dm_logpoolmgr_respoolsize dm_logpoolmgr_stats dm_os_volume_stats dm_sql_referenced_entities dm_sql_referencing_entities
+  fn_EnumCurrentPrincipals fn_GetCurrentPrincipal fn_GetRowsetIdFromRowDump fn_IsBitSetInBitmask fn_MSdayasnumber
+  fn_MSgeneration_downloadonly fn_MSget_dynamic_filter_login fn_MSorbitmaps fn_MSrepl_getsrvidfromdistdb
+  fn_MSrepl_map_resolver_clsid fn_MStestbit fn_MSvector_downloadonly fn_MapSchemaType fn_PageResCracker fn_PhysLocCracker
+  fn_PhysLocFormatter fn_RowDumpCracker fn_builtin_permissions fn_cColvEntries_80 fn_cdc_check_parameters fn_cdc_decrement_lsn
+  fn_cdc_get_column_ordinal fn_cdc_get_max_lsn fn_cdc_get_min_lsn fn_cdc_has_column_changed fn_cdc_hexstrtobin
+  fn_cdc_increment_lsn fn_cdc_is_bit_set fn_cdc_is_ddl_handling_enabled fn_cdc_map_lsn_to_time fn_cdc_map_time_to_lsn
+  fn_check_object_signatures fn_column_store_row_groups fn_db_backup_file_snapshots fn_dblog fn_dblog_xtp fn_dbslog
+  fn_external_policy_actions_assigned_to_principal fn_fIsColTracked fn_filelog fn_full_dblog fn_get_sql
+  fn_getserverportfromproviderstring fn_hadr_backup_is_preferred_replica fn_hadr_distributed_ag_database_replica
+  fn_hadr_distributed_ag_replica fn_hadr_is_primary_replica fn_hadr_is_same_replica fn_helpcollations fn_helpdatatypemap
+  fn_isrolemember fn_listextendedproperty fn_my_permissions fn_numberOf1InBinaryAfterLoc fn_numberOf1InVarBinary
+  fn_repl_hash_binary fn_repladjustcolumnmap fn_replformatdatetime fn_replgetcolidfrombitmap fn_replgetparsedddlcmd
+  fn_replp2pversiontotranid fn_replreplacesinglequote fn_replreplacesinglequoteplusprotectstring fn_repluniquename
+  fn_replvarbintoint fn_servershareddrives fn_sqlagent_job_history fn_sqlagent_jobs fn_sqlagent_jobsteps fn_sqlagent_jobsteps_logs
+  fn_sqlagent_subsystems fn_sqlvarbasetostr fn_stmt_sql_handle_from_sql_stmt fn_trace_geteventinfo fn_trace_getfilterinfo
+  fn_trace_getinfo fn_translate_permissions fn_validate_plan_guide fn_varbintohexstr fn_varbintohexsubstring fn_virtualfilestats
+  fn_virtualservernodes fn_yukonsecuritymodelrequired
+`)
+/** Packages of SYS. */
+export const ORACLE = words('dbms_assert dbms_crypto dbms_random dbms_rowid dbms_xplan')
+/** Of all the functions MariaDB lists, those that do more than reckon are refused. */
+export const MARIADB_REFUSED = words(`
+  GET_LOCK LAST_INSERT_ID LOAD_FILE MASTER_GTID_WAIT MASTER_POS_WAIT RELEASE_ALL_LOCKS RELEASE_LOCK WSREP_SYNC_WAIT_UPTO_GTID
+`)

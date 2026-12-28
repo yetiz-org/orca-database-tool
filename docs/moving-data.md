@@ -51,11 +51,13 @@ A dump is an SQL file with the structure, the rows, or both, of a table or a who
 - The SQL never drops a table. A file with **Structure** is for a place that does not have these tables yet; what it leaves out (owners and storage settings, for example) is listed at the top.
 - **Empty the tables first** is for a place that already has the tables. It replaces only the rows, leaves tables, permissions and triggers alone, and takes effect only if everything succeeds, even in a client that continues after errors. There are two exceptions: `mysql --force` commits the part that succeeded, so do not use it; and SQLite ends the transaction itself when the disk is full or on `ON CONFLICT ROLLBACK`, and later statements are still written, so run the file with `sqlite3 -bail`.
 - All tables are from the same point in time. SQL Server needs `ALLOW_SNAPSHOT_ISOLATION` for this; otherwise avoid writes during the export. ClickHouse and JDBC connections do not have this guarantee.
+- Columns that number themselves, and sequences that give a column its default, go on after the rows and never back. A sequence of its own is in the file of a whole schema; the file of single tables names it at the top, and it has to be there already. In Greenplum, a file of rows alone does not move any numbers.
+- `GENERATED ALWAYS` columns get the numbers of the file. For a file of rows alone, CockroachDB and Oracle change the column to `BY DEFAULT` before the rows and back after them, which needs the right to alter the table; if the file stops in between, change it back yourself.
 - SQLite virtual tables (full-text indexes, for example) are left out and listed at the top of the file.
 
 ### When an export is refused
 
-- An export is refused, with the reason, when the result cannot be guaranteed: it would affect data outside the file (another MySQL table references it, for example), triggers cannot be paused (MySQL, Oracle, CockroachDB), or the MySQL storage engine cannot roll back (MyISAM, for example).
+- An export is refused, with the reason, when the result cannot be guaranteed: it would affect data outside the file (another MySQL table references it, for example), triggers cannot be paused (MySQL, Oracle, CockroachDB), or the MySQL storage engine cannot roll back (MyISAM, for example). Oracle tables with a `GENERATED ALWAYS` column cannot be emptied first either.
 - An export is also refused when row-level security or column masking hides data from the account. Two cases cannot be detected: an Oracle account without permission to query the Data Redaction settings, and ClickHouse row policies. Export with an account that sees all the data.
 
 ### Running the file
@@ -86,6 +88,7 @@ A dump is an SQL file with the structure, the rows, or both, of a table or a who
 **⋯ → Compare structure** compares two schemas, or one table in both, and generates the SQL that makes one like the other.
 
 - Compares columns, primary keys, indexes, foreign keys and check constraints, plus comments in PostgreSQL, Oracle, MySQL and MariaDB. Views, procedures, triggers, partitions and permissions are not compared.
+- What could not be read of a table is not compared. When such a table is missing on the other side, it is not selected at first, and its SQL says at the top what it may lack.
 
 ## Columns that number themselves
 
@@ -96,4 +99,4 @@ When a copy, an import or a new table row supplies its own number, an auto-numbe
 - In SQL Server, MariaDB and Oracle, a separate sequence used as a column default does not move forward.
 - An Oracle `IDENTITY` sequence does not move forward when rows go into an existing table; run `ALTER TABLE … MODIFY (… GENERATED … AS IDENTITY (START WITH LIMIT VALUE))` yourself. Copying to a new table handles this.
 
-`GENERATED ALWAYS` columns in CockroachDB and Oracle do not accept given numbers; skip them when importing.
+`GENERATED ALWAYS` columns in CockroachDB and Oracle do not accept given numbers; skip them when importing. An [SQL dump](#sql-dump) takes care of them.

@@ -33,8 +33,8 @@ export default {
   Table: '테이블',
   '(whole schema)': '(전체 스키마)',
   'Close to agents': '에이전트 쿼리 허용 안 함',
-  'Let agents query…': '에이전트 쿼리 허용…',
-  'Let agents query': '에이전트 쿼리 허용',
+  'MCP settings…': 'MCP 설정…',
+  'MCP settings': 'MCP 설정',
   Save: '저장',
   'Agents on this computer can see the tables of the ticked connections and run queries that only read; anything that writes is refused. What they read becomes part of their conversation, and so goes to the model they use.':
     '이 컴퓨터의 에이전트는 선택한 연결의 테이블을 보고 읽기만 하는 쿼리를 실행할 수 있습니다. 쓰기 작업은 모두 거부됩니다. 에이전트가 읽은 내용은 대화에 포함되므로 사용 중인 모델로도 전송됩니다.',
@@ -234,6 +234,12 @@ export default {
   'Make a new schema': '새 스키마 만들기',
   'Make a new database': '새 데이터베이스 만들기',
   Tables: '테이블',
+  Keywords: '키워드',
+  'The structure of this table could not be read completely': '이 테이블의 구조 일부를 읽을 수 없습니다',
+  'The structure of {0} tables could not be read completely, and what is missing is not compared':
+    '테이블 {0}개의 구조 일부를 읽을 수 없어 그 부분은 비교하지 않았습니다',
+  'The structure of {0} could not be read, so completion may lack columns: {1}':
+    '{0}의 구조를 읽을 수 없어 자동 완성에 열이 빠질 수 있습니다: {1}',
   'All {0}': '전체 {0}개',
   Contents: '내용',
   'With the rows': '행 포함',
@@ -914,15 +920,15 @@ export default {
   '{0} row': '{0}행',
   'The target data source is read-only': '대상 데이터 소스는 읽기 전용입니다',
   '\nNothing was saved.': '\n저장된 변경 사항이 없습니다.',
-  '\nThe connection was lost while saving. Check the data before doing it again.':
-    '\n저장하는 동안 연결이 끊어졌습니다. 다시 하기 전에 데이터를 확인하세요.',
+  '\nIt is not known whether this was saved. Check the data before doing it again.':
+    '\n저장되었는지 알 수 없습니다. 다시 하기 전에 데이터를 확인하세요.',
   '\nThe first $1 changes were saved.': '\n처음 변경 사항 $1개는 저장되었습니다.',
   '\n$1 rows before this were saved.': '\n이 앞의 $1행은 저장되었습니다.',
   Cancelled: '취소됨',
   'The connection to the database was lost': '데이터베이스 연결이 끊어졌습니다',
   'This session was closed': '이 세션은 닫혔습니다',
-  'The query did not stop, so its connection was closed; an open transaction was not saved':
-    '쿼리가 중지되지 않아 연결을 닫았습니다. 커밋되지 않은 트랜잭션은 저장되지 않았습니다',
+  'The query did not stop, so its connection was closed, and what was not committed is gone. If it was saving something, check the data before doing it again.':
+    '쿼리가 멈추지 않아 연결을 닫았으며, 커밋되지 않은 변경 사항은 사라졌습니다. 저장 중이었다면 다시 하기 전에 데이터를 확인하세요.',
   'To use an SSH tunnel, write the host and the port in the JDBC URL': 'SSH 터널을 사용하려면 JDBC URL에 호스트와 포트를 입력하세요',
   'An SSH tunnel cannot be used with the option connectString; fill in host, port and service':
     'SSH 터널은 connectString 옵션과 함께 사용할 수 없습니다. 호스트, 포트, service를 입력하세요',
@@ -978,6 +984,8 @@ export default {
   'A filter cannot contain comments': '필터에는 주석을 사용할 수 없습니다',
   'Unclosed quote or comment in the filter': '필터의 따옴표 또는 주석이 닫히지 않았습니다',
   'Unbalanced parentheses in the filter': '필터의 괄호 짝이 맞지 않습니다',
+  'The server closed the connection before the sign-in was over. Check the port':
+    '로그인이 끝나기 전에 서버가 연결을 닫았습니다. 포트를 확인하세요',
   'The server accepted the connection but does not answer': '서버가 연결을 수락했지만 응답하지 않습니다',
   'There is no consistency level $1; use one of $2': '$1 일관성 수준은 없습니다. 다음 중 하나를 사용하세요: $2',
   'Cassandra cannot cancel a running statement': 'Cassandra에서는 실행 중인 SQL 문을 취소할 수 없습니다',
@@ -1053,6 +1061,7 @@ export default {
   '$1 cannot cancel a running statement': '$1에서는 실행 중인 SQL 문을 취소할 수 없습니다',
   'Already in $1: $2. Nothing was copied.': '$1에 이미 있습니다: $2. 아무것도 복사하지 않았습니다.',
   '\nThe $1 tables before it were copied and stay.': '\n그 앞의 테이블 $1개는 복사되었으며 그대로 유지됩니다.',
+  '\nThe $1 statements before this were run.': '\n그 앞의 문 $1개는 이미 실행되었습니다.',
   'Line $1: $2 is a command of psql only': '$1번째 줄: $2은(는) psql 전용 명령입니다',
   'Line $1: COPY … FROM stdin with options is not supported': '$1번째 줄: 옵션이 있는 COPY … FROM stdin은 지원되지 않습니다',
   'Line $1: the rows of COPY do not end; the file may be incomplete':
@@ -1180,5 +1189,12 @@ export default {
   'Dump {0}': '{0} 덤프',
   'Rename {0}': '{0} 이름 바꾸기',
   'Modify table {0}': '테이블 {0} 수정',
-  'Could not read {0}': '{0}을(를) 읽을 수 없습니다'
+  'Could not read {0}': '{0}을(를) 읽을 수 없습니다',
+  'Saving the changes…': '변경 내용을 저장하는 중…',
+  'Committing…': '커밋하는 중…',
+  'Rolling back…': '롤백하는 중…',
+  'Importing…': '가져오는 중…',
+  'Running…': '실행 중…',
+  'It has not stopped yet. Stop it again to end its connection.': '아직 중지되지 않았습니다. 한 번 더 중지하면 연결을 끊습니다.',
+  'The other computer cannot be reached any more': '상대 컴퓨터에 더 이상 연결할 수 없습니다'
 } as Record<string, string>

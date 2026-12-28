@@ -5,12 +5,14 @@ import net from 'node:net'
 import { join } from 'node:path'
 import { afterEach, test } from 'node:test'
 import type { DataSource } from '../../src/shared/types.ts'
+import { postgres } from '../../src/worker/drivers/postgres.ts'
 import type { Machine } from '../../src/worker/machine.ts'
 import type { Host } from '../../src/worker/service.ts'
 import { carried } from '../../src/worker/tunnel.ts'
 import { type Harness, start } from '../host.ts'
 import { PW, at } from './env.ts'
 import { config, home, key, server } from './ssh-server.ts'
+import { ORCA } from '../../src/shared/places.ts'
 
 const open: Harness[] = [],
   db = at('postgres', 5432),
@@ -114,6 +116,37 @@ test('one list on every machine, and each goes out from its own', async () => {
   assert.deepEqual([...host.secretData.keys()], ['host:b.sshPassword'])
   assert.deepEqual((await m.hello()).connected, [])
 })
+test('another way to a machine leads to another database, and says so to nobody else', async () => {
+  const k = key('other'),
+    a = await server({ key: k, map: { 'localhost:5432': db } }),
+    b = await server({ key: k, map: { 'localhost:5432': db } }),
+    entry = (n: string, { port }: { port: number }) =>
+      `Host ${n}\n  HostName 127.0.0.1\n  Port ${port}\n  User u\n  IdentityFile ~/.ssh/other\n`
+  config(entry('one', a) + entry('two', b) + entry('same', a))
+  const { m, host } = await orca(),
+    has = async (place: string) => !!(await m['tree.kept']({ ds: `s@${place}`, schema: 'public' })),
+    told = () => host.posts.filter((x) => x.event === 'structure').map((x) => x.payload)
+  await m['ds.save']({ source: pg('s', { ...db }), secrets: { password: PW } })
+  for (const place of ['A', 'B']) {
+    await m['route.set']({ place, alias: 'one' })
+    await m['tree.model']({ ds: `s@${place}`, schema: 'public' })
+    assert.ok(await has(place))
+  }
+  host.posts.length = 0
+  await m['route.set']({ place: 'A', alias: 'two' })
+  assert.deepEqual(told(), [{ ds: 's@A', catalog: '', gone: true }])
+  assert.deepEqual([await has('A'), await has('B')], [false, true])
+  // Over Orca it is not the one of the host before either.
+  await m['route.set']({ place: 'A', alias: 'one' })
+  assert.ok(await has('A'))
+  // By another name it is the same server, and by the same name another one once the config says so.
+  await m['route.set']({ place: 'A', alias: 'same' })
+  assert.ok(await has('A'))
+  config(entry('one', a) + entry('two', b) + entry('same', b))
+  assert.equal(await has('A'), false)
+  await m['route.set']({ place: 'A', alias: ORCA })
+  assert.equal(await has('A'), false)
+})
 test('sessions, transactions and the way out belong to one machine', async () => {
   const k = key('tx'),
     a = await server({ key: k, map: { 'localhost:5432': db } }),
@@ -176,6 +209,159 @@ test('SSH hosts of the source come after the machine', async () => {
   await m['ds.disconnect']({ id: 's@A' })
   assert.ok((await m['tree.schemas']({ ds: 's@A' })).length)
   assert.deepEqual(Object.keys(h.data.get('sshHosts') as object).sort(), [`127.0.0.1:${a.port}`, `a>127.0.0.1:${b.port}`].sort())
+})
+test('an SSH host of the source that is led elsewhere takes along neither a line nor a structure, from here and from a machine', async () => {
+  const k = key('own'),
+    exit = await server({ key: k }),
+    [one, two] = [await server({ key: k, map: { 'inner:5432': db } }), await server({ key: k, map: { 'inner:5432': db } })],
+    hop = { a: await server({ key: k }), b: await server({ key: k }) },
+    entry = (n: string, port: number, more = '') =>
+      `Host ${n}\n  HostName 127.0.0.1\n  Port ${port}\n  User u\n  IdentityFile ~/.ssh/own\n${more}`,
+    ssh = { enabled: true, host: '', port: 22, user: '', auth: 'key' as const, alias: 'inner' }
+  config(entry('exit', exit.port))
+  const { m } = await orca()
+  await m['route.set']({ place: 'A', alias: 'exit' })
+  for (const id of ['s', 'stays']) await m['ds.save']({ source: pg(id, { host: 'inner', ssh }), secrets: { password: PW } })
+  for (const at of ['', '@A'])
+    for (const [first, second, sees] of [
+      [entry('inner', one.port), entry('inner', two.port), () => [one.forwards.length, two.forwards.length]],
+      [
+        entry('inner', one.port, '  ProxyJump hop\n') + entry('hop', hop.a.port),
+        entry('inner', one.port, '  ProxyJump hop\n') + entry('hop', hop.b.port),
+        () => [hop.a.forwards.length, hop.b.forwards.length]
+      ]
+    ] as const) {
+      const of = (id: string) => ({ ds: id + at, schema: 'public' }),
+        kept = async () => !!(await m['tree.kept'](of('s'))),
+        lead = (x: string) => config(entry('exit', exit.port) + x)
+      lead(first)
+      await m['tree.model'](of('stays'))
+      await m['tree.model'](of('s'))
+      assert.ok(await kept())
+      await m['ds.disconnect']({ id: 's' + at })
+      assert.ok(await kept(), 'the same way')
+      const [a, b] = sees()
+      lead(second)
+      assert.equal(await kept(), false, 'before anything connects')
+      await m['tree.model'](of('s'))
+      assert.deepEqual(sees(), [a, b! + 1], 'it goes the new way')
+      assert.ok((await m['tree.schemas']({ ds: 'stays' + at })).length)
+      assert.deepEqual(sees(), [a, b! + 1], 'the other one stays where it was')
+      for (const id of ['s', 'stays']) await m['ds.disconnect']({ id: id + at })
+      // One that leads nowhere is not taken for what it was.
+      lead('')
+      assert.equal(await kept(), false)
+    }
+})
+test('what is read beside the explorer is not taken for its own where it went another way', async () => {
+  const k = key('beside'),
+    [one, two] = [await server({ key: k, map: { 'inner:5432': db } }), await server({ key: k, map: { 'inner:5432': db } })],
+    lead = (port: number) => config(`Host inner\n  HostName 127.0.0.1\n  Port ${port}\n  User u\n  IdentityFile ~/.ssh/beside\n`),
+    ssh = { enabled: true, host: '', port: 22, user: '', auth: 'key' as const, alias: 'inner' },
+    { connect, describe } = postgres,
+    from = new WeakMap<object, string>()
+  let go = () => {},
+    hold: Promise<void> | undefined
+  // The same server behind both, so each line says which it is.
+  postgres.connect = async (cfg) => {
+    const n = two.forwards.length
+    await hold
+    const c = await connect.call(postgres, cfg)
+    from.set(c, two.forwards.length > n || (hold && two.forwards.length) ? 'two' : 'one')
+    return c
+  }
+  postgres.describe = async (c) => [{ name: from.get(c)!, kind: 'table', columns: [], indexes: [], foreignKeys: [] }]
+  try {
+    lead(one.port)
+    const { m, host } = await orca(),
+      of = { ds: 's', schema: 'public' },
+      names = (l?: { name: string }[]) => l?.map((t) => t.name),
+      settled = async () => {
+        for (let n = 0; host.posts.filter((x) => x.event === 'structure' && (x.payload as any).schema === 'public').length === 0; n++) {
+          assert.ok(n < 100)
+          await new Promise((ok) => setTimeout(ok, 50))
+        }
+      }
+    await m['ds.save']({ source: pg('s', { host: 'inner', ssh, databases: ['postgres'] }), secrets: { password: PW } })
+    await m['tree.schemas']({ ds: 's' })
+    await settled()
+    assert.deepEqual(names((await m['tree.kept'](of))?.tables), ['one'])
+    host.posts.length = 0
+    lead(two.port)
+    hold = new Promise((ok) => (go = ok))
+    // The explorer stays where it is; the one beside it is still on its way elsewhere.
+    await m['tree.schemas']({ ds: 's', fresh: true })
+    for (let n = 0; !two.forwards.length && n < 40; n++) await new Promise((ok) => setTimeout(ok, 25))
+    const model = m['tree.model'](of)
+    setTimeout(go, 200)
+    assert.deepEqual(names(await model), ['one'])
+    await settled()
+    // The one beside it still reads, there, and the line of the explorer breaks: that is said, and nobody goes there instead.
+    const { describe: read } = postgres,
+      stall = new Promise<void>((ok) => (go = ok))
+    let reading = false,
+      asked = 0
+    postgres.describe = async (c, s, t) => {
+      if (from.get(c) === 'two') {
+        reading = true
+        await stall
+      } else {
+        asked++
+        throw new Error('cut')
+      }
+      return read(c, s, t)
+    }
+    host.posts.length = 0
+    hold = undefined
+    await m['tree.schemas']({ ds: 's', fresh: true })
+    for (let n = 0; !reading && n < 100; n++) await new Promise((ok) => setTimeout(ok, 25))
+    assert.ok(reading)
+    const opened = two.forwards.length
+    await assert.rejects(m['tree.model'](of), /^Error: cut$/)
+    assert.deepEqual([two.forwards.length, asked], [opened, 1], 'it was no read of somebody else that failed')
+    postgres.describe = read
+    go()
+    await settled()
+    assert.deepEqual(names((await m['tree.kept'](of))?.tables), ['one'])
+    assert.ok(!host.posts.some((x) => x.event === 'structure' && (x.payload as any).gone), 'the explorer is where it was')
+    await m['ds.disconnect']({ id: 's' })
+    assert.deepEqual(names((await m['tree.kept'](of))?.tables), ['two'])
+  } finally {
+    go()
+    Object.assign(postgres, { connect, describe })
+  }
+})
+test('two that wait for one read are both told that its line was cut, and none goes elsewhere', async () => {
+  const k = key('both-wait'),
+    [one, two] = [await server({ key: k, map: { 'inner:5432': db } }), await server({ key: k, map: { 'inner:5432': db } })],
+    lead = (port: number) => config(`Host inner\n  HostName 127.0.0.1\n  Port ${port}\n  User u\n  IdentityFile ~/.ssh/both-wait\n`),
+    { describe } = postgres
+  let asked = 0
+  try {
+    lead(one.port)
+    const { m } = await orca(),
+      of = { ds: 's', schema: 'public' }
+    await m['ds.save']({
+      source: pg('s', { host: 'inner', ssh: { enabled: true, host: '', port: 22, user: '', auth: 'key', alias: 'inner' } }),
+      secrets: { password: PW }
+    })
+    await m['tree.model'](of)
+    postgres.describe = async (c) => {
+      asked++
+      lead(two.port)
+      one.stop()
+      while (c.open) await new Promise((ok) => setTimeout(ok, 20))
+      throw new Error('cut')
+    }
+    const l = await Promise.allSettled([m['tree.model'](of), m['tree.model'](of)])
+    assert.deepEqual(
+      l.map((x) => x.status === 'rejected' && x.reason.message),
+      ['cut', 'cut']
+    )
+    assert.deepEqual([asked, two.forwards.length], [1, 0])
+  } finally {
+    postgres.describe = describe
+  }
 })
 test('a server that sends the plugin on to another address is followed from the machine, not from here', async () => {
   const k = key('onward'),
@@ -304,7 +490,7 @@ test('without a way out nothing connects, whatever is asked', async () => {
       // Any other that takes a source has to be thought of here.
       const known = new Set([...Object.keys(asks), 'hello', 'ddl', 'plan']),
         quiet =
-          /^(data\.stop$|ds\.(save|assign|url|duplicate|move|delete|disconnect|forgetHost|detect)|folder\.|project\.|route\.|ssh\.|jdbc\.|tx\.|session\.|result\.|job\.|file\.|import\.(rows|close)|datadiff\.(page|sql|apply)|history\.|workbench\.|kept\.|tabs\.|look\.|agents\.|marks\.|language\.)/
+          /^(data\.stop$|tree\.(kept|changed)$|ds\.(save|assign|url|duplicate|move|delete|disconnect|forgetHost|detect)|folder\.|project\.|route\.|ssh\.|jdbc\.|tx\.|session\.|result\.|job\.|file\.|import\.(rows|close)|datadiff\.(page|sql|apply)|history\.|workbench\.|kept\.|tabs\.|look\.|agents\.|marks\.|language\.)/
       assert.deepEqual(
         Object.keys(service.methods).filter((x) => !known.has(x) && !quiet.test(x)),
         []

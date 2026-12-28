@@ -1,5 +1,6 @@
-import { isMy, isPg, numbered, qualify, quoteId } from '../shared/dialects.ts'
+import { isMy, isPg, numbered, qualify, quoteId, written } from '../shared/dialects.ts'
 import { type Part, addForeignKeys, copyParts, indexDdl, indexSort } from '../shared/sqlgen.ts'
+import { UNREAD } from '../shared/diff.ts'
 import type { CheckInfo, ColumnMap, DbKind, ForeignKeyInfo, IndexInfo, ObjInfo, ObjRef, TableInfo } from '../shared/types.ts'
 import type { Connection, Driver } from './drivers/base.ts'
 import { mentions, sourceText } from './dump.ts'
@@ -60,11 +61,14 @@ export function relations(x: Copied, all: Copied[], a: DbKind, b: DbKind, parts:
   for (const c of t.columns)
     if (c.generated && there(x, [c.name]) && !(a === b && rowNumber(a, c)))
       lose(`${c.name} ${c.default ? `= ${c.default.slice(0, 80)}` : c.type}`)
+  for (const x of t.unknown ?? [])
+    if (!/^(indexes|foreign keys|checks)$/.test(x) || can.includes(x === 'foreign keys' ? 'foreignKeys' : (x as Part)))
+      lose(`${UNREAD[x]} (could not be read)`)
   if (can.includes('indexes'))
     for (const i of t.indexes) {
       const columns = there(x, i.columns),
         // PostgreSQL's own words, from the method on.
-        rest = a === 'postgres' || a === 'greenplum' ? / (USING .*)$/s.exec(i.constraint ? '' : (i.def ?? ''))?.[1] : undefined,
+        rest = /^(postgres|greenplum)$/.test(written(a)) ? / (USING .*)$/s.exec(i.constraint ? '' : (i.def ?? ''))?.[1] : undefined,
         body = i.body ?? rest
       if (body || i.def ? a === b && asIs({ ...x, to: { ...to, name: t.name } }) && body : columns && (a === b || !indexSort(i)))
         out.indexes.push({

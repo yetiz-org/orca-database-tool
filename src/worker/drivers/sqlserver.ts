@@ -1,6 +1,7 @@
 import { Connection as TdsConnection, Request, TYPES } from 'tedious'
 import type { Cell, Column, ObjInfo } from '../../shared/types.ts'
-import { kindOfType, literal, prettyRef, quoteId } from '../../shared/dialects.ts'
+import { kindOfType, literal, prettyRef } from '../../shared/dialects.ts'
+import { endsEarly } from '../../shared/split.ts'
 import {
   aliasType,
   sized,
@@ -12,12 +13,14 @@ import {
   type RunOptions,
   type Sink,
   TableSet,
+  commitLevels,
   exactNumber,
   hex,
+  mergeEnds,
   pad,
   planTree,
-  query
-} from './base.ts'
+  query, ready } from './base.ts'
+import { sqlserverIndexes } from './indexes.ts'
 
 function typeName(m: any): string {
   const n = String(m.type?.name ?? '').toLowerCase()
@@ -56,11 +59,14 @@ function convert(v: any, type: string): Cell {
   return typeof v === 'object' ? JSON.stringify(v) : String(v)
 }
 
+/** What only ends a transaction. */
+const ENDS = /^\s*(IF @@TRANCOUNT > 0\s+)?(COMMIT|ROLLBACK)\b(\s+(TRAN|TRANSACTION|WORK)\b)?[^;'"]*;?\s*$/i
 class TdsConn implements Connection {
   version = ''
   open = true
   private messages: string[] = []
   private current: Request | undefined
+  /** It was asked to stop. */ private asked = false
   private constructor(readonly conn: TdsConnection) {}
   static async connect(cfg: ConnectConfig): Promise<TdsConn> {
     const [host, instance] = cfg.host.split('\\')
@@ -95,27 +101,36 @@ class TdsConn implements Connection {
       if (m.number !== 5701 && m.number !== 5703 && c.messages.length < 200) c.messages.push(m.message)
     })
     await new Promise<void>((ok, fail) => conn.connect((e) => (e ? fail(new DbError(e.message, { code: (e as any).code })) : ok())))
-    c.version = String((await query(c, "SELECT CAST(SERVERPROPERTY('ProductVersion') AS varchar(50)) AS v"))[0]!['v'])
-    return c
+    return ready(c, async () => {
+      c.version = String((await query(c, "SELECT CAST(SERVERPROPERTY('ProductVersion') AS varchar(50)) AS v"))[0]!['v'])
+    })
   }
   run(sql: string, sink: Sink, o: RunOptions = {}): Promise<RunInfo> {
     this.messages = []
+    this.asked = false
+    // Rows nobody wants are no reason to stop something that writes: it would be undone, or left halfway.
+    const read = endsEarly(sql, 'sqlserver')
     return new Promise<RunInfo>((ok, fail) => {
       let cols: Column[] = [],
         types: string[] = [],
         batch: Cell[][] = [],
         left = o.maxRows ?? Infinity,
         stop = false,
+        full = false,
         busy: Promise<void> = Promise.resolve(),
         failed: unknown,
         stopped = false
       let errors: any[] = []
-      const req = new Request(sql, (e: any, rowCount: any) => {
+      const req = new Request(mergeEnds(sql), (e: any, rowCount: any) => {
         flush()
         this.current = undefined
         this.conn.off('errorMessage', onError)
         busy.then(() => {
           if (failed) return fail(failed)
+          // The server answers the same whether it had to stop or had just finished, and of several statements those before stay.
+          // Not even @@ROWCOUNT tells afterwards.
+          if (this.asked && /^(ECANCEL|3980)$/.test(String(errors[0]?.number ?? e?.code)))
+            return fail(new DbError('Cancelled', { code: 'ECANCEL', lost: !read }))
           if (e && !(stopped && e.code === 'ECANCEL')) {
             // From severity 20 on the server ends the connection, a moment after it said so.
             if (e.code === 'ESOCKET' || errors.some((x) => x.class >= 20)) void this.close()
@@ -160,7 +175,9 @@ class TdsConn implements Connection {
         req.pause()
         busy = busy
           .then(async () => {
-            if (!stop && !failed && !(await sink.rows(rows))) halt()
+            if (stop || failed || full || (await sink.rows(rows))) return
+            if (read) halt()
+            else full = true
           })
           .catch((e) => {
             failed = e
@@ -176,16 +193,20 @@ class TdsConn implements Connection {
         cols = (m as any[]).map((x, i) => ({ name: x.colName, type: types[i]!, kind: kindOfType(types[i]!) }))
         left = o.maxRows ?? Infinity
         const now = cols
-        busy = busy.then(() => sink.columns(now))
+        busy = busy.then(() => {
+          full = false
+          sink.columns(now)
+        })
       })
       req.on('row', (r: any) => {
         if (stop || left <= 0) return
         left--
         batch.push((r as any[]).map((x, i) => convert(x.value, types[i]!)))
         if (batch.length >= 500 || left <= 0) flush()
-        if (left <= 0) busy = busy.then(halt)
+        if (left <= 0 && read) busy = busy.then(halt)
       })
-      this.current = req
+      // Nobody would know how it ended.
+      if (sql !== commitLevels(0) && !ENDS.test(sql)) this.current = req
       if (o.params?.length) {
         o.params.forEach((p, i) =>
           req.addParameter(
@@ -199,7 +220,9 @@ class TdsConn implements Connection {
     })
   }
   async cancel(): Promise<void> {
-    if (this.current) this.conn.cancel()
+    if (!this.current) return
+    this.asked = true
+    this.conn.cancel()
   }
   inTx(): boolean {
     return this.open && !!(this.conn as any).inTransaction
@@ -216,7 +239,7 @@ class TdsConn implements Connection {
     await this.plain('BEGIN TRANSACTION')
   }
   commit(): Promise<void> {
-    return this.plain('IF @@TRANCOUNT > 0 COMMIT')
+    return this.plain(commitLevels(0))
   }
   rollback(): Promise<void> {
     return this.plain('IF @@TRANCOUNT > 0 ROLLBACK')
@@ -225,6 +248,7 @@ class TdsConn implements Connection {
 
 export const sqlserver: Driver = {
   params: 'at',
+  denied: /^(229|230|916)$/,
   connect: (cfg) => TdsConn.connect(cfg),
   async catalogs(c) {
     return (
@@ -301,32 +325,7 @@ export const sqlserver: Driver = {
           ...(r['comp'] || /^(timestamp|rowversion)$/.test(ty) ? { generated: true } : {})
         })
     }
-    const more = new Map<string, { t: string; name: string; keys: string[]; extra: string[]; filter: string | null }>()
-    for (const r of await query(
-      c,
-      `SELECT o.name AS t, i.name, c.name AS col, i.is_unique AS uq, i.is_primary_key AS pk, i.is_unique_constraint AS uc, i.type_desc AS ty, i.filter_definition AS flt, ic.is_descending_key AS dsc, ic.is_included_column AS inc FROM sys.indexes i JOIN sys.objects o ON o.object_id = i.object_id JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
-      JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id WHERE ${f} AND o.type = 'U' AND i.name IS NOT NULL ORDER BY o.name, i.name, ic.is_included_column, ic.key_ordinal, ic.index_column_id`,
-      p
-    )) {
-      const store = /COLUMNSTORE/.test(r['ty'])
-      if (!store && !r['pk']) {
-        const id = `${r['t']}\0${r['name']}`,
-          x = more.get(id) ?? { t: r['t'], name: r['name'], keys: [], extra: [], filter: r['flt'] }
-        more.set(id, x)
-        ;(r['inc'] ? x.extra : x.keys).push(quoteId('sqlserver', r['col']) + (r['dsc'] && !r['inc'] ? ' DESC' : ''))
-      }
-      if (r['inc'] && !store) continue
-      if (r['pk']) {
-        const t = set.find(r['t'])
-        if (t) (t.primaryKey ??= { name: r['name'] as string, columns: [] as string[] }).columns.push(r['col'])
-      } else set.index(r['t'], r['name'], r['col'], !!r['uq'], r['ty'], r['uc'] ? r['name'] : undefined)
-    }
-    for (const x of more.values())
-      if (x.filter || x.extra.length || x.keys.some((k) => k.endsWith(' DESC'))) {
-        const i = set.find(x.t)?.indexes.find((y) => y.name === x.name)
-        if (i)
-          i.body = `(${x.keys.join(', ')})${x.extra.length ? ` INCLUDE (${x.extra.join(', ')})` : ''}${x.filter ? ` WHERE ${x.filter}` : ''}`
-      }
+    await sqlserverIndexes(c, set, schema, table)
     for (const r of await query(
       c,
       `SELECT o.name AS t, fk.name, pc.name AS col, SCHEMA_NAME(ro.schema_id) AS rs, ro.name AS rt, rc.name AS rcol, fk.delete_referential_action_desc AS del, fk.update_referential_action_desc AS upd FROM sys.foreign_keys fk JOIN sys.objects o ON o.object_id = fk.parent_object_id
@@ -363,11 +362,11 @@ export const sqlserver: Driver = {
       const r = (
         await query(
           c,
-          'SELECT TYPE_NAME(user_type_id) AS t, CAST(start_value AS varchar(40)) AS s, CAST(increment AS varchar(40)) AS i FROM sys.sequences WHERE object_id = OBJECT_ID(@p1)',
+          'SELECT TYPE_NAME(user_type_id) AS t, CAST(start_value AS varchar(40)) AS s, CAST(increment AS varchar(40)) AS i, CAST(minimum_value AS varchar(40)) AS mi, CAST(maximum_value AS varchar(40)) AS ma, is_cycling AS cy, precision AS p FROM sys.sequences WHERE object_id = OBJECT_ID(@p1)',
           [full]
         )
       )[0]
-      return r && `CREATE SEQUENCE ${full} AS ${r['t']} START WITH ${r['s']} INCREMENT BY ${r['i']}`
+      return r && `CREATE SEQUENCE ${full} AS ${r['t']}${/^(decimal|numeric)$/.test(r['t']) ? `(${r['p']}, 0)` : ''} START WITH ${r['s']} INCREMENT BY ${r['i']} MINVALUE ${r['mi']} MAXVALUE ${r['ma']}${r['cy'] ? ' CYCLE' : ''}`
     }
     if (ref.kind === 'synonym') {
       const r = (await query(c, 'SELECT base_object_name AS b FROM sys.synonyms WHERE object_id = OBJECT_ID(@p1)', [full]))[0]

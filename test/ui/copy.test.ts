@@ -143,7 +143,10 @@ describe('order, DDL, SQL files and copies', { concurrency: false }, () => {
     // Beside its entry and over nothing, wherever that menu was opened and the pointer came in.
     const beside = async (name: string, entry: string, width: number, x: number) => {
       await q.setViewportSize({ width, height: 600 })
-      await q.locator('.node', { hasText: name }).first().click({ button: 'right', position: { x, y: 8 } })
+      await q
+        .locator('.node', { hasText: name })
+        .first()
+        .click({ button: 'right', position: { x, y: 8 } })
       const on = q.locator('.menu').first().getByRole('menuitem', { name: entry, exact: true })
       for (const part of [0.05, 0.5, 0.97]) {
         const e = (await on.boundingBox())!,
@@ -170,7 +173,11 @@ describe('order, DDL, SQL files and copies', { concurrency: false }, () => {
     }
     const all = (await h.host.storage.get('dataSources')) as { id: string; folder?: string }[]
     for (const folder of ['', '正式環境資料庫', 'Production 正式環境', 'Production-Reporting-Cluster-Asia-Pacific']) {
-      if (folder) await h.host.storage.set('dataSources', all.map((s) => (s.folder ? { ...s, folder } : s)))
+      if (folder)
+        await h.host.storage.set(
+          'dataSources',
+          all.map((s) => (s.folder ? { ...s, folder } : s))
+        )
       await h.reload()
       await q.reload()
       await q.locator('.node', { hasText: '甲' }).waitFor()
@@ -190,6 +197,26 @@ describe('order, DDL, SQL files and copies', { concurrency: false }, () => {
     await q.locator('.node', { hasText: '甲' }).click()
     await q.locator('.node .nm', { hasText: 'uc_a' }).waitFor()
     for (const width of [280, 300, 340]) await beside('uc_a', '匯出與匯入', width, 60)
+    // Without room below it the menu moves, and an entry comes under the mouse: that is not pointing at it.
+    let met = 0
+    for (let height = 600; height > 200 && met < 2; height -= 12) {
+      await q.setViewportSize({ width: 300, height })
+      await q.locator('.node .nm', { hasText: 'uc_a' }).click({ button: 'right' })
+      await q.locator('.menu').first().waitFor()
+      await q.waitForTimeout(150)
+      const under = q.locator('.menu > button:hover[aria-haspopup]')
+      assert.equal(await q.locator('.menu .menu').count(), 0, `height ${height}`)
+      if (await under.count()) {
+        met++
+        const e = (await under.boundingBox())!
+        await q.mouse.move(e.x + 9, e.y + e.height / 2)
+        await q.locator('.menu .menu').waitFor()
+      }
+      await q.keyboard.press('Escape')
+      await q.keyboard.press('Escape')
+      await q.locator('.menu').waitFor({ state: 'detached' })
+    }
+    assert.equal(met, 2)
     await q.setViewportSize({ width: 300, height: 600 })
     await q.locator('.node .nm', { hasText: 'uc_a' }).click({ button: 'right' })
     await q.locator('.menu button', { hasText: '匯出與匯入' }).click()

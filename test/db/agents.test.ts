@@ -151,6 +151,10 @@ test('an agent finds its way and reads', async () => {
 })
 test('other kinds of databases', async () => {
   const a = agent(dir)
+  // A new server has nothing but its own.
+  await h.wait(
+    await h.m['exec.start']({ ds: ids['mongo']!, session: 's', maxRows: 1, statements: [{ text: 'db.odbt_seen.insertOne({ a: 1 })' }] })
+  )
   assert.equal((await a.tool('execute_query', { connection: 'redis', query: 'DBSIZE' })).rows.length, 1)
   await assert.rejects(a.tool('execute_query', { connection: 'redis', query: 'FLUSHALL' }), /Refused/)
   assert.ok(Array.isArray((await a.tool('execute_query', { connection: 'mongo', query: 'db.nothing_here.find({})' })).rows))
@@ -181,7 +185,7 @@ test('what only reads is not refused, and nothing is left for the next one', asy
   await assert.rejects(run('click', "select * from merge('system', '^users$')"), /Refused/)
   assert.deepEqual(await run('mssql', "with x as (select 1 as a) select a as [open], 'begin tran' as t from x;"), [[1, 'begin tran']])
   for (const x of ["setuser 'guest'", 'begin tran', "print 'x'"])
-    await assert.rejects(run('mssql', `select 1 as a ${x}`), /only a single SELECT/)
+    await assert.rejects(run('mssql', `select 1 as a ${x}`), /only a single SELECT|not known to only read/)
   assert.deepEqual(await run('mssql', 'select user_name()'), [['dbo']])
   // It reads in a transaction of its own, which has to be over when the answer is there.
   const [[spid]] = (await run('mssql', 'select @@spid')) as [[number]],
@@ -194,29 +198,45 @@ test('what only reads is not refused, and nothing is left for the next one', asy
       })
     )
   assert.deepEqual((await h.m['result.page']({ id: job.statements[0]!.result!.id, offset: 0, limit: 9 })).rows, [[0]])
-  // Nor does one that was stopped keep its locks, and who waited for its connection gets another.
-  h.service.agents.timeoutMs = 700
-  const slow = run('mssql', "select count_big(*), 'odbt_slow' from sys.all_columns a, sys.all_columns b, sys.all_columns c")
-  await new Promise((ok) => setTimeout(ok, 300))
-  const waits = run('mssql', 'select 5')
-  await assert.rejects(slow, /Stopped after/)
-  assert.deepEqual(await waits, [[5]])
-  h.service.agents.timeoutMs = 30_000
-  const after = async () => {
-    const { statements } = await h.wait(
-      await h.m['exec.start']({
-        ds: ids['mssql']!,
-        session: 'w',
-        maxRows: 9,
-        statements: [
-          {
-            text: "select count(*) from sys.dm_exec_sessions where open_transaction_count > 0 and session_id <> @@spid and program_name = 'orca-database-tool'"
-          }
-        ]
-      })
-    )
-    return (await h.m['result.page']({ id: statements[0]!.result!.id, offset: 0, limit: 1 })).rows[0]![0]
+  const ask = async (text: string) => {
+    const { statements } = await h.wait(await h.m['exec.start']({ ds: ids['mssql']!, session: 'w', maxRows: 9, statements: [{ text }] }))
+    return (await h.m['result.page']({ id: statements[0]!.result!.id, offset: 0, limit: 1 })).rows[0] as [number, string] | undefined
   }
+  // Nor does one that was stopped keep its locks, and who waited for its connection gets another.
+  const { agents } = h.service
+  let its: [number, string] | undefined
+  try {
+    // Each request keeps the time that is set when it begins.
+    agents.timeoutMs = 2000
+    let over = false
+    const slow = run('mssql', "select count_big(*), 'odbt_slow' from sys.all_columns a, sys.all_columns b, sys.all_columns c")
+      .then(
+        () => 'an answer',
+        (e: Error) => e.message
+      )
+      .finally(() => (over = true))
+    // Which one it is, as other suites work on the same server.
+    while (!its && !over)
+      its = await ask(
+        "select s.session_id, convert(varchar(30), s.login_time, 126) from sys.dm_exec_sessions s join sys.dm_exec_requests r on r.session_id = s.session_id cross apply sys.dm_exec_sql_text(r.sql_handle) t where s.open_transaction_count > 0 and t.text like '%odbt_' + 'slow%'"
+      )
+    agents.timeoutMs = 30_000
+    const waits = run('mssql', 'select 5').then(
+        (x) => x,
+        (e: Error) => e.message
+      ),
+      queued = () => [...(agents as any).pool.values()].some((x: any) => x.held?.busy === 2)
+    while (!queued() && !over) await new Promise((ok) => setTimeout(ok, 5))
+    assert.ok(its && !over, 'the second one waits for the first')
+    assert.match(await slow, /Stopped after 2 seconds/)
+    assert.deepEqual(await waits, [[5]])
+  } finally {
+    agents.timeoutMs = 30_000
+  }
+  const after = async () =>
+    (await ask(
+      `select count(*) from sys.dm_exec_sessions where open_transaction_count > 0 and session_id = ${its![0]} and convert(varchar(30), login_time, 126) = '${its![1]}'`
+    ))![0]
   for (let i = 0; i < 60 && (await after()) !== 0; i++) await new Promise((ok) => setTimeout(ok, 100))
   assert.equal(await after(), 0)
   await assert.rejects(run('click', "select name, 1. from merge('system','^users$')"), /Refused/)

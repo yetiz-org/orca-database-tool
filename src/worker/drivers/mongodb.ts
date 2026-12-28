@@ -6,6 +6,9 @@ import {
   Int32,
   Long,
   MongoClient,
+  MongoNetworkError,
+  MongoServerSelectionError,
+  MongoWriteConcernError,
   ObjectId,
   UUID,
   type Collection,
@@ -15,6 +18,7 @@ import {
 import type { Cell, Column, RowChange, TableInfo, ValueKind } from '../../shared/types.ts'
 import { isHex } from '../../shared/dialects.ts'
 import { mongoColl } from '../../shared/sqlgen.ts'
+import { Line } from '../line.ts'
 import { type Call, parseShell, parseValue } from './mongo-shell.ts'
 import {
   DbError,
@@ -31,6 +35,14 @@ import {
 } from './base.ts'
 
 const { EJSON } = BSON
+/** Nobody answered, not even when the library asked again, or the server wrote it without hearing from the others in time. */
+function noAnswer(e: any): boolean {
+  const why = e?.errorResponse instanceof Error ? e.errorResponse : e
+  return (
+    [MongoNetworkError, MongoServerSelectionError, MongoWriteConcernError].some((x) => why instanceof x) ||
+    !!e?.result?.getWriteConcernError?.()
+  )
+}
 const bsonType = (v: unknown): string =>
   v === null || v === undefined
     ? 'null'
@@ -164,6 +176,14 @@ class MongoConnection implements Connection {
     return this.stopper.signal
   }
   async run(sql: string, sink: Sink, o: RunOptions = {}): Promise<RunInfo> {
+    try {
+      return await this.shell(sql, sink, o)
+    } catch (e: any) {
+      if (noAnswer(e)) e.lost = true
+      throw e
+    }
+  }
+  private async shell(sql: string, sink: Sink, o: RunOptions): Promise<RunInfo> {
     const s = parseShell(sql)
     const show = async (docs: unknown[]) => {
       const t = tabulate(docs)
@@ -461,6 +481,7 @@ export const mongodb: Driver = {
           }
         : {})
     } as any)
+    Line.here?.also(() => void client.close().catch(() => {}))
     try {
       await client.connect()
       const c = new MongoConnection(client, cfg.database || 'test', !!cfg.source.readOnly)
@@ -601,7 +622,7 @@ export const mongodb: Driver = {
       try {
         await into.insertMany(part)
       } catch (e: any) {
-        throw new DbError(e.message, { code: String(e.code ?? ''), saved: n + (e.insertedCount ?? 0), theirs: theirsOf(e) })
+        throw new DbError(e.message, { code: String(e.code ?? ''), saved: n + (e.insertedCount ?? 0), theirs: theirsOf(e), lost: noAnswer(e) })
       }
       step((n += part.length))
       part = []
@@ -651,7 +672,7 @@ export const mongodb: Driver = {
       try {
         await coll.insertMany(docs, { ordered: true })
       } catch (e: any) {
-        throw new DbError(e.message, { code: String(e.code ?? ''), saved: e.insertedCount ?? 0, theirs: theirsOf(e) })
+        throw new DbError(e.message, { code: String(e.code ?? ''), saved: e.insertedCount ?? 0, theirs: theirsOf(e), lost: noAnswer(e) })
       }
       return plan.map((p) => p.text)
     }
@@ -661,7 +682,7 @@ export const mongodb: Driver = {
         try {
           n = await p.run()
         } catch (e: any) {
-          throw new DbError(e.message, { code: String(e.code ?? ''), saved: out.length, theirs: theirsOf(e) })
+          throw new DbError(e.message, { code: String(e.code ?? ''), saved: out.length, theirs: theirsOf(e), lost: noAnswer(e) })
         }
         if (n !== 1) throw new DbError(`This change matched no document: ${p.text}`, { saved: out.length })
       }

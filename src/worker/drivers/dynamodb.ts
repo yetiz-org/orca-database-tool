@@ -97,13 +97,27 @@ function tabulate(items: Record<string, Attr>[], first: string[] = []): { column
   }
 }
 
+const READS = /^\s*(select|exists)/i
+
 class DynamoConnection implements Connection {
   version = 'Amazon DynamoDB'
   open = true
   private abort: AbortController | undefined
   /** Where the last page ended: reading a table from its start again for every page would be paid for again. */
   private next: { statement: string; at: number; token: string } | undefined
-  constructor(readonly client: DynamoDBClient) {}
+  /** `once` sends what writes: sent again after an answer that did not come, it could be done twice. */
+  constructor(
+    readonly client: DynamoDBClient,
+    private readonly once: DynamoDBClient
+  ) {}
+  private async send(command: ExecuteStatementCommand, statement: string, abortSignal: AbortSignal) {
+    if (READS.test(statement)) return this.client.send(command, { abortSignal })
+    return this.once.send(command, { abortSignal }).catch((e) => {
+      // This one was refused, not done.
+      if (!/^(ProvisionedThroughputExceeded|Throttling|RequestLimitExceeded)/.test(e.name)) throw e
+      return new Promise((ok) => setTimeout(ok, 200)).then(() => this.once.send(command, { abortSignal }))
+    })
+  }
   async items(statement: string, params: Attr[], max: number, skip = 0): Promise<{ items: Record<string, Attr>[]; more: boolean }> {
     const items: Record<string, Attr>[] = []
     let NextToken = this.next?.statement === statement && this.next.at === skip ? this.next.token : undefined
@@ -113,7 +127,7 @@ class DynamoConnection implements Connection {
     this.abort = new AbortController()
     try {
       do {
-        const r = await this.client.send(
+        const r = await this.send(
           new ExecuteStatementCommand({
             Statement: statement,
             // With a filter it would count the rows looked at.
@@ -121,13 +135,19 @@ class DynamoConnection implements Connection {
             ...(params.length ? { Parameters: params } : {}),
             ...(NextToken ? { NextToken } : {})
           }),
-          { abortSignal: this.abort.signal }
+          statement,
+          this.abort.signal
         )
         items.push(...(r.Items ?? []))
         NextToken = r.NextToken
       } while (NextToken && items.length < end)
     } catch (e: any) {
-      throw new DbError(e.name === 'AbortError' ? 'Cancelled' : e.message, { code: e.name, ...(e.name === 'AbortError' ? {} : quoted(e)) })
+      const status = e.$metadata?.httpStatusCode
+      throw new DbError(e.name === 'AbortError' ? 'Cancelled' : e.message, {
+        code: e.name,
+        ...(e.name === 'AbortError' ? {} : quoted(e)),
+        lost: status ? status >= 500 || status === 408 : !/^(ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH)$/.test(e.code)
+      })
     } finally {
       this.abort = undefined
     }
@@ -142,7 +162,7 @@ class DynamoConnection implements Connection {
       return toAttr(value, kind === 'number' && !/^-?0*\.?0*(\d\.?){1,38}(e[+-]?\d+)?$/i.test(String(value)) ? 'string' : kind)
     })
     const { items } = await this.items(sql.replace(/;\s*$/, ''), params, o.maxRows && Number.isFinite(o.maxRows) ? o.maxRows : 1e9)
-    if (!items.length && !/^\s*(select|exists)/i.test(sql)) return { affected: 1 }
+    if (!items.length && !READS.test(sql)) return { affected: 1 }
     const t = tabulate(items)
     sink.columns(t.columns.length ? t.columns : [{ name: 'result', type: '', kind: 'text' }])
     for (let i = 0; i < t.rows.length && t.columns.length; i += 500) if (!(await sink.rows(t.rows.slice(i, i + 500)))) break
@@ -154,6 +174,7 @@ class DynamoConnection implements Connection {
   async close(): Promise<void> {
     this.open = false
     this.client.destroy()
+    this.once.destroy()
   }
 }
 
@@ -168,12 +189,13 @@ export const dynamodb: Driver = {
   params: 'question',
   async connect(cfg) {
     const endpoint = cfg.options['endpoint'] || (cfg.source.host ? `${cfg.tls ? 'https' : 'http'}://${cfg.host}:${cfg.port}` : undefined)
-    const client = new DynamoDBClient({
+    const usual = {
       region: cfg.database || cfg.options['region'] || 'us-east-1',
       ...(endpoint ? { endpoint } : {}),
-      maxAttempts: 2,
       credentials: await awsKeys(cfg)
-    })
+    }
+    const client = new DynamoDBClient({ ...usual, maxAttempts: 2 }),
+      once = new DynamoDBClient({ ...usual, maxAttempts: 1 })
     try {
       await client.send(new ListTablesCommand({ Limit: 1 }), { abortSignal: AbortSignal.timeout(cfg.timeoutMs) })
     } catch (e: any) {
@@ -183,7 +205,13 @@ export const dynamodb: Driver = {
         throw new DbError(e.message, { code: e.name })
       }
     }
-    return new DynamoConnection(client)
+    const { line } = cfg
+    if (line)
+      for (const x of [client, once]) {
+        const send = x.send.bind(x) as (...a: unknown[]) => unknown
+        x.send = ((...a: unknown[]) => line.open(() => send(...a))) as typeof x.send
+      }
+    return new DynamoConnection(client, once)
   },
   async schemas() {
     return [{ name: '', current: true }]

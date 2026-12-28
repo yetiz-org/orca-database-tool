@@ -1,4 +1,6 @@
-import { PW, at } from './env.ts'
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { PW, at, connect, ok } from './env.ts'
 import { relational } from './relational.ts'
 relational({
   title: 'SQL Server 2022',
@@ -23,4 +25,33 @@ relational({
     ['u', 'uniqueidentifier', 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11', 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'],
     ['bin', 'varbinary(20)', '0x00ff10', '0x00ff10']
   ]
+})
+test('SQL Server: MERGE runs from the console and from a file, whatever stands behind it', async () => {
+  const h = await connect({ kind: 'sqlserver', ...at('mssql', 1433), user: 'sa', database: 'tempdb', ssl: { mode: 'require' } }),
+    merge = (n: string) =>
+      `merge ms_a as a using ms_b as b on a.id = b.id when matched then update set n = ${n} when not matched then insert (id, n) values (b.id, ${n})`,
+    all = () => h.rows('select id, n from ms_a order by id')
+  try {
+    ok(await h.run('drop table if exists ms_a, ms_b; create table ms_a(id int primary key, n int); create table ms_b(id int primary key)'))
+    ok(await h.run('insert into ms_a values (1, 0); insert into ms_b values (1), (2)'))
+    for (const [i, end] of ['', ';', '; -- all of them', '\n-- merge;'].entries()) {
+      ok(await h.run(merge(String(i + 1)) + end))
+      assert.deepEqual(await all(), [
+        [1, i + 1],
+        [2, i + 1]
+      ])
+    }
+    const file = await h.m['file.put']({
+        data: Buffer.from(`${merge('9')};\nGO\nupdate ms_a set n = n + 1 where id = 1;\n`).toString('base64')
+      }),
+      s = await h.wait(await h.m['script.start']({ ds: h.ds, file }))
+    assert.equal(s.error, undefined)
+    assert.deepEqual(await all(), [
+      [1, 10],
+      [2, 9]
+    ])
+  } finally {
+    await h.run('drop table if exists ms_a, ms_b')
+    await h.service.stop()
+  }
 })

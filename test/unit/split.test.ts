@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { classify, findParams, hasComment, splitStatements, statementAt } from '../../src/shared/split.ts'
-import type { DbKind } from '../../src/shared/types.ts'
+import { spoken } from '../../src/shared/dialects.ts'
+import { classify, endsEarly, findParams, hasComment, holds, splitStatements, statementAt } from '../../src/shared/split.ts'
+import type { DataSource, DbKind } from '../../src/shared/types.ts'
+import { agentGuard } from '../../src/worker/mcp/rules.ts'
+import { guard } from '../../src/worker/sessions.ts'
 
 const texts = (sql: string, kind: DbKind) => splitStatements(sql, kind).map((s) => s.text)
 
@@ -70,6 +73,10 @@ test('read-only: writes never pass as reads', () => {
     ['select 1 delete from t', 'sqlserver'],
     ['select 1; delete from t', 'sqlserver'],
     ['explain analyze delete from t', 'postgres'],
+    ['explain analyze select * into x from t', 'postgres'],
+    ['explain (analyze, verbose) select a from t for update', 'postgres'],
+    ["explain analyze select set_config('a.b', 'c', false)", 'postgres'],
+    ["explain analyze select * from t into outfile '/tmp/x'", 'mysql'],
     ['EXPLAIN PLAN FOR select 1 from dual', 'oracle'],
     ['/*! delete from t */', 'mysql'],
     ['/*!50000 drop table t */', 'mysql'],
@@ -325,4 +332,114 @@ test('a batch of CQL is one statement', () => {
   assert.equal(splitStatements('BEGIN BATCH INSERT INTO t (a) VALUES (1); APPLY BATCH', 'keyspaces').length, 1)
   assert.ok(classify('LIST ROLES', 'cassandra').read)
   assert.ok(!classify('BEGIN BATCH DELETE FROM t WHERE a = 1; APPLY BATCH', 'cassandra').read)
+})
+
+test('what is behind JDBC may read a text otherwise: only what reads in every way passes as a read', () => {
+  const of = (url: string, readOnly = true) => ({ ...spoken({ id: 'x', name: 'x', kind: 'jdbc', jdbc: { url } } as DataSource), readOnly }),
+    passes = (url: string, sql: string, f = (s: DataSource, q: string) => guard(s, q)) => {
+      try {
+        f(of(url), sql)
+        return true
+      } catch {
+        return false
+      }
+    }
+  for (const url of [
+    'jdbc:sqlserver://h:1433;x=y',
+    'jdbc:jtds:sqlserver://h/d',
+    'jdbc:p6spy:sqlserver://h',
+    'jdbc:sybase:Tds:h:5000/d',
+    'jdbc:datadirect:sqlserver://h'
+  ])
+    assert.equal(of(url).kind, 'jdbcms', url)
+  for (const url of ['jdbc:h2:mem:sqlserver', 'jdbc:db2://h/d:user=mssql;', 'jdbc:redshift://h/d']) assert.equal(of(url).kind, 'jdbc', url)
+  assert.equal(of('jdbc:postgresql://sqlserver/d').kind, 'jdbcpg')
+  assert.equal(of('jdbc:oracle:thin:@sqlserver').kind, 'jdbcora')
+  const bad: [string, string][] = [
+    ...[
+      'select 1 drop table x',
+      'select 1 delete from t where a = 1',
+      'select 1 exec p',
+      'select 1 commit',
+      'select 1 rollback',
+      'select_orders',
+      'select$x',
+      'SelectOrders\nselect 1',
+      'with_all'
+    ].map((q): [string, string] => ['jdbc:sqlserver://h', q]),
+    ['jdbc:postgresql://h/d', "select $$ ' $$; drop table x; select ' '"],
+    ['jdbc:postgresql://h/d', "select $a$ ' $a$; drop table x --'"],
+    ['jdbc:postgresql://h/d', "select E'\\' ; drop table x; --'"],
+    ['jdbc:postgresql://h/d', "select '\\'; drop table x; select ''"],
+    ['jdbc:postgresql://h/d', "select set_config('transaction_read_only', 'off', false)"],
+    ['jdbc:postgresql://h/d', '/* /* */ select 1; */ drop table x'],
+    ['jdbc:h2:mem:x', "select $$'$$; drop table x; --'"],
+    ['jdbc:snowflake://x', "select 1 // ' \n ; drop table x --'"],
+    ['jdbc:snowflake://x', 'select $$ ; drop table x; $$'],
+    ['jdbc:oracle:thin:@h', "select q'[ ' ]' from dual; drop table x --'"],
+    ['jdbc:oracle:thin:@h', 'begin delete from x; end;'],
+    ['jdbc:oracle:thin:@h', "select 'a\\' ; drop table x; --' from dual"],
+    ['jdbc:mysql://x', "select '\\'; drop table x; -- '"],
+    ['jdbc:hive2://x', "select '\\'; drop table x; -- '"],
+    ['jdbc:db2://x', 'select 1; drop table x'],
+    ['jdbc:unheardof:sqlserver://h', 'select 1 drop table x']
+  ]
+  for (const [url, q] of bad) {
+    assert.ok(!passes(url, q), `${url} ${q}`)
+    assert.ok(!passes(url, q, agentGuard), `for agents: ${url} ${q}`)
+  }
+  for (const url of [
+    'jdbc:sqlserver://h',
+    'jdbc:postgresql://h/d',
+    'jdbc:oracle:thin:@h',
+    'jdbc:h2:mem:x',
+    'jdbc:mysql://x',
+    'jdbc:db2://x',
+    'jdbc:hive2://x'
+  ])
+    for (const q of [
+      'select 1',
+      "select 'http://a.b/c', 'it''s', a -- drop\nfrom t where b = 'drop table x; --'",
+      'with n as (select 1 as a) select a from n /* delete */',
+      'select count(*) from "order" where x > 1 order by 1',
+      'select(1)',
+      '(select 1)'
+    ])
+      assert.ok(passes(url, q), `${url} ${q}`)
+})
+test('a statement is ended early only where nothing after its rows is lost', () => {
+  for (const s of [
+    'select 1',
+    'declare @a int = 1; set @a = 2 select * from t where a > @a',
+    "select * from t option (use hint ('X'))",
+    'with n as (select 1 a) select * from n'
+  ])
+    assert.ok(endsEarly(s, 'sqlserver'), s)
+  for (const s of [
+    'insert into a output inserted.x select x from b',
+    'select * from a insert into b select 1',
+    'select * from a commit',
+    'select * from a; rollback',
+    'select * from a set identity_insert b on',
+    'select * from a use other',
+    'select x into b from a',
+    'exec p',
+    'p',
+    'p\nselect 1',
+    'p select 1',
+    'SelectOrders\nselect 1',
+    'select_orders select 1',
+    'with#x select 1',
+    'Set@Orders\nselect 1',
+    'declare_all\nselect 1'
+  ])
+    for (const k of ['sqlserver', 'jdbcms'] as const) assert.ok(!endsEarly(s, k), s)
+  assert.ok(endsEarly('select 1', 'jdbc') && !endsEarly('call p()', 'jdbc'))
+  for (const s of ['insert into a values (1)', 'update a set x = 1', 'if 1 = 1 delete from a']) assert.ok(holds(s, 'sqlserver'), s)
+  assert.ok(holds('create table a(x int)', 'postgres') && !holds('create table a(x int)', 'mysql') && !holds('call p()', 'mysql'))
+  assert.ok(classify('select@@version', 'mysql').read && !classify('select@x', 'sqlserver').read)
+  for (const s of ['p', 'select_orders', 'exec p', 'update a set x = 1 commit', "insert into a exec('x')"])
+    assert.ok(!holds(s, 'sqlserver'), s)
+  for (const s of ['begin insert into a values (1); commit; end;', 'create table a(x int)', 'call p()', 'begin p; end;'])
+    assert.ok(!holds(s, 'oracle'), s)
 })

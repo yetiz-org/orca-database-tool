@@ -1,4 +1,6 @@
 import cassandraDriver from 'cassandra-driver'
+// @ts-expect-error internal module without types
+import Line from 'cassandra-driver/lib/connection.js'
 import type { Cell, Column, ObjInfo, ObjRef, TableInfo } from '../../shared/types.ts'
 import { kindOfType, quoteId } from '../../shared/dialects.ts'
 import {
@@ -17,6 +19,12 @@ import {
 } from './base.ts'
 
 const { Client, types, auth, policies } = cassandraDriver as any
+/** A line that breaks before the sign-in is over is left as it is (4.10.0): what waits for its answer would wait for ever. */
+const { close } = Line.prototype
+Line.prototype.close = function (done?: () => void) {
+  if (!this.connected && !this.isSocketOpen) this.clearAndInvokePending()
+  return close.call(this, done)
+}
 const q = (s: string) => `'${s.replaceAll("'", "''")}'`
 
 /** Values as CQL literals, so a collection cell can be edited and sent back. */
@@ -50,6 +58,11 @@ const reason = (e: any): string => {
       ?.message ?? e.message
   )
 }
+/** Nobody answered, or the server did not hear from enough of its nodes in time. */
+const noAnswer = (e: any): boolean =>
+  (e.isSocketError && !e.requestNotWritten) ||
+  e.name === 'OperationTimedOutError' ||
+  [types.responseErrorCodes.writeTimeout, types.responseErrorCodes.writeFailure].includes(e.code)
 /** Newer types travel under the name of a class of the server. */
 const typeName = (t: any): string =>
   (typeof t.info === 'string' ? /\.(\w+)Type\b/.exec(t.info)?.[1]?.toLowerCase() : undefined) ?? String(types.getDataTypeNameByCode(t))
@@ -61,8 +74,16 @@ export class CqlConnection implements Connection {
   /** Before 4 there is no DESCRIBE, and there are no virtual tables. */
   major = 3
   private consistency: number | undefined
+  again: string | undefined
   private stop: (() => void) | undefined
-  constructor(readonly client: any) {}
+  constructor(readonly client: any) {
+    // The library tries again every few seconds; a new connection works as soon as the server does.
+    client.on('hostDown', () => {
+      if (client.hosts.values().some((h: any) => h.isUp())) return
+      this.open = false
+      client.shutdown().catch(() => {})
+    })
+  }
   /** `more` is what one kind of server needs beyond the usual. */
   static async connect(
     cfg: ConnectConfig,
@@ -91,20 +112,26 @@ export class CqlConnection implements Connection {
       ...more
     })
     client.on('log', () => {})
-    // The driver gives up on an address that does not answer, but not on one that answers and then says nothing.
-    let timer: NodeJS.Timeout | undefined
-    const late = new Promise<never>((_, no) => {
-      timer = setTimeout(() => no(new DbError('The server did not answer in time')), cfg.timeoutMs * 2)
-    })
+    // When no node is left, the library begins anew by itself, with twice as many listeners each time, each of which does the same
+    // the next time (4.10.0). So it may begin once; with other nodes left it goes on with those.
+    const control = client.controlConnection,
+      begin = control._initializeConnection
+    control._initializeConnection = () => {
+      control._initializeConnection = async () => {
+        throw new Error('No node is left')
+      }
+      return begin.call(control)
+    }
     try {
-      const going = client.connect()
-      going.catch(() => {})
-      await Promise.race([going, late])
+      await client.connect()
     } catch (e: any) {
+      // Without a connection `shutdown` does nothing, and the library would go on in the background, trying again without an end.
+      control.shutdown()
       await client.shutdown().catch(() => {})
-      throw new DbError(reason(e))
-    } finally {
-      clearTimeout(timer)
+      const [x, ...others] = Object.values(e.innerErrors ?? {}) as any[]
+      throw new DbError(
+        x?.isSocketError && !x.code && !others.length ? 'The server closed the connection before the sign-in was over' : reason(e)
+      )
     }
     const c = new Kind(client)
     try {
@@ -140,7 +167,10 @@ export class CqlConnection implements Connection {
     // A command of cqlsh rather than of the server, but the one everybody needs.
     const c = /^\s*consistency(?:\s+(\w+))?\s*;?\s*$/i.exec(sql)
     if (c) {
-      if (c[1]) this.consistency = level(c[1])
+      if (c[1]) {
+        this.consistency = level(c[1])
+        this.again = sql
+      }
       const now = this.consistency ?? this.client.options.queryOptions?.consistency ?? types.consistencies.localOne
       sink.columns([{ name: 'consistency', type: 'text', kind: 'text' }])
       await sink.rows([[LEVELS.find((n) => level(n) === now) ?? String(now)]])
@@ -189,6 +219,7 @@ export class CqlConnection implements Connection {
       throw new DbError(reason(e), {
         ...quoted(e, reason(e)),
         code: e.code ? String(e.code) : '',
+        lost: noAnswer(e),
         pos: at
           ? sql
               .split('\n')
@@ -313,6 +344,7 @@ export const schemasOf = (c: CqlConnection, names: string[]) =>
 
 export const cassandra: Driver = {
   params: 'inline',
+  denied: /^8448$/,
   connect: (cfg) => CqlConnection.connect(cfg),
   async schemas(x) {
     const c = x as CqlConnection

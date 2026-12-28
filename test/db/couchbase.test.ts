@@ -1,38 +1,15 @@
 import assert from 'node:assert/strict'
+import http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { after, before, describe, test } from 'node:test'
+import { bucket } from './couch.ts'
 import { PW, at, connect, ok } from './env.ts'
 describe('Couchbase 7.6', { concurrency: false }, () => {
-  let h: Awaited<ReturnType<typeof connect>>
+  let h: Awaited<ReturnType<typeof bucket>>
   const ref = { schema: 'odbt._default', name: '_default', kind: 'collection' as const },
     page = { offset: 0, limit: 10 }
   before(async () => {
-    const a = at('couchbase', 8091),
-      auth = `Basic ${Buffer.from(`admin:${PW}`).toString('base64')}`
-    const post = (path: string, body: Record<string, string>) =>
-      fetch(`http://${a.host}:${a.port}${path}`, { method: 'POST', body: new URLSearchParams(body), headers: { authorization: auth } })
-    await post('/clusterInit', {
-      username: 'admin',
-      password: PW,
-      port: 'SAME',
-      services: 'kv,n1ql,index',
-      memoryQuota: '512',
-      indexMemoryQuota: '256',
-      clusterName: 'odbt'
-    })
-    await post('/settings/indexes', { storageMode: 'forestdb' })
-    await post('/pools/default/buckets', { name: 'odbt', ramQuota: '128', flushEnabled: '1' })
-    const q = at('couchbase', 8093)
-    for (let i = 0; ; i++) {
-      try {
-        h = await connect({ kind: 'couchbase', ...q, user: 'admin' })
-        ok(await h.run('CREATE PRIMARY INDEX IF NOT EXISTS ON odbt; DELETE FROM odbt'))
-        break
-      } catch (e) {
-        if (i > 90) throw e
-        await h?.service.stop()
-        await new Promise((r) => setTimeout(r, 1000))
-      }
-    }
+    h = await bucket('odbt')
   })
   after(async () => {
     await h.service.stop()
@@ -68,5 +45,55 @@ describe('Couchbase 7.6', { concurrency: false }, () => {
     assert.ok((await h.m['tree.table']({ ds: h.ds, ref }))!.columns.length)
     assert.ok((await h.m.plan({ ds: h.ds, session: 's', sql: 'SELECT * FROM odbt', analyze: false })).length)
     assert.ok((await h.run('SELECT FROM')).statements[0]!.error)
+  })
+  test('what something in between answers is no answer of the database', async () => {
+    const q = at('couchbase', 8093)
+    let says: string | undefined,
+      status = 502
+    // Hands every request on, and may say something else than what comes back.
+    const between = http.createServer(async (r, w) => {
+      const body: Buffer[] = []
+      for await (const b of r) body.push(b as Buffer)
+      const a = await fetch(`http://${q.host}:${q.port}${r.url}`, {
+        method: 'POST',
+        body: Buffer.concat(body),
+        headers: { 'content-type': 'application/json', authorization: r.headers.authorization ?? '' }
+      })
+      const text = await a.text()
+      w.writeHead(says ? status : a.status, { 'content-type': 'application/json' }).end(says ?? text)
+    })
+    await new Promise<void>((done) => between.listen(0, '127.0.0.1', done))
+    const g = await connect({ kind: 'couchbase', host: '127.0.0.1', port: (between.address() as AddressInfo).port, user: 'admin' }, PW),
+      add = (id: string) => g.m['data.changes']({ ds: g.ds, ref, changes: [{ type: 'insert', values: { _id: id, n: 1 } }] }),
+      there = async (id: string) => (await h.rows(`SELECT RAW COUNT(*) FROM odbt USE KEYS "${id}"`))[0]![0]
+    try {
+      await add('g0')
+      ok(await g.run('SELECT 1'))
+      for (const [i, [code, x]] of (
+        [
+          [502, '{"message":"Bad gateway"}'],
+          [502, '{"status":"error"}'],
+          [502, '<h1>Bad gateway</h1>'],
+          [408, '{"status":"timeout"}']
+        ] as const
+      ).entries()) {
+        status = code
+        says = x
+        await assert.rejects(add(`g${i + 1}`), /HTTP (502|408)[^]*It is not known whether this was saved/)
+        const s = (await g.run(`INSERT INTO odbt (KEY, VALUE) VALUES ("s${i}", {"n": 1})`)).statements[0]!
+        assert.match(s.error ?? '', /HTTP (502|408)[^]*It is not known whether this was saved/)
+        says = undefined
+        assert.deepEqual([await there(`g${i + 1}`), await there(`s${i}`)], [1, 1])
+      }
+      // What the database says itself is sure.
+      await assert.rejects(add('g0'), /Nothing was saved\./)
+      await assert.rejects(
+        g.m['data.changes']({ ds: g.ds, ref, changes: [{ type: 'delete', key: { _id: 'nobody' } }] }),
+        /matched no document[^]*Nothing was saved\./
+      )
+    } finally {
+      await g.service.stop()
+      between.close()
+    }
   })
 })

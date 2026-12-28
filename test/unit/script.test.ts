@@ -2,12 +2,13 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { splitStatements } from '../../src/shared/split.ts'
 import type { DbKind } from '../../src/shared/types.ts'
-import type { Connection } from '../../src/worker/drivers/base.ts'
+import { type Connection, DbError } from '../../src/worker/drivers/base.ts'
 import { Script, fromBytes, moved, unowned } from '../../src/worker/script.ts'
 
 /** A connection that keeps what it is told, and refuses what has `bad` in it. */
 const fake = (ran: string[]) =>
   ({
+    open: true,
     run: async (sql: string) => {
       if (/bad/.test(sql)) throw new Error('no such thing')
       ran.push(sql)
@@ -116,4 +117,65 @@ test('names move to another schema, and text stays', () => {
     'CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `a`.`v` AS select 1'
   )
   assert.equal(unowned('CREATE DEFINER=`r`@`h` FUNCTION f() RETURNS int RETURN 1', 'mariadb'), 'CREATE FUNCTION f() RETURNS int RETURN 1')
+})
+
+test('CockroachDB asks to do a statement again, which is done outside a transaction only', async () => {
+  let asks = 0,
+    tx = false,
+    over = false,
+    keepGoing = false
+  const ran: string[] = [],
+    conn = {
+      open: true,
+      inTx: () => tx,
+      run: async (sql: string) => {
+        ran.push(sql)
+        if (asks-- > 0) {
+          if (over) tx = false
+          throw new DbError('restart transaction', { code: '40001' })
+        }
+        return {}
+      }
+    } as unknown as Connection,
+    go = async (kind: 'cockroachdb' | 'postgres', step = () => {}) => {
+      // Whatever may fail: a stop is no failure.
+      const s = new Script(conn, kind, { step, ...(keepGoing ? { optional: /^/ } : {}) })
+      await s.write('insert into a values (1);\n')
+      await s.end()
+      return s.statements
+    }
+  asks = 3
+  assert.equal(await go('cockroachdb'), 1)
+  assert.equal(ran.length, 4)
+  asks = 1
+  await assert.rejects(go('postgres'), /restart/)
+  asks = 1
+  tx = true
+  await assert.rejects(go('cockroachdb'), /restart/)
+  // Refused, a COMMIT leaves no transaction behind.
+  asks = 1
+  tx = true
+  ran.length = 0
+  over = true
+  await assert.rejects(go('cockroachdb'), /restart/)
+  assert.equal(ran.length, 1)
+  over = false
+  // Stopped while it waits to do it again.
+  for (keepGoing of [false, true]) {
+    asks = 99
+    tx = false
+    ran.length = 0
+    await assert.rejects(
+      go('cockroachdb', () => {
+        if (ran.length) throw new DbError('Cancelled')
+      }),
+      /Cancelled/
+    )
+    assert.equal(ran.length, 1)
+  }
+  keepGoing = false
+  asks = 99
+  ran.length = 0
+  await assert.rejects(go('cockroachdb'), /restart/)
+  assert.equal(ran.length, 10)
 })

@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useState } from 'preact/hooks'
-import { DIALECTS, ping, byNetwork } from '../shared/dialects.ts'
+import { DIALECTS, ping, byNetwork, stored } from '../shared/dialects.ts'
 import { JDBC_PRESETS } from '../shared/jdbc-presets.ts'
 import { type DataSource, type DbKind, type Secrets, type SslMode } from '../shared/types.ts'
 import { isSecret, keyspacesHost, keyspacesRegion, parseUrl, signIn, toUrl } from '../shared/url.ts'
@@ -135,7 +135,7 @@ export interface Draft {
 export type Page = 'general' | 'security' | 'advanced'
 /** The settings of one connection. It stays while another one is shown, and so does what was typed. */
 export function Form({
-  from,
+  from: given,
   by,
   password,
   isNew,
@@ -164,7 +164,8 @@ export function Form({
   commit: (stay: boolean) => void
   close: () => void
 }) {
-  const [s, setS] = useState(from),
+  const from = stored(given),
+    [s, setS] = useState(from),
     [sec, setSec] = useState<Secrets>(password ? { password } : {}),
     [url, setUrl] = useState(''),
     [opts, setOpts] = useState(optionsText(from.options)),

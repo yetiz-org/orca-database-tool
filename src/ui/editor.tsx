@@ -4,14 +4,29 @@ import {
   autocompletion,
   closeBrackets,
   closeBracketsKeymap,
+  closeCompletion,
+  type CompletionSource,
   completeFromList,
   completionKeymap,
+  completionStatus,
   snippetCompletion,
   startCompletion
 } from '@codemirror/autocomplete'
 import { defaultKeymap, history, historyKeymap, indentWithTab, toggleComment } from '@codemirror/commands'
-import { Cassandra, MSSQL, MariaSQL, MySQL, PLSQL, PostgreSQL, type SQLNamespace, SQLite, StandardSQL, sql } from '@codemirror/lang-sql'
-import { HighlightStyle, bracketMatching, indentOnInput, syntaxHighlighting } from '@codemirror/language'
+import {
+  Cassandra,
+  MSSQL,
+  MariaSQL,
+  MySQL,
+  PLSQL,
+  PostgreSQL,
+  type SQLNamespace,
+  SQLite,
+  StandardSQL,
+  keywordCompletionSource,
+  schemaCompletionSource
+} from '@codemirror/lang-sql'
+import { HighlightStyle, LanguageSupport, bracketMatching, indentOnInput, syntaxHighlighting, syntaxTree } from '@codemirror/language'
 import { type Diagnostic, forceLinting, linter } from '@codemirror/lint'
 import { highlightSelectionMatches, searchKeymap } from '@codemirror/search'
 import { Compartment, EditorState, StateEffect, StateField } from '@codemirror/state'
@@ -29,8 +44,8 @@ import {
 } from '@codemirror/view'
 import { tags as T } from '@lezer/highlight'
 import { useEffect, useRef } from 'preact/hooks'
-import { DIALECTS } from '../shared/dialects.ts'
-import { type Finding, aliasOf, joinConditions, lint, nameAt } from '../shared/lint.ts'
+import { DIALECTS, prettyId, quoteId } from '../shared/dialects.ts'
+import { type Finding, type Scope, aliasOf, caseCounts, joinConditions, lint, nameAt, scopeAt } from '../shared/lint.ts'
 import { splitStatements, statementAt } from '../shared/split.ts'
 import type { DbKind, TableInfo } from '../shared/types.ts'
 import { t, tag } from './i18n.ts'
@@ -120,6 +135,22 @@ const SNIPPETS: [string, string, string][] = [
 const snippets = completeFromList(
   SNIPPETS.map(([label, detail, text]) => snippetCompletion(text, { label, detail, type: 'text', boost: -50 }))
 )
+/** The kinds of names, in the order that suits the place. */
+const RANKS: Record<Scope['want'], ('columns' | 'words' | 'tables')[]> = {
+  value: ['columns', 'words', 'tables'],
+  word: ['words', 'columns', 'tables'],
+  table: ['tables', 'words', 'columns']
+}
+/** Before the many that are rarely meant. */
+const COMMON = new Set(
+  'select from where and or not in is null like between exists join left right inner full cross on using group order by having limit offset union all distinct as asc desc case when then else end insert into values update set delete returning with count sum min max avg coalesce'.split(
+    ' '
+  )
+)
+const section = (s: Scope, what: 'columns' | 'words' | 'tables') => ({
+  name: { columns: t('欄位', 'Columns'), words: t('關鍵字', 'Keywords'), tables: t('資料表', 'Tables') }[what],
+  rank: RANKS[s.want].indexOf(what)
+})
 /** What is known about a table or a column of the schema at hand. */
 function about(
   parts: string[],
@@ -255,11 +286,109 @@ export function SqlEditor({
     look = useRef(new Compartment()),
     cb = useRef({ onChange, onRun, onRunAll, onFormat, kind, model, joins, defaultSchema, onDefine })
   cb.current = { onChange, onRun, onRunAll, onFormat, kind, model, joins, defaultSchema, onDefine }
+  /** The statement around a position, up to which it is written. */
+  const around = (state: EditorState, pos: number) => {
+    const l = cb.current.joins ?? cb.current.model
+    if (!l?.length || state.doc.length > 200_000) return undefined
+    const all = state.doc.toString(),
+      st = splitStatements(all, cb.current.kind).find((s) => pos >= s.start && pos <= s.end + 1)
+    return st && { sql: all.slice(st.start, Math.max(st.end, pos)), pos: pos - st.start, model: l }
+  }
+  /** What the place of a word asks for, and the columns that can be named there. */
+  const scopeOf = (c: CompletionContext) => {
+    const word = c.matchBefore(/["`[]?[\p{L}\p{N}_@#$]*$/u),
+      from = word?.from ?? c.pos,
+      st = around(c.state, from),
+      node = syntaxTree(c.state).resolveInner(c.pos, -1),
+      // The one of Oracle takes a name in quotes for a text.
+      named = node.name === 'String' && c.state.sliceDoc(node.from, node.from + 1) === DIALECTS[cb.current.kind].quote[0],
+      s = st && (named || !/Comment|String/.test(node.name)) ? scopeAt(st.sql, st.pos, cb.current.kind) : undefined
+    if (!s) return undefined
+    const eq = (a: string, b?: string) => a.toLowerCase() === b?.toLowerCase(),
+      here = cb.current.model ?? [],
+      tables = s.tables.flatMap((x) => {
+        // Without a schema it is that of the schema at hand, or nobody knows which.
+        const { kind } = cb.current,
+          strict = caseCounts(kind),
+          same = (a: string, b?: string) => (strict ? a === b : eq(a, b)),
+          l = x.schema ? st!.model.filter((y) => y.schema && same(y.schema, x.schema)) : here,
+          info = l.find((y) => y.name === x.name) ?? l.find((y) => same(y.name, x.name))
+        return info ? [{ info, as: x.as ?? x.name }] : []
+      })
+    // Without its columns there is nothing to put first.
+    return s.want === 'value' && !tables.length ? undefined : { s, tables, from, typed: word?.text ?? '' }
+  }
+  // Every source asks for the same.
+  let last: { state: EditorState; pos: number; is: ReturnType<typeof scopeOf> } | undefined
+  const scope = (c: CompletionContext) => {
+    if (last?.state !== c.state || last.pos !== c.pos) last = { state: c.state, pos: c.pos, is: scopeOf(c) }
+    return last.is
+  }
+  const sorted =
+    (source: CompletionSource, what: 'words' | 'tables'): CompletionSource =>
+    async (c) => {
+      const r = await source(c),
+        at = r && scope(c)
+      return at
+        ? {
+            ...r,
+            options: r.options.map((o) => ({
+              ...o,
+              section: section(at.s, what),
+              ...(what === 'words' && COMMON.has(o.label.toLowerCase()) ? { boost: 20 } : {})
+            }))
+          }
+        : r
+    }
+  const columns: CompletionSource = (c) => {
+    const at = scope(c)
+    if (!at || at.s.want === 'table' || (!at.typed && !c.explicit)) return null
+    const { kind } = cb.current,
+      [open, close] = DIALECTS[kind].quote,
+      quoted = at.typed.startsWith(open),
+      seen = new Map<string, number>()
+    if (/["`[]/.test(at.typed) && !quoted) return null
+    const id = (name: string) => (caseCounts(kind) ? name : name.toLowerCase())
+    for (const { info } of at.tables) for (const x of info.columns) seen.set(id(x.name), (seen.get(id(x.name)) ?? 0) + 1)
+    return {
+      from: at.from,
+      ...(quoted && c.state.sliceDoc(c.pos, c.pos + 1) === close ? { to: c.pos + 1 } : {}),
+      validFor: quoted ? /^["`[][\p{L}\p{N}_@#$]*$/u : /^[\p{L}\p{N}_@#$]*$/u,
+      options: at.tables.flatMap(({ info, as }, i) =>
+        info.columns.map((x) => {
+          const name = quoted ? quoteId(kind, x.name) : prettyId(kind, x.name),
+            twice = seen.get(id(x.name))! > 1
+          return {
+            label: quoted ? name : x.name,
+            ...(quoted ? { displayLabel: x.name } : {}),
+            apply: twice ? `${prettyId(kind, as)}.${name}` : name,
+            type: 'property',
+            detail: at.tables.length > 1 ? `${as} · ${x.type}` : x.type,
+            ...(x.comment ? { info: x.comment } : {}),
+            // Those of the closest table first.
+            boost: Math.max(-90, 90 - i),
+            section: section(at.s, 'columns')
+          }
+        })
+      )
+    }
+  }
   const language = () => {
     const h = DIALECTS[kind].highlight
     return h === 'none'
       ? []
-      : sql({ dialect: LANG[h], upperCaseKeywords: false, ...(schema ? { schema } : {}), ...(defaultSchema ? { defaultSchema } : {}) })
+      : new LanguageSupport(
+          LANG[h].language,
+          [
+            sorted(
+              schemaCompletionSource({ dialect: LANG[h], ...(schema ? { schema } : {}), ...(defaultSchema ? { defaultSchema } : {}) }),
+              'tables'
+            ),
+            sorted(keywordCompletionSource(LANG[h], false), 'words'),
+            sorted(snippets, 'words'),
+            columns
+          ].map((autocomplete) => LANG[h].language.data.of({ autocomplete }))
+        )
   }
   useEffect(() => {
     const run = (f: 'onRun' | 'onRunAll' | 'onFormat') => () => {
@@ -358,7 +487,7 @@ export function SqlEditor({
               dom = n.parts.length && w ? about(n.parts, n.sql, cb.current.kind, cb.current.model, cb.current.defaultSchema) : undefined
             return dom && w ? { pos: w.from, end: w.to, create: () => ({ dom }) } : null
           }),
-          EditorState.languageData.of(() => (DIALECTS[cb.current.kind].sql ? [{ autocomplete: snippets }, { autocomplete: onKeys }] : [])),
+          EditorState.languageData.of(() => (DIALECTS[cb.current.kind].sql ? [{ autocomplete: onKeys }] : [])),
           lineNumbers(),
           highlightActiveLineGutter(),
           history(),
@@ -367,6 +496,15 @@ export function SqlEditor({
           bracketMatching(),
           closeBrackets(),
           autocompletion({ maxRenderedOptions: 60 }),
+          // The editor closes only a list that is open. One that is still on its way would open over what was turned to, such as a menu.
+          EditorView.updateListener.of((u) => {
+            if (!u.view.hasFocus && completionStatus(u.state) === 'active') setTimeout(() => u.view.hasFocus || closeCompletion(u.view))
+          }),
+          EditorView.domEventHandlers({
+            blur: (_e, x) => {
+              if (completionStatus(x.state) === 'pending') setTimeout(() => x.hasFocus || closeCompletion(x))
+            }
+          }),
           highlightActiveLine(),
           highlightSelectionMatches(),
           EditorView.lineWrapping,
@@ -380,6 +518,7 @@ export function SqlEditor({
           EditorState.allowMultipleSelections.of(true),
           EditorView.updateListener.of((u) => {
             if (u.docChanged && !silent.current) cb.current.onChange?.(u.state.doc.toString())
+            if (u.transactions.some((x) => x.isUserEvent('input.type'))) typed.current = Date.now()
             // A space opens no list by itself.
             const at = u.state.selection.main.head
             if (
@@ -423,15 +562,17 @@ export function SqlEditor({
       if (handle) handle.current = null
     }
   }, [])
-  const silent = useRef(false)
+  const silent = useRef(false),
+    typed = useRef(0)
   useEffect(() => view.current?.dispatch({ effects: words.current.reconfigure(own()) }), [tag(), hint])
   useEffect(() => {
     const v = view.current
     if (!v) return
     v.dispatch({ effects: lang.current.reconfigure(language()) })
-    // The names after this dot may be what has just been read.
-    const at = v.state.selection.main.head
-    if (v.hasFocus && /[\w$"`\]]\.[\w$]*$/.test(v.state.sliceDoc(Math.max(0, at - 200), at))) startCompletion(v)
+    // The names after this dot, or of what is being typed, may be what has just been read.
+    const at = v.state.selection.main.head,
+      typing = Date.now() - typed.current < 3000 ? /[\p{L}\p{N}_$]$/u : /[\w$"`\]]\.[\w$]*$/
+    if (v.hasFocus && typing.test(v.state.sliceDoc(Math.max(0, at - 200), at))) startCompletion(v)
   }, [kind, schema, defaultSchema])
   useEffect(() => {
     if (view.current && model) forceLinting(view.current)

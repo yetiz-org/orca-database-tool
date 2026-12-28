@@ -1,8 +1,23 @@
-import { baseType, DIALECTS, isMy, isPg, kindOfType, literal, prettyId, prettyRef, qualify, quoteId } from '../shared/dialects.ts'
+import {
+  baseType,
+  DIALECTS,
+  isJdbc,
+  isMy,
+  isPg,
+  kindOfType,
+  literal,
+  numbered,
+  prettyId,
+  prettyRef,
+  qualify,
+  quoteId,
+  written
+} from '../shared/dialects.ts'
 import { createFormatter } from '../shared/formats.ts'
 import { splitStatements } from '../shared/split.ts'
 import { addForeignKeys, createTable, exactColumn, indexDdl } from '../shared/sqlgen.ts'
 import type { ColumnInfo, DataSource, DbKind, ForeignKeyInfo, ObjInfo, TableInfo } from '../shared/types.ts'
+import { unreadOf } from '../shared/diff.ts'
 import { aliasType, DbError, type Connection, type Driver, query, tryQuery } from './drivers/base.ts'
 import { quiet } from './transfer.ts'
 
@@ -178,6 +193,240 @@ export async function sourceText(conn: Connection, driver: Driver, kind: DbKind,
   }
 }
 
+/** How a sequence of PostgreSQL counts, in the words of its statements. What a new one does by itself needs none. */
+const counting = (o: Row | undefined): string | undefined =>
+  !o || (o['s'] === '1' && o['i'] === '1' && o['a'] === '1' && /^(32767|2147483647|9223372036854775807)$/.test(o['b']) && !o['y'])
+    ? undefined
+    : `INCREMENT BY ${o['i']} MINVALUE ${o['a']} MAXVALUE ${o['b']} START WITH ${o['s']}${o['y'] ? ' CYCLE' : ''}`
+/** The same for one that is there already, which begins anew, or with its next number. */
+const again = (o: Row | undefined, next: string = o?.['s']): string | undefined =>
+  counting(o) ? `${counting(o)} RESTART WITH ${next}` : o && next !== '1' ? `RESTART WITH ${next}` : undefined
+/** Takes a number of a sequence of SQL Server. In a batch of its own, as a file over JDBC is not cut by GO, and a variable can be declared only once. */
+const used = (at: string): string => `EXEC(${literal('sqlserver', `DECLARE @used sql_variant; SET @used = NEXT VALUE FOR ${at}`)})`
+/** The sequence that came with a column, whatever its name is where this runs, counts like this. */
+const recount = (kind: DbKind, at: string, column: string, how: string): string =>
+  `DO $odbt$ DECLARE s text := pg_get_serial_sequence(${literal(kind, at)}, ${literal(kind, column)}); BEGIN IF s IS NOT NULL THEN EXECUTE 'ALTER SEQUENCE ' || s || ' ${how}'; END IF; END $odbt$`
+/** Moves a sequence of PostgreSQL to the furthest of these numbers that it can give, and never back: those given out since must not come again. They may ask for its step `odbt.i` and its limits `odbt.a` and `odbt.b`. `may`: only where the account has the right to. */
+const forward = (
+  seq: string,
+  to: string[],
+  may = false
+): string => `DO $odbt$ <<odbt>> DECLARE s regclass := ${seq}; i bigint; a bigint; b bigint; m numeric; v bigint; c boolean; BEGIN
+  IF s IS NULL${may ? " OR NOT has_sequence_privilege(s, 'UPDATE') OR NOT has_sequence_privilege(s, 'SELECT')" : ''} THEN RETURN; END IF;
+  IF current_setting('server_version_num')::int >= 100000 THEN SELECT p.seqincrement, p.seqmin, p.seqmax INTO i, a, b FROM pg_catalog.pg_sequence p WHERE p.seqrelid = s;
+  ELSE EXECUTE 'SELECT increment_by, min_value, max_value FROM ' || s INTO i, a, b; END IF;
+  EXECUTE 'SELECT last_value, is_called FROM ' || s INTO v, c;
+  FOREACH m IN ARRAY ARRAY[${to.join(', ')}]::numeric[] LOOP
+    IF m BETWEEN a AND b AND (i > 0 AND m > v OR i < 0 AND m < v OR m = v AND NOT c) THEN PERFORM setval(s, m::bigint); v := m; c := true; END IF;
+  END LOOP;
+END $odbt$`
+/** The statements that make a table, with how it numbers its rows: the list of columns only says that it does. */
+export async function definition(
+  conn: Connection,
+  kind: DbKind,
+  schema: string,
+  t: TableInfo,
+  /** `open`: every column takes given numbers. */ o?: Parameters<typeof createTable>[2] & { open?: boolean }
+): Promise<string[]> {
+  kind = written(kind)
+  const at = qualify(kind, { schema, name: t.name }),
+    text = (s: string) => literal(kind, s),
+    own: [ColumnInfo, Row][] = [],
+    free = new Set<string>()
+  if (kind === 'postgres')
+    for (const c of t.columns.filter((c) => numbered(c) && !c.generated)) {
+      const its = `pg_get_serial_sequence(${text(at)}, ${text(c.name)})::regclass`,
+        from = c.default ? sequenceOf(kind, schema, c.default) : undefined,
+        r = (
+          await tryQuery(
+            conn,
+            `SELECT a.attidentity::text AS w, seqrelid IS DISTINCT FROM ${its}::oid AS f, seqstart::text AS s, seqincrement::text AS i, seqmin::text AS a, seqmax::text AS b, seqcycle AS y FROM pg_catalog.pg_sequence JOIN pg_catalog.pg_attribute a ON a.attrelid = ${text(at)}::regclass AND a.attname = ${text(c.name)} WHERE seqrelid = ${from ?? its}`
+          )
+        )[0]
+      // Only a new sequence that is its own makes the column a serial.
+      if (r?.['f'] || (c.default && !from)) free.add(c.name)
+      else if (r) own.push([c, r])
+    }
+  const out = createTable(
+    kind,
+    free.size ? { ...t, columns: t.columns.map((c) => (free.has(c.name) ? { ...c, default: `(${c.default})` } : c)) } : t,
+    o
+  )
+  if (kind === 'sqlserver')
+    for (const r of await tryQuery(
+      conn,
+      `SELECT name AS n, CONVERT(varchar(40), seed_value) AS s, CONVERT(varchar(40), increment_value) AS i FROM sys.identity_columns WHERE object_id = OBJECT_ID(${text(at)})`
+    )) {
+      const of = `${quoteId(kind, r['n'])} ${t.columns.find((c) => c.name === r['n'])?.type} IDENTITY`
+      out[0] = out[0]!.replace(`${of}(1,1)`, () => `${of}(${r['s']},${r['i']})`)
+    }
+  if (kind === 'oracle')
+    for (const r of await tryQuery(
+      conn,
+      `SELECT i.column_name AS n, i.generation_type AS g, i.identity_options AS o, c.default_on_null AS z FROM all_tab_identity_cols i JOIN all_tab_columns c ON c.owner = i.owner AND c.table_name = i.table_name AND c.column_name = i.column_name WHERE i.owner = ${text(schema)} AND i.table_name = ${text(t.name)}`
+    )) {
+      const c = t.columns.find((x) => x.name === r['n']),
+        of = `${quoteId(kind, r['n'])} ${c?.type} GENERATED `,
+        is = (w: string) => new RegExp(`${w}: ([-\\w]+)`).exec(r['o'] ?? '')?.[1],
+        how = [
+          ...[
+            ['START WITH', 'START WITH'],
+            ['INCREMENT BY', 'INCREMENT BY'],
+            ['MINVALUE', 'MIN_VALUE'],
+            ['MAXVALUE', 'MAX_VALUE']
+          ].flatMap(([w, k]) => (is(k!) === undefined ? [] : [`${w} ${is(k!)}`])),
+          ...(is('CACHE_SIZE') === undefined || is('CACHE_SIZE') === '20'
+            ? []
+            : [is('CACHE_SIZE') === '0' ? 'NOCACHE' : `CACHE ${is('CACHE_SIZE')}`]),
+          ...(is('CYCLE_FLAG') === 'Y' ? ['CYCLE'] : []),
+          ...(is('ORDER_FLAG') === 'Y' ? ['ORDER'] : [])
+        ]
+      out[0] = out[0]!.replace(
+        `${of}BY DEFAULT AS IDENTITY`,
+        () =>
+          `${of}${r['g'] === 'ALWAYS' && !o?.open ? 'ALWAYS' : r['z'] === 'YES' ? 'BY DEFAULT ON NULL' : 'BY DEFAULT'} AS IDENTITY${how.length ? ` (${how.join(' ')})` : ''}`
+      )
+    }
+  for (const [c, r] of own) {
+    const how = counting(r),
+      of = `${quoteId(kind, c.name)} ${c.type} GENERATED `
+    if (r['w'])
+      out[0] = out[0]!.replace(
+        `${of}BY DEFAULT AS IDENTITY`,
+        () => `${of}${r['w'] === 'a' && !o?.open ? 'ALWAYS' : 'BY DEFAULT'} AS IDENTITY${how ? ` (${how})` : ''}`
+      )
+    else if (how) out.push(recount(kind, at, c.name, again(r)!))
+  }
+  return out
+}
+/** A column that takes no number but its own, and its table. */
+interface Always {
+  t: string
+  c: string
+}
+/** The sequences to look after. */
+interface Which {
+  own: boolean
+  free: boolean
+}
+/** The sequence that a default takes its numbers from, and nothing else, as the database writes its name. */
+function sequenceOf(as: DbKind, schema: string, d: string): string | undefined {
+  if (/^(postgres|cockroachdb)$/.test(as)) {
+    const m = /^\(*nextval\(('(?:[^']|'')+')(?:::regclass)?\)\)*$/i.exec(d)
+    return m ? `${m[1]}::regclass` : undefined
+  }
+  if (as === 'mariadb') return /^\(*nextval\(((?:`(?:[^`]|``)+`\.)?`(?:[^`]|``)+`)\)\)*$/i.exec(d)?.[1]
+  if (as === 'sqlserver') return /^\(*NEXT VALUE FOR ((?:\[(?:[^\]]|\]\])+\]\.)?\[(?:[^\]]|\]\])+\])\)*$/i.exec(d)?.[1]
+  if (as !== 'oracle') return undefined
+  const id = '"[^"]+"|[\\p{L}][\\p{L}\\p{N}_$#]*',
+    m = new RegExp(`^\\s*(?:(${id})\\s*\\.\\s*)?(${id})\\s*\\.\\s*"?nextval"?\\s*$`, 'iu').exec(d),
+    name = (x: string) => (x.startsWith('"') ? x : `"${x.toUpperCase()}"`)
+  return m ? `${m[1] ? name(m[1]) : `"${schema}"`}.${name(m[2]!)}` : undefined
+}
+const oracleSequence = (seq: string): string => {
+  const [owner, name] = [...seq.matchAll(/"([^"]+)"/g)].map((m) => literal('oracle', m[1]!))
+  return `sequence_owner = ${owner} AND sequence_name = ${name}`
+}
+/** `gaps`: not every number between its ends is there. */
+type Span = [low: bigint, high: bigint, gaps?: true]
+/** The numbers of a column in what was written, and those within the limits of its sequence, which it may have given. */
+interface Reach {
+  t: TableInfo
+  c: ColumnInfo
+  /** What names the sequence, where it is not only known by its column. */ seq?: string
+  /** It is one that a default takes from, and does not belong to the column. */ free: boolean
+  /** From the lowest to the highest. Between two of them no row has a number. */ all: Spans
+}
+/** Numbers as the stretches they lie in. Beyond a certain count those closest to each other become one, but never across the end of a sequence. */
+export class Spans {
+  list: Span[] = []
+  private last = 0
+  private readonly ends: bigint[]
+  constructor(
+    private readonly low: bigint,
+    private readonly high: bigint,
+    private readonly most = 64
+  ) {
+    // The highest number before each gap that has to stay: that before the lowest, the highest, and those of the usual types.
+    this.ends = [low - 1n, high, 32767n, 2147483647n]
+  }
+  add(v: bigint): void {
+    const { list } = this,
+      was = list[this.last]
+    if (was && v >= was[0] && v <= was[1]) return
+    // The first one that ends at the number before this one, or later.
+    let from = 0,
+      to = list.length
+    while (from < to) {
+      const mid = (from + to) >> 1
+      if (list[mid]![1] + 1n < v) from = mid + 1
+      else to = mid
+    }
+    this.last = from
+    const at = list[from],
+      next = list[from + 1]
+    if (!at || v < at[0] - 1n) {
+      list.splice(from, 0, [v, v])
+      if (list.length > 2 * this.most) this.join()
+    } else if (v < at[0]) at[0] = v
+    else if (v > at[1]) {
+      at[1] = v
+      if (next && next[0] === v + 1n) {
+        at[1] = next[1]
+        if (next[2]) at[2] = true
+        list.splice(from + 1, 1)
+      }
+    }
+  }
+  /** Many at once, as there may be one to do for every row. */
+  private join(): void {
+    const { list } = this,
+      gaps = list.flatMap(([b], i) => {
+        const a = list[i - 1]?.[1]
+        return a === undefined || this.ends.some((e) => a <= e && e < b) ? [] : [{ i, size: b - a }]
+      }),
+      gone = new Set(
+        gaps
+          .sort((x, y) => (x.size < y.size ? -1 : x.size > y.size ? 1 : 0))
+          .slice(0, list.length - this.most)
+          .map((x) => x.i)
+      )
+    this.list = []
+    for (const [i, x] of list.entries())
+      if (gone.has(i)) {
+        this.list.at(-1)![1] = x[1]
+        this.list.at(-1)![2] = true
+      } else this.list.push(x)
+    this.last = 0
+  }
+  /** The furthest one within the limits it was made for. */
+  given(down: boolean): bigint | undefined {
+    const { list, low, high } = this,
+      s = down ? list.find((x) => x[1] >= low) : list.findLast((x) => x[0] <= high),
+      v = s && (down ? (s[0] > low ? s[0] : low) : s[1] < high ? s[1] : high)
+    return v !== undefined && v >= low && v <= high ? v : undefined
+  }
+  /** Whether a sequence could end where only the rows tell which numbers are there. */
+  get vague(): boolean {
+    return this.list.some((x) => x[2])
+  }
+  /** The same in SQL, for the limits and the step of a sequence that are only known where it runs. Where one of them lies among numbers that have become one stretch, the rows there tell: `rows` are the table and the column, for which the names of the limits must be clear without doubt. If they are kept from the account, it is taken to have come to its end, rather than to give a number twice. */
+  within(step: string, low: string, high: string, rows: { at: string; q: string }): string {
+    const there = (f: string, limit: string) => `(SELECT ${f}(odbt_r.${rows.q}) FROM ${rows.at} odbt_r WHERE odbt_r.${rows.q} ${limit})`,
+      up = this.list
+        .toReversed()
+        .flatMap(([a, b, gaps]) => [
+          `WHEN ${b} <= ${high} THEN ${b}`,
+          ...(a === b ? [] : [`WHEN ${a} <= ${high} THEN ${gaps ? `COALESCE(${there('MAX', `<= ${high}`)}, ${high})` : high}`])
+        ]),
+      down = this.list.flatMap(([a, b, gaps]) => [
+        `WHEN ${a} >= ${low} THEN ${a}`,
+        ...(a === b ? [] : [`WHEN ${b} >= ${low} THEN ${gaps ? `COALESCE(${there('MIN', `>= ${low}`)}, ${low})` : low}`])
+      ])
+    return `CASE WHEN ${step} > 0 THEN CASE ${up.join(' ')} END ELSE CASE ${down.join(' ')} END END`
+  }
+}
+
 class Dump {
   private readonly kind: DbKind
   private readonly own: boolean
@@ -205,8 +454,15 @@ class Dump {
   /** The tables asked for, parents before their partitions and children, and keyed tables before those that refer to them where that is possible. */
   private async tables(names: string[] | undefined): Promise<{ all: TableInfo[]; described: TableInfo[]; real: TableInfo[] }> {
     const { schema } = this,
-      described = await this.driver.describe(this.conn, schema),
-      wanted = new Set(names ?? described.map((t) => t.name))
+      described: TableInfo[] = []
+    // A JDBC driver is asked for every table by itself, which takes long where there are many, and knows of no partitions.
+    for (const n of isJdbc(this.kind) && names ? names : [undefined]) described.push(...(await this.driver.describe(this.conn, schema, n)))
+    const wanted = new Set(names ?? described.map((t) => t.name))
+    // Those of a part would be left out.
+    if (described.some((t) => t.unknown?.includes('partitions') && wanted.has(t.name) && (!names || t.parted)))
+      throw new DbError(
+        'How the tables are divided could not be read, so nothing was exported. Try again, or with an account that may read the catalog.'
+      )
     if (this.kind === 'sqlite') {
       const made = new Set(
         (
@@ -351,9 +607,10 @@ class Dump {
       await run(on ? 'BEGIN TRANSACTION' : 'COMMIT TRANSACTION')
     }
   }
-  /** Writes the rows; how many of each table. */
-  private async data(real: TableInfo[]): Promise<Map<string, number>> {
+  /** Writes the rows; how many of each table. `follow`: with how far the numbers it gives have got. */
+  private async data(real: TableInfo[], follow?: Which, always: Always[] = []): Promise<Map<string, number>> {
     await this.seesAll(real)
+    if (follow) await this.limits(real, follow)
     await this.still(true)
     // For a few seconds after a table was altered Oracle cannot tell which side of that this moment is on.
     if (this.kind === 'oracle')
@@ -368,11 +625,11 @@ class Dump {
         await new Promise((ok) => setTimeout(ok, 1000))
         await this.still(true)
       }
-    const counts = await this.contents(real)
+    const counts = await this.contents(real, always)
     await this.still(false)
     return counts
   }
-  private async contents(real: TableInfo[]): Promise<Map<string, number>> {
+  private async contents(real: TableInfo[], always: Always[]): Promise<Map<string, number>> {
     const { kind, conn, out } = this,
       counts = new Map<string, number>()
     // Shapes go as their bytes, and an offset of its own would become UTC.
@@ -393,13 +650,25 @@ class Dump {
           "SELECT 1 AS x WHERE HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'ALTER ANY SECURITY POLICY') = 1 AND NOT EXISTS (SELECT 1 FROM sys.security_policies WHERE is_enabled = 1)"
         ).catch(() => [1])
       ).length
+    const known = new Map(real.map((t) => [t.name, t])),
+      above = (t: TableInfo): TableInfo[] => {
+        const up = t.childOf?.schema === this.schema ? known.get(t.childOf.name) : undefined
+        return up ? [up, ...above(up)] : []
+      }
     for (const t of real) {
       // Its rows are in its partitions.
       if (t.suffix?.startsWith('PARTITION BY')) continue
       this.progress(t.name)
       const cols = t.columns.filter((c) => !c.generated),
         at = this.full(t.name),
-        identity = kind === 'sqlserver' && cols.some((c) => c.auto)
+        identity = written(kind) === 'sqlserver' && cols.some((c) => c.auto),
+        // A partition has the numbers of its table.
+        its = [t, ...above(t)].flatMap((x) =>
+          cols.flatMap((c, i) => {
+            const n = this.reach.get(`${x.name}\0${c.name}`)
+            return n ? [{ i, n }] : []
+          })
+        )
       if (identity) await this.put(`SET IDENTITY_INSERT ${at} ON`)
       let rows = 0,
         f: ReturnType<typeof createFormatter> | undefined
@@ -417,12 +686,24 @@ class Dump {
                   type: baseType(cols[i]!),
                   kind: shape(cols[i]!) ? 'binary' : kindOfType(baseType(cols[i]!))
                 })),
-                sql: { kind, file: true, table: t, ref: { schema: this.schema, name: t.name, kind: 'table' } }
+                sql: {
+                  kind,
+                  file: true,
+                  table: t,
+                  ref: { schema: this.schema, name: t.name, kind: 'table' },
+                  ...([t, ...above(t)].some((x) => always.some((a) => a.t === x.name)) ? { clause: 'OVERRIDING SYSTEM VALUE' } : {})
+                }
               })
             },
             rows: async (r) => {
               let s = ''
-              for (const x of r) s += f!.row(x)
+              for (const x of r) {
+                s += f!.row(x)
+                for (const { i, n } of its) {
+                  const v = /^-?\d+$/.test(String(x[i])) ? BigInt(String(x[i])) : undefined
+                  if (v !== undefined) n.all.add(v)
+                }
+              }
               await out.write(s)
               rows += r.length
               this.progress(`${t.name}: ${rows}`)
@@ -474,18 +755,54 @@ END;
 `)
   }
   /** PostgreSQL sequences: the ones that belong to a column, and where each has got to. */
-  private async sequences(): Promise<{ name: string; table?: string; column?: string; always?: boolean; at?: string }[]> {
+  /** `of`: only those that belong to these tables. The others may be out of reach, or go away meanwhile. */
+  private async sequences(of?: Set<string>): Promise<
+    {
+      name: string
+      table?: string | undefined
+      column?: string | undefined
+      always?: boolean
+      identity?: boolean
+      at?: string
+      first?: string
+      how?: string
+      down?: boolean
+      anew?: boolean
+    }[]
+  > {
     if (!this.own) return []
     const out = []
     for (const r of await this.rows(
-      "SELECT s.relname AS n, t.relname AS t, a.attname AS c, a.attidentity::text = 'a' AS w FROM pg_class s JOIN pg_namespace n ON n.oid = s.relnamespace LEFT JOIN pg_depend d ON d.classid = 'pg_class'::regclass AND d.objid = s.oid AND d.refclassid = 'pg_class'::regclass AND d.refobjsubid > 0 AND d.deptype IN ('a', 'i') LEFT JOIN pg_class t ON t.oid = d.refobjid LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = d.refobjsubid WHERE s.relkind = 'S' AND n.nspname = $1 ORDER BY 1",
+      "SELECT s.relname AS n, t.relname AS t, a.attname AS c, row_to_json(a)->>'attidentity' AS w FROM pg_class s JOIN pg_namespace n ON n.oid = s.relnamespace LEFT JOIN pg_depend d ON d.classid = 'pg_class'::regclass AND d.objid = s.oid AND d.refclassid = 'pg_class'::regclass AND d.refobjsubid > 0 AND d.deptype IN ('a', 'i') LEFT JOIN pg_class t ON t.oid = d.refobjid LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = d.refobjsubid WHERE s.relkind = 'S' AND n.nspname = $1 ORDER BY 1",
       [this.schema]
     )) {
-      const v = (await this.rows(`SELECT last_value::text AS v, is_called AS c FROM ${this.full(r['n'])}`))[0]
+      if (of && !of.has(r['t'])) continue
+      const at = this.full(r['n']),
+        v = (await this.rows(`SELECT last_value::text AS v, is_called AS c FROM ${at}`))[0],
+        // Before version 10 it says so itself.
+        o =
+          (
+            await tryQuery(
+              this.conn,
+              `SELECT seqstart::text AS s, seqincrement::text AS i, seqmin::text AS a, seqmax::text AS b, seqcycle AS y FROM pg_catalog.pg_sequence WHERE seqrelid = ${literal(this.kind, at)}::regclass`
+            )
+          )[0] ??
+          (
+            await tryQuery(
+              this.conn,
+              `SELECT start_value::text AS s, increment_by::text AS i, min_value::text AS a, max_value::text AS b, is_cycled AS y FROM ${at}`
+            )
+          )[0],
+        // One that gave none yet, and was told to begin elsewhere.
+        anew = !!v && !v['c'] && v['v'] !== o?.['s'],
+        how = again(o, v && !v['c'] ? v['v'] : undefined)
       out.push({
         name: r['n'] as string,
-        ...(r['t'] ? { table: r['t'] as string, column: r['c'] as string, always: !!r['w'] } : {}),
-        ...(v?.['c'] ? { at: v['v'] as string } : {})
+        ...(r['t'] ? { table: r['t'] as string, column: r['c'] as string, always: r['w'] === 'a', identity: !!r['w'] } : {}),
+        ...(v ? { [v['c'] ? 'at' : 'first']: v['v'] as string } : {}),
+        ...(o?.['i']?.startsWith('-') ? { down: true } : {}),
+        ...(anew ? { anew } : {}),
+        ...(how ? { how } : {})
       })
     }
     return out
@@ -544,13 +861,212 @@ END;
     await this.put('DECLARE @language nvarchar(128) = @@LANGUAGE SET LANGUAGE @language')
   }
 
+  /** How far the numbers of a table have got in what was written, by its name and the column: what the table holds now may be something else. */
+  private readonly reach = new Map<string, Reach>()
+  /** Asks for the columns to look at, and for the limits of their sequences. `own`: those that belong to a column; `free`: those that a default takes from. */
+  private async limits(real: TableInfo[], { own, free }: Which): Promise<void> {
+    const { kind, schema } = this,
+      as = written(kind),
+      isPg10 = /^(postgres|cockroachdb)$/.test(as)
+    // Before version 10 there is no list of the sequences.
+    if (isPg10 && !(await tryQuery(this.conn, "SELECT current_setting('server_version_num')::int >= 100000 AS x"))[0]?.['x']) return
+    const text = (s: string) => literal(kind, s)
+    for (const t of real)
+      for (const c of t.columns) {
+        if (c.generated) continue
+        const its = `pg_get_serial_sequence(${text(this.full(t.name))}, ${text(c.name)})::regclass`,
+          from = c.default ? sequenceOf(as, schema, c.default) : undefined
+        let r: Row | undefined, seq: string | undefined
+        if (isPg10) {
+          // A default may take from another one than that of the column. CockroachDB tells both the same way.
+          seq = as === 'cockroachdb' || !c.default ? (numbered(c) ? its : undefined) : from
+          if (!seq) continue
+          r = (
+            await tryQuery(
+              this.conn,
+              `SELECT seqmin::text AS a, seqmax::text AS b, seqrelid IS DISTINCT FROM ${its}::oid AS f FROM pg_catalog.pg_sequence WHERE seqrelid = ${seq}`
+            )
+          )[0]
+          if (r && !(r['f'] ? free : own)) continue
+        } else if (own && as === 'oracle' && numbered(c))
+          r = (
+            await tryQuery(
+              this.conn,
+              `SELECT TO_CHAR(s.min_value) AS a, TO_CHAR(s.max_value) AS b FROM all_tab_identity_cols t JOIN all_sequences s ON s.sequence_owner = t.owner AND s.sequence_name = t.sequence_name WHERE t.owner = ${text(schema)} AND t.table_name = ${text(t.name)} AND t.column_name = ${text(c.name)}`
+            )
+          )[0]
+        if (!isPg10 && !r && free && from) {
+          seq = from
+          r = (
+            await tryQuery(
+              this.conn,
+              as === 'oracle'
+                ? `SELECT TO_CHAR(min_value) AS a, TO_CHAR(max_value) AS b, 1 AS f FROM all_sequences WHERE ${oracleSequence(seq)}`
+                : as === 'sqlserver'
+                  ? `SELECT CAST(minimum_value AS varchar(40)) AS a, CAST(maximum_value AS varchar(40)) AS b, 1 AS f FROM sys.sequences WHERE object_id = OBJECT_ID(${text(seq)})`
+                  : `SELECT CAST(minimum_value AS CHAR) AS a, CAST(maximum_value AS CHAR) AS b, 1 AS f FROM ${seq}`
+            )
+          )[0]
+        }
+        if (r)
+          this.reach.set(`${t.name}\0${c.name}`, {
+            t,
+            c,
+            all: new Spans(BigInt(r['a']), BigInt(r['b'])),
+            free: !!Number(r['f'] ?? 0),
+            ...(seq ? { seq } : {})
+          })
+      }
+  }
+  /** The numbers a table gives go on after its rows, and never back: those given out since must not come again. Who may not see or move them leaves them. The other databases see to it themselves. */
+  private async follow(free = false): Promise<void> {
+    const { kind, schema } = this,
+      as = written(kind)
+    for (const { t, c, all, seq, free: isFree } of this.reach.values()) {
+      if (!all.list.length || (free && !isFree)) continue
+      const at = this.full(t.name),
+        q = quoteId(kind, c.name),
+        text = (s: string) => literal(kind, s),
+        // As the numbers are known, nobody needs the right to read the column there, but for a great many that are scattered. One past the end it goes to is never met.
+        last = (step: string, low: string, high: string) => all.within(step, low, high, { at, q })
+      await this.out.write(
+        `-- The numbers of ${t.name.replace(/\s+/g, ' ')} go on after the rows above, unless they are further already.${all.vague ? ' They are looked up there, so the account has to be allowed to read all of them.' : ''}\n`
+      )
+      if (as === 'mariadb') {
+        // It never goes back by itself, but past its end.
+        await this.put(
+          `SET @ODBT_TO = (SELECT CASE WHEN m BETWEEN a AND b THEN m END FROM (SELECT ${last('odbt_s.increment', 'odbt_s.minimum_value', 'odbt_s.maximum_value')} AS m, minimum_value AS a, maximum_value AS b FROM ${seq} odbt_s) x)`
+        )
+        await this.put(`EXECUTE IMMEDIATE IF(@ODBT_TO IS NULL, 'DO 0', CONCAT(${text(`SELECT SETVAL(${seq}, `)}, @ODBT_TO, ', 1)'))`)
+      } else if (as === 'sqlserver') {
+        const n = (x: string) => `CAST(s.${x} AS decimal(38))`
+        // It is moved there and that number taken, so that it says by itself when it is used up.
+        await this.put(
+          `EXEC(${text(`DECLARE @to varchar(40) = (SELECT CAST(x.m AS varchar(40)) FROM sys.sequences s CROSS APPLY (SELECT ${last(n('increment'), n('minimum_value'), n('maximum_value'))} AS m) x WHERE s.object_id = OBJECT_ID(${text(seq!)}) AND HAS_PERMS_BY_NAME(${text(seq!)}, 'OBJECT', 'ALTER') = 1 AND x.m BETWEEN ${n('minimum_value')} AND ${n('maximum_value')} AND (${n('increment')} > 0 AND ${n('current_value')} <= x.m OR ${n('increment')} < 0 AND ${n('current_value')} >= x.m));
+IF @to IS NOT NULL EXEC(${text(`ALTER SEQUENCE ${seq} RESTART WITH `)} + @to + ${text(`; ${used(seq!)}`)})`)})`
+        )
+      } else if (as === 'oracle' && seq)
+        // Before version 18 only its step can bring it there.
+        await this.out.write(`DECLARE v NUMBER;
+BEGIN
+  FOR r IN (SELECT s.last_number AS n, s.cache_size AS c, s.increment_by AS i, s.min_value AS a, s.max_value AS b, ${last('s.increment_by', 's.min_value', 's.max_value')} AS m FROM all_sequences s WHERE ${oracleSequence(seq)}) LOOP
+    IF r.m BETWEEN r.a AND r.b AND (r.i > 0 AND r.m >= r.n - r.c * r.i OR r.i < 0 AND r.m <= r.n - r.c * r.i) THEN
+      BEGIN
+        EXECUTE IMMEDIATE ${text(`ALTER SEQUENCE ${seq} INCREMENT BY `)} || r.i;
+        EXECUTE IMMEDIATE ${text(`SELECT ${seq}.NEXTVAL FROM dual`)} INTO v;
+        IF r.i > 0 AND v < r.m OR r.i < 0 AND v > r.m THEN
+          EXECUTE IMMEDIATE ${text(`ALTER SEQUENCE ${seq} INCREMENT BY `)} || (r.m - v);
+          BEGIN
+            EXECUTE IMMEDIATE ${text(`SELECT ${seq}.NEXTVAL FROM dual`)} INTO v;
+          EXCEPTION WHEN OTHERS THEN EXECUTE IMMEDIATE ${text(`ALTER SEQUENCE ${seq} INCREMENT BY `)} || r.i; RAISE; END;
+          EXECUTE IMMEDIATE ${text(`ALTER SEQUENCE ${seq} INCREMENT BY `)} || r.i;
+        END IF;
+      EXCEPTION WHEN OTHERS THEN IF SQLCODE NOT IN (-1031, -8004) THEN RAISE; END IF; END;
+    END IF;
+  END LOOP;
+END;
+/
+
+`)
+      else if (as === 'oracle')
+        // At its end it is moved there, and that number taken, so that it says by itself that it is used up.
+        await this.out.write(`DECLARE v NUMBER; w VARCHAR2(300);
+BEGIN
+  FOR r IN (SELECT s.last_number AS n, s.cache_size AS c, s.increment_by AS i, s.min_value AS a, s.max_value AS b, ${last('s.increment_by', 's.min_value', 's.max_value')} AS m, (SELECT CASE c.default_on_null WHEN 'YES' THEN 'ON NULL ' END FROM all_tab_columns c WHERE c.owner = t.owner AND c.table_name = t.table_name AND c.column_name = t.column_name) AS z FROM all_tab_identity_cols t JOIN all_sequences s ON s.sequence_owner = t.owner AND s.sequence_name = t.sequence_name WHERE t.owner = ${text(schema)} AND t.table_name = ${text(t.name)} AND t.column_name = ${text(c.name)} AND t.generation_type = 'BY DEFAULT') LOOP
+    IF r.m BETWEEN r.a AND r.b AND r.n BETWEEN r.a AND r.b AND (r.i > 0 AND r.m >= r.n - r.c * r.i OR r.i < 0 AND r.m <= r.n - r.c * r.i) THEN
+      BEGIN
+        EXECUTE IMMEDIATE ${text(`ALTER TABLE ${at} MODIFY (${q} GENERATED BY DEFAULT `)} || r.z || 'AS IDENTITY (START WITH ' || CASE WHEN r.i > 0 THEN LEAST(GREATEST(r.m + r.i, r.n), r.b) ELSE GREATEST(LEAST(r.m + r.i, r.n), r.a) END || '))';
+        IF r.m + r.i NOT BETWEEN r.a AND r.b THEN
+          SELECT sequence_name INTO w FROM all_tab_identity_cols WHERE owner = ${text(schema)} AND table_name = ${text(t.name)} AND column_name = ${text(c.name)};
+          EXECUTE IMMEDIATE 'SELECT ' || ${text(quoteId(kind, schema))} || '."' || w || '".NEXTVAL FROM dual' INTO v;
+        END IF;
+      EXCEPTION WHEN OTHERS THEN IF SQLCODE <> -1031 THEN RAISE; END IF; END;
+    END IF;
+  END LOOP;
+END;
+/
+
+`)
+      else if (as === 'postgres') await this.put(forward(seq!, [last('odbt.i', 'odbt.a', 'odbt.b')], true))
+      else
+        await this.put(
+          `SELECT setval(s.o, s.m::bigint) FROM (SELECT q.o, p.seqincrement AS i, p.seqmin AS a, p.seqmax AS b, p.seqstart AS f, (${last('p.seqincrement', 'p.seqmin', 'p.seqmax')})::numeric AS m, CASE WHEN has_sequence_privilege(q.o, 'SELECT') THEN pg_sequence_last_value(q.o) END AS l FROM (SELECT ${seq} AS o) q JOIN pg_catalog.pg_sequence p ON p.seqrelid = q.o) s
+WHERE has_sequence_privilege(s.o, 'UPDATE') AND has_sequence_privilege(s.o, 'SELECT') AND s.m BETWEEN s.a AND s.b AND CASE WHEN s.i > 0 THEN s.m > COALESCE(s.l, s.f - 1) ELSE s.m < COALESCE(s.l, s.f + 1) END`
+        )
+    }
+  }
+  /** A sequence belongs to a column that may take its numbers from elsewhere by now, and is one of its own then. */
+  private used<T extends { name: string; table?: string | undefined; column?: string | undefined; identity?: boolean }>(
+    seqs: T[],
+    real: TableInfo[]
+  ): T[] {
+    const id = '"(?:[^"]|"")+"|[^".\']+',
+      call = new RegExp(`^nextval\\('(?:(${id})\\.)?(${id})'::regclass\\)$`),
+      // It is a name within a text.
+      bare = (x?: string) => (x?.startsWith('"') ? x.slice(1, -1).replaceAll('""', '"').replaceAll("''", "'") : x)
+    return seqs.map((s) => {
+      const c = real.find((t) => t.name === s.table)?.columns.find((c) => c.name === s.column),
+        m = call.exec(c?.default ?? '')
+      return !c || s.identity || (m && bare(m[2]) === s.name && (bare(m[1]) ?? this.schema) === this.schema)
+        ? s
+        : { ...s, table: undefined, column: undefined }
+    })
+  }
+  /** Where a sequence of a column has got to, or a row whose number was given by hand: the next one would meet that. One that gave none yet has still to come to it. */
+  private furthest(s: {
+    table?: string | undefined
+    column?: string | undefined
+    at?: string
+    first?: string
+    down?: boolean
+  }): string | undefined {
+    const r = this.reach.get(`${s.table}\0${s.column}`),
+      n = r && !r.free ? r.all.given(!!s.down) : undefined
+    if (n === undefined) return s.at
+    const from = BigInt(s.at ?? s.first ?? n)
+    return n === from || (s.down ? n < from : n > from) ? String(n) : s.at
+  }
+  private shut: Always[] | undefined
+  /** The columns that take no number but their own. */
+  private async always(real: TableInfo[]): Promise<Always[]> {
+    const { kind, schema } = this,
+      as = written(kind)
+    if (as !== 'oracle' && !isPg(as)) return []
+    // PostgreSQL before version 10 has none, nor the column that tells.
+    this.shut ??= (
+      await tryQuery(
+        this.conn,
+        as === 'oracle'
+          ? `SELECT table_name AS t, column_name AS c FROM all_tab_identity_cols WHERE owner = ${literal(kind, schema)} AND generation_type = 'ALWAYS'`
+          : `SELECT c.relname AS t, a.attname AS c FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = ${literal(kind, schema)} AND a.attidentity = 'a'`
+      )
+    ).map((r) => ({ t: r['t'] as string, c: r['c'] as string }))
+    return this.shut.filter((x) => real.some((t) => t.name === x.t))
+  }
+  /** Lets such a column take the numbers of the rows, or not any more. */
+  private take({ t, c }: Always, any: boolean): string {
+    const q = quoteId(this.kind, c),
+      how = any ? 'BY DEFAULT' : 'ALWAYS'
+    return `ALTER TABLE ${this.full(t)} ${written(this.kind) === 'oracle' ? `MODIFY (${q} GENERATED ${how} AS IDENTITY)` : `ALTER COLUMN ${q} SET GENERATED ${how}`}`
+  }
   /** Rows to add to tables that are there. */
   async rowsOnly(names: string[] | undefined): Promise<void> {
     const { real } = await this.tables(names)
     await this.out.write('\n')
     if (this.kind !== 'sqlite') await this.session()
     if (this.kind === 'sqlserver') await this.codePages(real)
-    await this.data(real)
+    const always = await this.always(real),
+      // PostgreSQL has words for it in the INSERT itself.
+      turn = /^(oracle|cockroachdb)$/.test(written(this.kind)) ? always : []
+    for (const x of turn) {
+      await this.out.write(
+        `-- ${`${x.t}.${x.c}`.replace(/\s+/g, ' ')} takes no numbers but its own. It does for the rows below, and is changed back after them.\n`
+      )
+      await this.put(this.take(x, true))
+    }
+    await this.data(real, { own: true, free: true }, turn.length ? [] : always)
+    await this.follow()
+    for (const x of turn) await this.put(this.take(x, false))
     await this.restore()
     await this.done()
   }
@@ -618,8 +1134,8 @@ END;
         [schema]
       ))
         if (has.has(r['t'])) no(`The rule ${r['n']} on ${r['t']} would change what is written.`)
-      for (const s of await this.sequences())
-        if (s.always && has.has(s.table!)) {
+      for (const s of await this.sequences(has))
+        if (s.always) {
           const c = `ALTER TABLE ${this.full(s.table!)} ALTER COLUMN ${quoteId(kind, s.column!)} SET GENERATED`
           off.push(`${c} BY DEFAULT`)
           on.push(`${c} ALWAYS`)
@@ -671,12 +1187,12 @@ END;
           off.push(`DROP TRIGGER ${this.full(x.name)}`)
           on.push((await this.driver.ddl!(this.conn, { ...x, schema }))!)
         }
-      if (kind === 'oracle')
-        for (const r of await this.rows(
-          "SELECT table_name AS t, column_name AS c FROM all_tab_identity_cols WHERE owner = :1 AND generation_type = 'ALWAYS'",
-          [schema]
-        ))
-          if (has.has(r['t'])) no(`${r['t']}.${r['c']} takes no values of its own (GENERATED ALWAYS).`)
+      for (const x of await this.always(real)) {
+        // Oracle would commit what was done until then.
+        if (kind === 'oracle') no(`${x.t}.${x.c} takes no values of its own (GENERATED ALWAYS).`)
+        off.push(this.take(x, true))
+        on.push(this.take(x, false))
+      }
     }
 
     await out.write(
@@ -704,16 +1220,24 @@ END;
         `TRUNCATE TABLE ${real.map((t) => `${own && !t.suffix?.startsWith('PARTITION BY') ? 'ONLY ' : ''}${this.full(t.name)}`).join(', ')}`
       )
     else for (const t of [...real].reverse()) await this.put(`DELETE FROM ${this.full(t.name)}`)
-    const counts = await this.data(real)
+    const counts = await this.data(real, { own: true, free: true })
     for (const s of on) await this.put(s)
     await this.verify(counts, back)
-    // Never back: numbers given out since must not come again.
-    for (const s of await this.sequences())
-      if (s.at && s.table && has.has(s.table))
-        await this.put(
-          `SELECT setval(${literal(kind, this.full(s.name))}, GREATEST((SELECT last_value FROM ${this.full(s.name)}), ${s.at}))`
-        )
+    // As far as the old ones had got, or a row with a number given by hand, whatever the limits are there.
+    for (const s of this.used(await this.sequences(has), real)) {
+      if (!s.table) continue
+      const r = this.reach.get(`${s.table}\0${s.column}`),
+        to = [
+          ...(s.at ? [s.at] : []),
+          ...(r && !r.free && r.all.list.length
+            ? [r.all.within('odbt.i', 'odbt.a', 'odbt.b', { at: this.full(s.table), q: quoteId(kind, s.column!) })]
+            : [])
+        ]
+      if (to.length)
+        await this.put(forward(`pg_get_serial_sequence(${literal(kind, this.full(s.table))}, ${literal(kind, s.column!)})::regclass`, to))
+    }
     await this.commit()
+    await this.follow(own)
     await this.done()
     if (isMy(kind)) {
       await this.put('SET FOREIGN_KEY_CHECKS = 1')
@@ -726,27 +1250,69 @@ END;
   async build(names: string[] | undefined, withData: boolean, skip: ObjInfo['kind'][] = []): Promise<number> {
     const { kind, own, schema, out, conn, driver } = this,
       crdb = kind === 'cockroachdb',
-      native = isMy(kind) || kind === 'sqlite' || kind === 'clickhouse'
+      native = isMy(kind) || kind === 'sqlite' || kind === 'clickhouse',
+      left = isJdbc(kind)
+        ? 'what the JDBC driver does not tell, such as checks, triggers, views, functions, procedures and permissions'
+        : LEFT_OUT[kind]
     await out.write(
-      `-- For an empty ${isMy(kind) ? 'database' : 'schema'}: existing tables are neither dropped nor changed.\n${LEFT_OUT[kind] ? `-- Not in this file: ${LEFT_OUT[kind]}.\n` : ''}`
+      `-- For an empty ${isMy(kind) ? 'database' : 'schema'}: existing tables are neither dropped nor changed.\n${left ? `-- Not in this file: ${left}.\n` : ''}`
     )
-    const { all, real } = await this.tables(names),
-      has = new Set(real.map((t) => t.name)),
-      seqs = await this.sequences(),
-      owned = new Set(seqs.filter((s) => s.table).map((s) => s.name))
+    const { all, real } = await this.tables(names)
+    for (const t of real) if (t.unknown) await out.write(`-- Could not be read of ${t.name.replace(/\s+/g, ' ')}: ${unreadOf(t)}.\n`)
+    const has = new Set(real.map((t) => t.name)),
+      seqs = this.used(await this.sequences(names && has), real),
+      owned = new Set([
+        ...seqs.filter((s) => s.table).map((s) => s.name),
+        // Those of identity columns come with their table.
+        ...(crdb
+          ? await tryQuery(
+              conn,
+              "SELECT s.relname AS n FROM pg_class s JOIN pg_namespace n ON n.oid = s.relnamespace JOIN pg_depend d ON d.objid = s.oid AND d.deptype IN ('a', 'i') JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid WHERE s.relkind = 'S' AND n.nspname = $1 AND a.attidentity IN ('a', 'd')",
+              [schema]
+            )
+          : []
+        ).map((r) => r['n'] as string)
+      ])
     await out.write('\n')
     // One that is only used by a default stays a sequence of its own, as others may use it too.
-    if (own) {
-      const its = (d: string) => {
-        const m = /^nextval\('(?:.*\.)?("(?:[^"]|"")+"|[^".']+)'::regclass\)$/.exec(d)?.[1]
-        return m !== undefined && owned.has(m.startsWith('"') ? m.slice(1, -1).replaceAll('""', '"') : m)
-      }
+    if (own)
       for (const t of real)
-        for (const x of t.columns) if (x.default && /^nextval\(/.test(x.default) && !its(x.default)) x.default = `(${x.default})`
-    }
-    const objects = (await driver.objects(conn, schema)).filter(
+        for (const x of t.columns)
+          if (x.default && /^nextval\(/.test(x.default) && !seqs.some((s) => s.table === t.name && s.column === x.name))
+            x.default = `(${x.default})`
+    // Of one table that is only its triggers, of which no JDBC driver knows.
+    const objects = (names && isJdbc(kind) ? [] : await driver.objects(conn, schema)).filter(
       (x) => !skip.includes(x.kind) && (!names || (x.kind === 'trigger' && x.detail !== undefined && has.has(x.detail)))
     )
+    if (names && isJdbc(kind))
+      for (const t of real)
+        for (const c of t.columns) {
+          const s = c.default ? sequenceOf(written(kind), schema, c.default) : undefined
+          if (s)
+            await out.write(
+              `-- ${t.name} takes numbers from the sequence ${s}, which is not in this file and has to be there.\n`.replace(
+                /\s+(?=\S)/g,
+                ' '
+              )
+            )
+        }
+    if (names)
+      for (const x of isJdbc(kind) ? [] : await driver.objects(conn, schema)) {
+        const word = x.name.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&'),
+          t =
+            x.kind === 'sequence' && !owned.has(x.name)
+              ? real.find((t) =>
+                  t.columns.some((c) => new RegExp(`(^|[^\\p{L}\\p{N}_$#])${word}($|[^\\p{L}\\p{N}_$#])`, 'iu').test(c.default ?? ''))
+                )
+              : undefined
+        if (t)
+          await out.write(
+            `-- ${t.name} takes numbers from the sequence ${x.name}, which is not in this file and has to be there.\n`.replace(
+              /\s+(?=\S)/g,
+              ' '
+            )
+          )
+      }
     const text = (x: ObjInfo) => sourceText(conn, driver, kind, schema, x)
     const code: Code[] = []
     for (const k of ['function', 'aggregate', 'procedure', 'view', 'matview', 'package', 'synonym'] as const)
@@ -780,13 +1346,9 @@ END;
         ...objects.filter((x) => x.kind === 'type').map((x) => prettyRef(kind, { schema, name: x.name })),
         ...real.flatMap((t) => t.columns.filter((c) => c.base).map((c) => c.type))
       ])
+    if (isJdbc(kind) && !names) for (const x of await this.loose()) await this.put(x)
     for (const x of objects)
-      if (
-        (x.kind === 'type' && kind !== 'sqlserver') ||
-        (x.kind === 'sequence' &&
-          !owned.has(x.name) &&
-          (own || crdb || !real.some((t) => t.columns.some((c) => c.default?.includes(x.name)))))
-      ) {
+      if ((x.kind === 'type' && kind !== 'sqlserver') || (x.kind === 'sequence' && !owned.has(x.name))) {
         const d = await text(x)
         if (d) await this.put(d)
         const at =
@@ -796,6 +1358,9 @@ END;
             : undefined)
         if (withData && at !== undefined && x.kind === 'sequence')
           await this.put(`SELECT setval(${literal(kind, this.full(x.name))}, ${at})`)
+        const s = seqs.find((s) => s.name === x.name)
+        if (s?.anew && x.kind === 'sequence') await this.put(`SELECT setval(${literal(kind, this.full(x.name))}, ${s.first}, false)`)
+        if (withData && x.kind === 'sequence') for (const y of await this.goOn(this.full(x.name))) await this.put(y)
       }
     // Defaults, checks and computed columns may call functions, which then have to be there first.
     const called = mentions([...made.values()].flat().join('\n'), schema),
@@ -834,18 +1399,23 @@ END;
       for (const s of made.get(t.name)!)
         if (native) await out.write(s.trim().replace(/;?$/, ';') + '\n\n')
         else await this.put(s)
+    for (const s of seqs) if (s.how && s.table && has.has(s.table)) await this.put(recount(kind, this.full(s.table), s.column!, s.how))
     let counts = new Map<string, number>()
     if (withData) {
       if (kind === 'sqlserver') await this.codePages(real, true)
-      counts = await this.data(real)
+      counts = await this.data(real, { own: true, free: true })
       // The next CREATE would commit them.
       if (kind === 'oracle') await this.verify(counts)
       if (own)
-        for (const s of seqs)
-          if (s.at && s.table && has.has(s.table))
+        for (const s of seqs) {
+          const at = this.furthest(s)
+          if (at && s.table && has.has(s.table))
             await this.put(
-              `SELECT setval(pg_get_serial_sequence(${literal(kind, this.full(s.table))}, ${literal(kind, s.column!)}), ${s.at})`
+              `SELECT setval(pg_get_serial_sequence(${literal(kind, this.full(s.table))}, ${literal(kind, s.column!)}), ${at})`
             )
+        }
+      // What makes the table does not tell how far its numbers have got.
+      await this.follow(own)
     }
     for (const t of real) for (const s of keys.get(t.name)!) await this.put(s)
     await this.restore()
@@ -894,8 +1464,18 @@ END;
         key = /^\t(?:CONSTRAINT (?:"(?:[^"]|"")*"|\S+) )?FOREIGN KEY .*\n/gm
       if (d)
         return {
-          make: splitStatements(d.replace(key, '').replace(/,\n\)/, '\n)'), kind).map((s) => s.text),
-          keys: [...d.matchAll(key)].map((m) => `ALTER TABLE ${at} ADD ${m[0].trim().replace(/,$/, '')}`)
+          // It would refuse the numbers the rows already have.
+          make: splitStatements(
+            d
+              .replace(key, '')
+              .replace(/,\n\)/, '\n)')
+              .replace(/^(\t[^'\n]* )GENERATED ALWAYS AS IDENTITY/gm, '$1GENERATED BY DEFAULT AS IDENTITY'),
+            kind
+          ).map((s) => s.text),
+          keys: [
+            ...(await this.always([t])).map((x) => this.take(x, false)),
+            ...[...d.matchAll(key)].map((m) => `ALTER TABLE ${at} ADD ${m[0].trim().replace(/,$/, '')}`)
+          ]
         }
     }
     if (kind === 'oracle') {
@@ -908,15 +1488,13 @@ END;
           quiet
         )
         const d = await get("GET_DDL('TABLE', :1, :2)"),
-          always = await this.rows(
-            "SELECT column_name AS c FROM all_tab_identity_cols WHERE table_name = :1 AND owner = :2 AND generation_type = 'ALWAYS'",
-            [t.name, schema]
-          )
+          always = await this.always([t])
         // It would refuse the numbers the rows already have.
         const make = [
-          ...splitStatements(always.length ? d.replace(/GENERATED ALWAYS AS IDENTITY/g, 'GENERATED BY DEFAULT AS IDENTITY') : d, kind).map(
-            (s) => s.text
-          ),
+          ...splitStatements(
+            always.length ? d.replace(/^([^'\n]*)GENERATED ALWAYS AS IDENTITY/gm, '$1GENERATED BY DEFAULT AS IDENTITY') : d,
+            kind
+          ).map((s) => s.text),
           ...createTable(kind, t, { foreignKeys: false }).slice(1)
         ]
         const keys = t.foreignKeys.length
@@ -924,7 +1502,7 @@ END;
           : []
         return {
           make,
-          keys: [...always.map((r) => `ALTER TABLE ${at} MODIFY (${quoteId(kind, r['c'])} GENERATED ALWAYS AS IDENTITY)`), ...keys]
+          keys: [...always.map((x) => this.take(x, false)), ...keys]
         }
       } catch {
         /* Not every account may read these; what the catalog says is used then. */
@@ -952,7 +1530,7 @@ END;
       const more = new Map(
         (
           await this.rows(
-            `SELECT c.name AS n, c.collation_name AS co, c.is_sparse AS sp, CONVERT(varchar(40), i.seed_value) AS s, CONVERT(varchar(40), i.increment_value) AS i, CONVERT(varchar(40), i.last_value) AS l FROM sys.columns c LEFT JOIN sys.identity_columns i ON i.object_id = c.object_id AND i.column_id = c.column_id WHERE c.object_id = OBJECT_ID(@p1)`,
+            `SELECT c.name AS n, c.collation_name AS co, c.is_sparse AS sp, CONVERT(varchar(40), i.last_value) AS l FROM sys.columns c LEFT JOIN sys.identity_columns i ON i.object_id = c.object_id AND i.column_id = c.column_id WHERE c.object_id = OBJECT_ID(@p1)`,
             [at]
           )
         ).map((r) => [r['n'] as string, r])
@@ -967,13 +1545,8 @@ END;
           })
         },
         id = t.columns.find((c) => c.auto),
-        r = id && more.get(id.name)
-      const make = createTable(kind, full, { foreignKeys: false })
-      if (r?.['s'] && r['i'])
-        make[0] = make[0]!.replace(
-          `${quoteId(kind, id!.name)} ${id!.type} IDENTITY(1,1)`,
-          () => `${quoteId(kind, id!.name)} ${id!.type} IDENTITY(${r['s']},${r['i']})`
-        )
+        r = id && more.get(id.name),
+        make = await definition(conn, kind, schema, full, { foreignKeys: false })
       const loose = new Map(
         (
           await this.rows(
@@ -997,10 +1570,85 @@ END;
         ]
       }
     }
-    return { make: createTable(kind, t, { foreignKeys: false }), keys: addForeignKeys(kind, t) }
+    // One that takes only its own would refuse the numbers the rows already have.
+    return {
+      make: await definition(conn, kind, schema, t, { foreignKeys: false, open: true }),
+      keys: [...(await this.always([t])).map((x) => this.take(x, false)), ...addForeignKeys(kind, t)]
+    }
+  }
+  /** The sequences that belong to no column, and where each has got to, of which no JDBC driver tells more than the name. */
+  private async loose(): Promise<string[]> {
+    const { schema, conn } = this,
+      kind = written(this.kind),
+      out: string[] = [],
+      s = literal(kind, schema)
+    if (kind === 'postgres')
+      for (const r of await this.rows(
+        `SELECT c.relname AS n, q.seqtypid::regtype::text AS t, q.seqstart::text AS s, q.seqincrement::text AS i, q.seqmin::text AS a, q.seqmax::text AS b, q.seqcycle AS y FROM pg_catalog.pg_sequence q JOIN pg_catalog.pg_class c ON c.oid = q.seqrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = ${s} AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid LEFT JOIN pg_catalog.pg_attrdef f ON f.adrelid = a.attrelid AND f.adnum = a.attnum WHERE d.classid = 'pg_catalog.pg_class'::regclass AND d.objid = c.oid AND d.deptype IN ('a', 'i') AND (a.attidentity <> '' OR pg_get_expr(f.adbin, f.adrelid) ~ '^nextval[(]''([^'']|'''')+''::regclass[)]$' AND EXISTS (SELECT 1 FROM pg_catalog.pg_depend u WHERE u.classid = 'pg_catalog.pg_attrdef'::regclass AND u.objid = f.oid AND u.refobjid = c.oid))) ORDER BY 1`
+      )) {
+        const at = this.full(r['n']),
+          v = (await this.rows(`SELECT last_value::text AS v, is_called AS c FROM ${at}`))[0]
+        out.push(
+          `CREATE SEQUENCE ${at} AS ${r['t']} START WITH ${r['s']} INCREMENT BY ${r['i']} MINVALUE ${r['a']} MAXVALUE ${r['b']}${r['y'] ? ' CYCLE' : ''}`
+        )
+        if (v && (v['c'] || v['v'] !== r['s'])) out.push(`SELECT setval(${literal(kind, at)}, ${v['v']}, ${!!v['c']})`)
+      }
+    else if (kind === 'sqlserver')
+      for (const r of await this.rows(
+        `SELECT name AS n, TYPE_NAME(user_type_id) AS t, precision AS p, CAST(start_value AS varchar(40)) AS s, CAST(increment AS varchar(40)) AS i, CAST(minimum_value AS varchar(40)) AS a, CAST(maximum_value AS varchar(40)) AS b, CAST(is_cycling AS int) AS y FROM sys.sequences WHERE SCHEMA_NAME(schema_id) = ${s} ORDER BY 1`
+      )) {
+        const at = this.full(r['n'])
+        out.push(
+          `CREATE SEQUENCE ${at} AS ${r['t']}${/^(decimal|numeric)$/.test(r['t']) ? `(${r['p']}, 0)` : ''} START WITH ${r['s']} INCREMENT BY ${r['i']} MINVALUE ${r['a']} MAXVALUE ${r['b']}${Number(r['y']) ? ' CYCLE' : ''}`,
+          ...(await this.goOn(at))
+        )
+      }
+    else if (kind === 'oracle')
+      for (const r of await tryQuery(
+        conn,
+        `SELECT sequence_name AS n, TO_CHAR(last_number) AS s, TO_CHAR(increment_by) AS i, TO_CHAR(min_value) AS a, TO_CHAR(max_value) AS b, cache_size AS c, cycle_flag AS y, order_flag AS o FROM all_sequences WHERE sequence_owner = ${s} AND sequence_name NOT LIKE 'ISEQ$$%' ORDER BY 1`
+      )) {
+        const at = this.full(r['n']),
+          [n, a, b] = [r['s'], r['a'], r['b']].map(BigInt) as [bigint, bigint, bigint],
+          end = n > b ? b : n < a ? a : undefined
+        out.push(
+          `CREATE SEQUENCE ${at} START WITH ${end ?? n} INCREMENT BY ${r['i']} MINVALUE ${a} MAXVALUE ${b} ${Number(r['c']) ? `CACHE ${r['c']}` : 'NOCACHE'}${r['y'] === 'Y' ? ' CYCLE' : ''}${r['o'] === 'Y' ? ' ORDER' : ''}`,
+          // It is used up, and stays so.
+          ...(end === undefined ? [] : [`SELECT ${at}.NEXTVAL FROM dual`])
+        )
+      }
+    return out
+  }
+  /** A sequence of SQL Server or MariaDB goes on where the old one was. One that is used up stays so. */
+  private async goOn(at: string): Promise<string[]> {
+    if (written(this.kind) === 'sqlserver') {
+      const of = `CAST(current_value AS varchar(40)) AS v FROM sys.sequences WHERE object_id = OBJECT_ID(${literal(this.kind, at)})`,
+        // Before 2017 nothing tells one that was never used.
+        r =
+          (await tryQuery(this.conn, `SELECT CASE WHEN last_used_value IS NULL THEN 0 ELSE 1 END AS u, ${of}`))[0] ??
+          (await this.rows(`SELECT 1 AS u, ${of}`))[0]
+      if (Number(r?.['u'])) return [`ALTER SEQUENCE ${at} RESTART WITH ${r!['v']}`, used(at)]
+    } else if (this.kind === 'mariadb') {
+      const r = (
+        await this.rows(
+          `SELECT CAST(next_not_cached_value AS CHAR) AS v, CAST(minimum_value AS CHAR) AS a, CAST(maximum_value AS CHAR) AS b, CAST(start_value AS CHAR) AS s FROM ${at}`
+        )
+      )[0]
+      if (!r || r['v'] === r['s']) return []
+      const [v, a, b] = [r['v'], r['a'], r['b']].map(BigInt) as [bigint, bigint, bigint]
+      if (v < a || v > b)
+        await this.out.write(
+          `-- ${at.replace(/\s+/g, ' ')} was used up, or its last numbers were kept ready, which the server does not tell. If some are left, SETVAL gives them back.\n`
+        )
+      return [`SELECT SETVAL(${at}, ${v < a ? a : v > b ? b : v}, ${v < a || v > b ? 1 : 0})`]
+    }
+    return []
   }
   /** What is switched on or off. */
-  private async states(has: Set<string>, seqs: { table?: string; column?: string; always?: boolean }[]): Promise<string[]> {
+  private async states(
+    has: Set<string>,
+    seqs: { table?: string | undefined; column?: string | undefined; always?: boolean }[]
+  ): Promise<string[]> {
     const { kind, schema } = this,
       out: string[] = []
     if (kind === 'sqlserver')
@@ -1047,7 +1695,7 @@ export async function dump(
 ): Promise<number | undefined> {
   if (o.empty && (o.ddl || !o.data)) throw new DbError('Emptying the tables first goes with their rows only, not with their structure')
   // Names outside the search path are written out in full, so the script means the same in any session.
-  if (source.kind === 'postgres' || source.kind === 'greenplum')
+  if (/^(postgres|greenplum|jdbcpg)$/.test(source.kind))
     await conn.run("SELECT pg_catalog.set_config('search_path', 'pg_catalog', false)", quiet)
   if (isMy(source.kind)) await conn.run("SET SESSION time_zone = '+00:00'", quiet)
   await out.write(`-- ${DIALECTS[source.kind].label} · ${schema} · ${new Date().toISOString()}\n`)

@@ -1,8 +1,11 @@
 import oracledb from 'oracledb'
 // @ts-expect-error internal module without types
 import { BaseBuffer } from 'oracledb/lib/impl/datahandlers/buffer.js'
+// @ts-expect-error internal module without types
+import { NetworkSession } from 'oracledb/lib/thin/sqlnet/networkSession.js'
 import type { Cell, Column, ObjInfo } from '../../shared/types.ts'
 import { quoteId } from '../../shared/dialects.ts'
+import { holds } from '../../shared/split.ts'
 import {
   DbError,
   type ConnectConfig,
@@ -14,13 +17,16 @@ import {
   TableSet,
   exactNumber,
   hex,
+  oracleText,
   pad,
   planTree,
   query,
   tryQuery,
   unhex,
-  quoted
+  quoted,
+  ready
 } from './base.ts'
+import { oracleIndexes } from './indexes.ts'
 
 const db = oracledb as any
 // The driver turns every time into a Date, which has no room for nanoseconds or a time zone. The bytes it reads do.
@@ -36,6 +42,12 @@ BaseBuffer.prototype.parseOracleDate = function (b: Buffer, useLocal?: boolean, 
   // A named region has only its number here, so its moment is given in UTC. The high bit marks one.
   if (b.length >= 13) d.zone = b[11]! & 0x80 ? 0 : (b[11]! - 20) * 60 + (b[12]! - 60)
   return d
+}
+/** A sign-in that failed is swept up with the memory it took, which says goodbye through a line that may be gone. The error of that has nobody to go to, and would end the worker (26.1.0). */
+const { disconnect } = NetworkSession.prototype,
+  AT_ONCE = 0x40
+NetworkSession.prototype.disconnect = function (how?: number) {
+  return disconnect.call(this, this.ntAdapter && !this.ntAdapter.connected ? AT_ONCE : how)
 }
 const offset = (min: number) => ` ${min < 0 ? '-' : '+'}${pad(Math.floor(Math.abs(min) / 60))}:${pad(Math.abs(min) % 60)}`
 /** `zoned`: 'own' shows the value's own offset, 'here' the one of this computer, for local time zone columns. */
@@ -68,10 +80,19 @@ const kindOf = (type: string): Column['kind'] =>
           ? 'json'
           : 'text'
 
+/** Too many cursors: a line of the server, and not of an error that somebody wrote. */
+const FULL = /^(?!ORA-20\d{3}:)(?:[\s\S]*\n)?ORA-01000:/,
+  /** From so many stops on, their cursors may be why. */ SOME = 10
+
 class OraConnection implements Connection {
   version = ''
   open = true
   private tx = false
+  /** What runs now can be stopped. What ends a transaction cannot: nobody would know how it ended. */ private busy = false
+  private stopped = false
+  /** Stops since the lost cursors were closed, and the highest number of a cursor that was seen. */ private stops = 0
+  private top = 0
+  private asked = 0
   private constructor(readonly conn: any) {}
   static async connect(cfg: ConnectConfig): Promise<OraConnection> {
     const service = cfg.database || 'FREEPDB1'
@@ -90,18 +111,18 @@ class OraConnection implements Connection {
     })
     const c = new OraConnection(conn)
     c.version = `Oracle ${conn.oracleServerVersionString}`
-    // Text the grid shows goes back in the same form.
-    await conn.execute(
-      "ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS' NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF' NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF TZH:TZM' NLS_NUMERIC_CHARACTERS = '.,'"
-    )
-    await conn.execute('BEGIN DBMS_OUTPUT.ENABLE(NULL); END;').catch(() => {})
-    return c
+    return ready(c, async () => {
+      // Text the grid shows goes back in the same form.
+      await conn.execute(
+        "ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS' NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF' NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF TZH:TZM' NLS_NUMERIC_CHARACTERS = '.,'"
+      )
+      await conn.execute('BEGIN DBMS_OUTPUT.ENABLE(NULL); END;').catch(() => {})
+    })
   }
   async run(sql: string, sink: Sink, o: RunOptions = {}): Promise<RunInfo> {
     const bare = sql.replace(/^(\s|--[^\n]*\n|\/\*[\s\S]*?\*\/)+/, ''),
       plsql = /^(begin|declare|call|create)\b/i.test(bare)
-    // Only PL/SQL keeps its last semicolon.
-    const text = plsql && /\bend\b[^;]*;?\s*$/i.test(sql) ? sql.replace(/;?\s*$/, ';') : sql.replace(/;\s*$/, '')
+    const text = oracleText(sql)
     const binds = (o.params ?? []).map((p) =>
       p.value !== null && p.kind === 'binary'
         ? unhex(String(p.value))
@@ -114,11 +135,14 @@ class OraConnection implements Connection {
     // SET TRANSACTION begins one; with a commit after every statement it would end at once.
     const begins = /^set\s+transaction\b/i.test(bare)
     let types: string[] = []
+    this.stopped = false
+    this.busy = !/^(commit|rollback)\b/i.test(bare)
     try {
-      const r = await this.conn.execute(text, binds, {
+      const options = {
         resultSet: true,
         outFormat: db.OUT_FORMAT_ARRAY,
-        autoCommit: !this.tx && !begins,
+        // It is committed below, by itself: whoever stops it then knows that nothing was saved.
+        autoCommit: false,
         extendedMetaData: true,
         fetchArraySize: 500,
         prefetchRows: 0,
@@ -134,6 +158,13 @@ class OraConnection implements Connection {
             }
           return undefined
         }
+      }
+      const r = await this.conn.execute(text, binds, options).catch(async (e: any) => {
+        if (this.stops < SOME || this.stopped || !FULL.test(e.message)) throw e
+        await this.closeLost()
+        // A block may have committed on its way. Of all else nothing is left.
+        if (/ORA-06512/.test(e.message)) throw e
+        return this.conn.execute(text, binds, options)
       })
       if (begins) this.tx = true
       if (/^(commit|rollback)\b(?!\s+(work\s+)?to\b)/i.test(bare)) this.tx = false
@@ -154,8 +185,10 @@ class OraConnection implements Connection {
         } finally {
           await rs.close()
         }
+        if (!begins) await this.settle()
         return {}
       }
+      if (!begins) await this.settle()
       if (r.warning) messages.push(String(r.warning.message ?? r.warning))
       if (/^\s*create\b/i.test(text) && r.warning)
         for (const e of await tryQuery(
@@ -181,7 +214,12 @@ class OraConnection implements Connection {
         ...(messages.length ? { messages } : {})
       }
     } catch (e: any) {
-      if (/NJS-(500|501|503)|DPI-1010|ORA-(03113|03114|01012)/.test(e.message)) this.open = false
+      this.busy = false
+      this.look()
+      if (this.open && (this.stopped || (!this.tx && this.conn.transactionInProgress))) await this.undo()
+      // All else commits by itself, or may do so on its way.
+      if (this.stopped && /ORA-01013|^Cancelled$/.test(e.message))
+        throw new DbError('Cancelled', { code: e.code ?? '', lost: !holds(bare, 'oracle') })
       const text = String(e.message).replace(/\nHelp: .*$/s, '')
       throw new DbError(text, {
         ...quoted(e, text),
@@ -190,8 +228,69 @@ class OraConnection implements Connection {
       })
     }
   }
-  cancel(): Promise<void> {
-    return this.conn.break()
+  /** After a statement that went well. One that was stopped all the same is taken back where that is still possible. */
+  private async settle(): Promise<void> {
+    this.busy = false
+    if (this.tx || !this.conn.transactionInProgress) return this.stopped ? this.calm() : undefined
+    if (this.stopped) throw new DbError('Cancelled')
+    await this.conn.commit()
+  }
+  /** A stop that came too late for its statement meets the next one. */
+  private async calm(): Promise<void> {
+    for (let n = 0; n < 3; n++)
+      try {
+        await this.conn.ping()
+        if (++this.stops % 20 === 0) await this.note().catch(() => this.look())
+        return
+      } catch (e: any) {
+        if (!/^ORA-01013/.test(e.message)) return this.look()
+      }
+  }
+  /** The server keeps the cursor of a statement that was stopped in its first run, and tells nobody its number. So the highest one is noted, and what is below it and not known here is closed. A cursor that a package keeps open cannot be told from it, so that is only done when nothing else would run any more. */
+  private async note(): Promise<void> {
+    const text = `SELECT ${++this.asked} FROM dual`
+    try {
+      await this.conn.execute(text)
+      this.top = Math.max(this.top, this.conn._impl.statementCache._cachedStatements.get(text)?.cursorId ?? 0)
+    } catch (e: any) {
+      if (!FULL.test(e.message)) throw e
+      if (this.stops >= SOME) await this.closeLost()
+    }
+  }
+  private async closeLost(): Promise<void> {
+    const cache = this.conn._impl.statementCache,
+      known = new Set<number>([...cache._openCursors, ...cache._cachedStatements.values()].map((x) => x.cursorId))
+    this.top = Math.max(this.top, ...known)
+    // One that is free already may be closed again, but never one that was not given out yet.
+    const lost = Array.from({ length: this.top }, (_, n) => n).filter((n) => n && !known.has(n))
+    for (let n = 0; ; n++) {
+      for (const x of lost) cache._cursorsToClose.add(x)
+      try {
+        // It takes them along, and loses them when a late stop meets it.
+        await this.conn.ping()
+        // Should that not be enough, it can be done again.
+        this.stops = SOME
+        return
+      } catch (e: any) {
+        if (n > 1 || !/^ORA-01013/.test(e.message)) throw e
+      }
+    }
+  }
+  /** Without a transaction, nothing is left of a statement that failed or was stopped. */
+  private async undo(): Promise<void> {
+    if (this.stopped) await this.calm()
+    if (this.tx || !this.open) return
+    // The server takes it back as well when the connection ends.
+    await this.conn.rollback().catch(() => this.close())
+  }
+  /** After an error: nothing else says that the line is gone. */
+  private look(): void {
+    if (!this.conn.isHealthy()) this.open = false
+  }
+  async cancel(): Promise<void> {
+    if (!this.busy) return
+    this.stopped = true
+    await this.conn.break()
   }
   async close(): Promise<void> {
     this.open = false
@@ -207,6 +306,9 @@ class OraConnection implements Connection {
   async commit(): Promise<void> {
     try {
       await this.conn.commit()
+    } catch (e) {
+      this.look()
+      throw e
     } finally {
       // One that is refused, by a deferred constraint, is rolled back.
       this.tx = false
@@ -238,6 +340,7 @@ function convert(v: any, c: Column): Cell {
 
 export const oracle: Driver = {
   params: 'colon',
+  denied: /^ORA-(01031|41900)$/,
   connect: (cfg) => OraConnection.connect(cfg),
   async schemas(c) {
     return (
@@ -339,8 +442,6 @@ export const oracle: Driver = {
         ...(r['hid'] === 'YES' ? { invisible: true } : {})
       })
     }
-    const backing = new Set<string>(),
-      unique = new Map<string, string>()
     const keys = await query(
       c,
       `SELECT table_name AS t, constraint_name AS name, constraint_type AS ty, search_condition_vc AS chk, delete_rule AS del, index_name AS ix, r_owner AS ro, r_constraint_name AS rn, generated AS gen FROM all_constraints WHERE owner = :1${two('table_name')} AND constraint_type IN ('P','R','C','U') ORDER BY table_name, constraint_name`,
@@ -374,10 +475,7 @@ export const oracle: Driver = {
       const t = set.find(r['t']),
         mine = members.get(`${schema}\0${r['name']}`)?.cols ?? []
       if (!t) continue
-      if (r['ty'] === 'P') {
-        t.primaryKey = { name: r['name'], columns: mine }
-        backing.add(r['ix'])
-      } else if (r['ty'] === 'U') unique.set(r['ix'], r['name'])
+      if (r['ty'] === 'P') t.primaryKey = { name: r['name'], columns: mine }
       else if (r['ty'] === 'R') {
         const to = members.get(`${r['ro']}\0${r['rn']}`)
         if (to)
@@ -389,42 +487,10 @@ export const oracle: Driver = {
             refColumns: to.cols,
             onDelete: r['del'] ?? ''
           })
-      } else if (!/^"[^"]+" IS NOT NULL$/.test(r['chk'] ?? ''))
+      } else if (r['ty'] === 'C' && !/^"[^"]+" IS NOT NULL$/.test(r['chk'] ?? ''))
         (t.checks ??= []).push({ name: /^GENERATED/.test(r['gen'] ?? '') ? '' : r['name'], expression: r['chk'] })
     }
-    const expr = new Map(
-        (
-          await query(
-            c,
-            `SELECT index_name AS name, column_position AS pos, column_expression AS x FROM all_ind_expressions WHERE table_owner = :1${two('table_name')}`,
-            p
-          )
-        ).map((r) => [`${r['name']}\0${r['pos']}`, String(r['x']).trim()])
-      ),
-      special = new Set<string>(),
-      parts = new Map<string, string[]>()
-    for (const r of await query(
-      c,
-      `SELECT i.table_name AS t, i.index_name AS name, i.uniqueness AS u, i.index_type AS ty, c.column_name AS col, c.column_position AS pos, c.descend AS dsc FROM all_indexes i JOIN all_ind_columns c ON c.index_owner = i.owner AND c.index_name = i.index_name WHERE i.table_owner = :1${two('i.table_name')} AND i.index_type NOT IN ('LOB') ORDER BY i.table_name, i.index_name, c.column_position`,
-      p
-    )) {
-      if (backing.has(r['name'])) continue
-      // An expression, and a descending column too, is kept as a hidden column with a made-up name.
-      const made = expr.get(`${r['name']}\0${r['pos']}`),
-        plain = /^"([^"]+)"$/.exec(made ?? '')?.[1],
-        desc = r['dsc'] === 'DESC'
-      set.index(
-        r['t'],
-        r['name'],
-        plain ?? made ?? r['col'],
-        r['u'] === 'UNIQUE' || unique.has(r['name']),
-        /BITMAP/.test(r['ty']) ? 'BITMAP' : r['ty'],
-        unique.get(r['name'])
-      )
-      if (made || desc) special.add(r['name'])
-      parts.set(r['name'], [...(parts.get(r['name']) ?? []), `${made ?? quoteId('oracle', r['col'])}${desc ? ' DESC' : ''}`])
-    }
-    for (const t of set.all()) for (const i of t.indexes) if (special.has(i.name)) i.body = `(${parts.get(i.name)!.join(', ')})`
+    await oracleIndexes(c, set, schema, table, keys)
     return set.all()
   },
   async ddl(c, ref) {
@@ -447,11 +513,22 @@ export const oracle: Driver = {
     )
     const r = await query(c, `SELECT DBMS_METADATA.GET_DDL('${type}', :1, :2) AS d FROM dual`, [ref.name, ref.schema ?? null])
     let ddl = String(r[0]?.['d'] ?? '').trim()
-    if (ref.kind === 'table')
-      for (const k of ['INDEX', 'COMMENT']) {
-        const x = await tryQuery(c, `SELECT DBMS_METADATA.GET_DEPENDENT_DDL('${k}', :1, :2) AS d FROM dual`, [ref.name, ref.schema ?? null])
-        if (x[0]?.['d']) ddl += `\n\n${String(x[0]['d']).trim()}`
-      }
+    if (ref.kind === 'table') {
+      const of = [ref.name, ref.schema ?? null]
+      // Those of keys come with the table.
+      for (const i of await query(
+        c,
+        "SELECT i.index_name AS n, i.owner AS o FROM all_indexes i WHERE i.table_name = :1 AND i.table_owner = :2 AND i.index_type <> 'LOB' AND NOT EXISTS (SELECT 1 FROM all_constraints k WHERE k.owner = i.table_owner AND k.table_name = i.table_name AND k.constraint_type IN ('P', 'U') AND k.index_name = i.index_name AND NVL(k.index_owner, k.owner) = i.owner) ORDER BY i.index_name",
+        of
+      ))
+        ddl += `\n\n${await query(c, "SELECT DBMS_METADATA.GET_DDL('INDEX', :1, :2) AS d FROM dual", [i['n'], i['o']]).then(
+          (r) => String(r[0]!['d']).trim(),
+          (e) => `-- The index ${i['n']} is not shown: ${e.message}`.replace(/\s+/g, ' ')
+        )}`
+      // Where there is none, this is an error.
+      const [x] = await tryQuery(c, "SELECT DBMS_METADATA.GET_DEPENDENT_DDL('COMMENT', :1, :2) AS d FROM dual", of)
+      if (x?.['d']) ddl += `\n\n${String(x['d']).trim()}`
+    }
     return ddl
   },
   async explain(c, sql) {

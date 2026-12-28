@@ -9,7 +9,7 @@ import { PW, at, connect, ok } from './env.ts'
 /** Every condition there is, as the database itself understands it. */
 const KINDS = {
   postgres: { ...at('postgres', 5432), user: 'postgres' },
-  mysql: { ...at('mysql', 3306), user: 'root', database: 'test' },
+  mysql: { ...at('mysql', 3306), user: 'root', database: 'app' },
   clickhouse: { ...at('clickhouse', 8123), user: 'default' },
   sqlserver: { ...at('mssql', 1433), user: 'sa', database: 'tempdb', ssl: { mode: 'require' as const } },
   sqlite: { file: join(tmpdir(), `odbt-values-${process.pid}.db`), options: { create: 'true' } },
@@ -21,7 +21,7 @@ for (const [kind, source] of Object.entries(KINDS) as [keyof typeof KINDS, (type
     const db = await connect({ kind, ...source }, 'file' in source ? undefined : PW),
       schema = {
         postgres: 'public',
-        mysql: 'test',
+        mysql: 'app',
         clickhouse: 'default',
         sqlserver: 'dbo',
         sqlite: 'main',

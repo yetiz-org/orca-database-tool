@@ -1,4 +1,6 @@
-import { isAbsolute } from 'node:path'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { isAbsolute, join } from 'node:path'
 import { type Host, Service } from '../src/worker/service.ts'
 
 /** Orca's side of the worker, kept in memory. */
@@ -52,6 +54,8 @@ export function fakeHost(
       state.push(t)
     },
     log: () => {},
+    // Within what the test run removes at its end.
+    structures: mkdtempSync(join(tmpdir(), 'odbt-structure-')),
     notify: (title, body) => {
       told.push(`${title} | ${body}`)
     },

@@ -1,12 +1,12 @@
 import { useEffect, useState } from 'preact/hooks'
-import { DIALECTS, isCql } from '../shared/dialects.ts'
+import { DIALECTS, isCql, isJdbc, written } from '../shared/dialects.ts'
 import { type TableEdit, alterTable, createTable } from '../shared/sqlgen.ts'
 import type { ColumnInfo, DataSource, ForeignKeyInfo, IndexInfo, TableInfo } from '../shared/types.ts'
 import { ApiError, call, copyText, follow, uuid } from './api.ts'
 import { SqlEditor } from './editor.tsx'
 import { said, t } from './i18n.ts'
 import { Btn, Dlg, Icon, Spin, byName, confirmBox, openDialog } from './kit.tsx'
-import { type Tab, failed, openConsole, openData, renamed, resolveDs, sources, toast, useCell, useReader } from './store.ts'
+import { failed, openConsole, openData, renamed, resolveDs, saving, sources, type Tab, toast, useCell, useReader } from './store.ts'
 
 /** Runs statements one by one on a connection of their own, after showing them. */
 export async function runSql(
@@ -51,17 +51,26 @@ export async function runSql(
     }
     // Said in either case: some connections begin with manual commits, and nobody would commit this one.
     await call('tx.mode', { ...at, mode: whole ? 'manual' : 'auto' })
-    const s = await follow(
-      await call('exec.start', {
-        ...at,
-        maxRows: 100,
-        statements: statements.map((text) => ({ text })),
-        ...(o.schema ? { schema: o.schema } : {})
-      })
+    const s = await saving(t('正在執行…', 'Running…'), async (_, as) =>
+      follow(
+        as(
+          await call('exec.start', {
+            ...at,
+            maxRows: 100,
+            statements: statements.map((text) => ({ text })),
+            ...(o.schema ? { schema: o.schema } : {})
+          })
+        )
+      )
     )
     const bad = s.statements.find((x) => x.error),
       done = s.statements.findIndex((x) => x.error)
-    if (whole) await call('tx.finish', { ...at, how: s.error || bad ? 'rollback' : 'commit' })
+    if (whole)
+      await saving(
+        t('正在提交…', 'Committing…'),
+        (run) => call('tx.finish', { ...at, how: s.error || bad ? 'rollback' : 'commit', run }),
+        true
+      )
     if (s.error || bad) {
       failed(
         new ApiError(
@@ -215,6 +224,9 @@ export function Ddl({ tab }: { tab: Extract<Tab, { kind: 'ddl' }> }) {
               </tbody>
             </table>
           </div>
+          {info.unknown && !(info.spare && isJdbc(ds!.kind)) && (
+            <p class="warn-t">{t('這張資料表的結構讀不完整', 'The structure of this table could not be read completely')}</p>
+          )}
           {info.indexes.length > 0 && (
             <>
               <h4>
@@ -305,7 +317,7 @@ function TableForm({
 }) {
   const old = 'columns' in from ? from : undefined,
     d = DIALECTS[ds.kind],
-    types = d.types
+    types = DIALECTS[written(ds.kind)].types
   const [name, setName] = useState(old?.name ?? ''),
     [comment, setComment] = useState(old?.comment ?? ''),
     [tab, setTab] = useState<'columns' | 'indexes' | 'fks' | 'sql'>('columns'),
@@ -334,6 +346,8 @@ function TableForm({
     setPk([...p, ...c])
     setPart(p.length)
   }
+  // By the names they have now.
+  const down = (old?.primaryKey?.desc ?? []).flatMap((n) => cols.find((c) => c.was === n)?.name ?? []).filter((n) => pk.includes(n))
   const edit: TableEdit = {
     ...(old ?? {}),
     ...(from.schema ? { schema: from.schema } : {}),
@@ -345,7 +359,11 @@ function TableForm({
     ...(comment ? { comment } : {}),
     ...(pk.length
       ? {
-          primaryKey: { ...(old?.primaryKey?.name ? { name: old.primaryKey.name } : {}), columns: pk },
+          primaryKey: {
+            ...(old?.primaryKey?.name ? { name: old.primaryKey.name } : {}),
+            columns: pk,
+            ...(down.length ? { desc: down } : {})
+          },
           ...(cql ? { partition: part } : {})
         }
       : {})
@@ -425,7 +443,7 @@ function TableForm({
       <div class="form" style={{ marginBottom: 8 }}>
         <label>{t('名稱', 'Name')}</label>
         <input class="in" value={name} onInput={(e) => setName(e.currentTarget.value)} />
-        {ds.kind !== 'sqlite' && ds.kind !== 'sqlserver' && ds.kind !== 'jdbc' && (
+        {ds.kind !== 'sqlite' && ds.kind !== 'sqlserver' && !isJdbc(ds.kind) && (
           <>
             <label>{t('註解', 'Comment')}</label>
             <input class="in" value={comment} onInput={(e) => setComment(e.currentTarget.value)} />

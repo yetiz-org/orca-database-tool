@@ -11,6 +11,8 @@ export const socketPath = (): string =>
   process.platform === 'win32' ? `\\\\.\\pipe\\orca-database-tools-${userInfo().username}` : join(folder(), 'mcp.sock')
 export const bridgePath = (): string => join(folder(), 'mcp.cjs')
 
+/** Longest message taken from an agent. */
+const LONGEST = 4 * 1048576
 /**
  * Plain Node without anything beside it. The plugin may start again while an agent goes on, so it connects anew; what was
  * asked meanwhile gets an error instead of no answer.
@@ -22,6 +24,7 @@ const open = new Set(), waiting = []
 let socket, tries = 0, rest = '', back = '', over = false
 const say = (id) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32000, message: 'Database Tools for Orca is not running. Open Orca and check that the plugin is on.' } }) + '\\n')
 const fail = () => { for (const id of open) say(id); open.clear() }
+const long = (id) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32600, message: 'This request is too long; the most is 4 MB' } }) + '\\n')
 const send = (line) => (socket ? socket.write(line + '\\n') : waiting.push(line))
 function connect() {
   const s = net.connect(at)
@@ -61,6 +64,7 @@ process.stdin.on('data', (d) => {
     if (!x.trim()) continue
     let m
     try { m = JSON.parse(x) } catch {}
+    if (x.length > ${LONGEST}) { if (m && m.id !== undefined) long(m.id); continue }
     if (m && m.id !== undefined && m.method) {
       if (!socket && tries > 20) { say(m.id); continue }
       open.add(m.id)
@@ -75,8 +79,6 @@ export interface Line {
   /** The folder the agent works in, by its own word. */ cwd: string
   send(message: unknown): void
 }
-/** Longest message taken from an agent. */
-const LONGEST = 4 * 1048576
 
 export class Link {
   private server: net.Server | undefined
@@ -132,9 +134,10 @@ export class Link {
       line: Line | undefined
     c.on('data', (d: string) => {
       rest += d
-      if (rest.length > LONGEST) return void c.destroy()
       const l = rest.split('\n')
       rest = l.pop()!
+      // The bridge hands on none like that.
+      if (rest.length > LONGEST) return void c.destroy()
       for (const x of l) {
         if (!x.trim()) continue
         let m: any

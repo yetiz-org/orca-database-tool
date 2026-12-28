@@ -11,7 +11,7 @@ process.on('exit', () => rmSync(dir, { recursive: true, force: true }))
 const KINDS = {
   postgres: { source: { ...at('postgres', 5432), user: 'postgres' }, schema: 'public' },
   cockroachdb: { source: { ...at('cockroach', 26257), user: 'root', database: 'defaultdb' }, schema: 'public' },
-  mysql: { source: { ...at('mysql', 3306), user: 'root', database: 'test' }, schema: 'test' },
+  mysql: { source: { ...at('mysql', 3306), user: 'root', database: 'app' }, schema: 'app' },
   sqlserver: { source: { ...at('mssql', 1433), user: 'sa', database: 'tempdb', ssl: { mode: 'require' as const } }, schema: 'dbo' },
   mariadb: { source: { ...at('mariadb', 3306), user: 'root', database: 'odbt_results' }, schema: 'odbt_results' },
   oracle: { source: { ...at('oracle', 1521), user: 'system', database: 'FREEPDB1' }, schema: 'SYSTEM' },

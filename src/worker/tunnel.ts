@@ -6,6 +6,7 @@ import type { Duplex } from 'node:stream'
 import ssh2 from 'ssh2'
 import type { DataSource, Secrets } from '../shared/types.ts'
 import { DbError } from './drivers/base.ts'
+import { unwatched } from './line.ts'
 import { type Seat, overOrca, overSsh } from './far.ts'
 import type { Mux } from './far/mux.ts'
 import type { Bench } from './far/workbench.ts'
@@ -25,7 +26,8 @@ export const expand = expandHome
 type Ssh = NonNullable<DataSource['ssh']>
 type Client = any
 /** An SSH host to go through, or several when its config says so, and what signs in there; or a machine that Orca has a terminal on. */
-export type Leg = { ssh: Ssh; secrets: Secrets } | { orca: Seat }
+export type Leg =
+  { ssh: Ssh; secrets: Secrets; /** Those of the alias, where they were looked up before. */ hosts?: SshHost[] } | { orca: Seat }
 /** One SSH server on the way, and the ways to sign in there. */
 interface Hop {
   host: string
@@ -158,8 +160,8 @@ async function hopOf(h: SshHost, secrets: Secrets, last: boolean): Promise<Hop> 
     throw new DbError(`SSH ${h.alias}: no way to sign in. ${notes.join('; ') || 'No key was found and no SSH agent is running'}`)
   return { host: h.host, port: h.port, ...(h.keyAlias ? { keyAlias: h.keyAlias } : {}), user: h.user, auth, notes }
 }
-/** Servers from the first jump to the host itself. */
-async function hopsOf(alias: string, secrets: Secrets, last = true, seen: string[] = []): Promise<Hop[]> {
+/** Servers from the first jump to the host itself, as ~/.ssh/config has them now. */
+export async function hostsOf(alias: string, last = true, seen: string[] = []): Promise<SshHost[]> {
   const m = /^(?:ssh:\/\/)?(?:([^@]+)@)?(\[[^\]]+\]|[^:]+)(?::(\d+))?$/.exec(alias),
     name = last ? alias : (m?.[2] ?? alias).replace(/^\[|\]$/g, '')
   if (seen.includes(name) || seen.length > 8) throw new DbError(`SSH ${name}: ProxyJump goes in a circle`)
@@ -167,13 +169,38 @@ async function hopsOf(alias: string, secrets: Secrets, last = true, seen: string
   if (!last && m?.[1]) h.user = m[1]
   if (!last && m?.[3]) h.port = Number(m[3])
   if (h.proxyCommand) throw new DbError(`SSH ${name}: ProxyCommand is not supported; use ProxyJump`)
-  const before: Hop[] = []
+  const before: SshHost[] = []
   // Only the first jump follows its own ProxyJump; the rest are reached from the one before.
   for (const [i, j] of h.jump.entries()) {
-    const via = await hopsOf(j, secrets, false, [...seen, name])
+    const via = await hostsOf(j, false, [...seen, name])
     before.push(...(i ? via.slice(-1) : via))
   }
-  return [...before, await hopOf(h, secrets, last)]
+  return [...before, h]
+}
+/** Every server on the way there. */
+export const wayOver = (hosts: SshHost[]): string => hosts.map((h) => `${h.user}@${h.host}:${h.port}`).join(' ')
+/** With the servers that names in ~/.ssh/config lead to now. This one look decides which tunnel it is, where that goes, and by what name the structure is kept. */
+export const looked = (legs: Leg[]): Promise<Leg[]> =>
+  Promise.all(
+    legs.map((l) =>
+      'orca' in l || !l.ssh.alias || l.hosts
+        ? l
+        : hostsOf(l.ssh.alias).then(
+            (hosts) => ({ ...l, hosts }),
+            () => l
+          )
+    )
+  )
+/** Tells one way from another: '' for none, and nothing where a name leads nowhere. A name may lead elsewhere tomorrow, and that of a machine may be the name of another one, too, so what is behind SSH is not taken for what Orca leads to. */
+export function wayThrough(legs: Leg[]): string | undefined {
+  const l = legs.map((x) =>
+    'orca' in x
+      ? `orca ${x.orca.id}`
+      : x.ssh.alias
+        ? x.hosts && `ssh ${wayOver(x.hosts)}`
+        : `ssh ${x.ssh.user?.trim()}@${x.ssh.host?.trim()}:${x.ssh.port || 22}`
+  )
+  return l.includes(undefined) ? undefined : l.join(' > ')
 }
 /** What was typed into the data source itself. */
 async function ownHop(ssh: Ssh, secrets: Secrets): Promise<Hop> {
@@ -229,34 +256,37 @@ async function signIn(hop: Hop, from: { client: Client; name: string } | undefin
       )
     })
     client.once('close', () => fail(refused ?? new DbError(`SSH ${where}: the server closed the connection`)))
-    client.connect({
-      host: hop.host,
-      port: hop.port,
-      username: hop.user,
-      ...(sock ? { sock } : {}),
-      readyTimeout: timeoutMs,
-      keepaliveInterval: 20000,
-      authHandler: hop.auth,
-      algorithms: { serverHostKey: hostKeyOrder(anyKey ? [] : known) },
-      hostVerifier: (key: Buffer, answer: (ok: boolean) => void) => {
-        const seen = (client.shown = fingerprint(key)),
-          said = judgeKey(key, known)
-        if (anyKey) {
-          if (known.some((k) => k.revoked && k.blob === key.toString('base64')))
-            refused = new DbError(`The SSH host key of ${where} is revoked in ~/.ssh/known_hosts (${seen}).`)
-        } else if (said === 'changed')
-          refused = new DbError(
-            `The SSH host key of ${where} does not match ~/.ssh/known_hosts (${seen}). If the change is expected, remove the old entry with ssh-keygen -R.`
-          )
-        else if (!said && mine && mine !== seen)
-          refused = new DbError(
-            `The SSH host key of ${where} changed (${seen}, was ${mine}). If the change is expected, forget the old key in this data source.`,
-            { code: 'SSH_HOST_KEY' }
-          )
-        else if (!said && !mine) first = seen
-        answer(!refused)
-      }
-    } as any)
+    // It asks by itself every 20 seconds.
+    unwatched(() =>
+      client.connect({
+        host: hop.host,
+        port: hop.port,
+        username: hop.user,
+        ...(sock ? { sock } : {}),
+        readyTimeout: timeoutMs,
+        keepaliveInterval: 20000,
+        authHandler: hop.auth,
+        algorithms: { serverHostKey: hostKeyOrder(anyKey ? [] : known) },
+        hostVerifier: (key: Buffer, answer: (ok: boolean) => void) => {
+          const seen = (client.shown = fingerprint(key)),
+            said = judgeKey(key, known)
+          if (anyKey) {
+            if (known.some((k) => k.revoked && k.blob === key.toString('base64')))
+              refused = new DbError(`The SSH host key of ${where} is revoked in ~/.ssh/known_hosts (${seen}).`)
+          } else if (said === 'changed')
+            refused = new DbError(
+              `The SSH host key of ${where} does not match ~/.ssh/known_hosts (${seen}). If the change is expected, remove the old entry with ssh-keygen -R.`
+            )
+          else if (!said && mine && mine !== seen)
+            refused = new DbError(
+              `The SSH host key of ${where} changed (${seen}, was ${mine}). If the change is expected, forget the old key in this data source.`,
+              { code: 'SSH_HOST_KEY' }
+            )
+          else if (!said && !mine) first = seen
+          answer(!refused)
+        }
+      } as any)
+    )
   }).catch((e) => {
     client.destroy()
     throw e
@@ -293,7 +323,11 @@ async function reach(legs: Leg[], keys: HostKeys, timeoutMs: number): Promise<Cl
           continue
         }
         const { ssh, secrets } = leg
-        for (const hop of ssh.alias ? await hopsOf(ssh.alias, secrets) : [await ownHop(ssh, secrets)]) {
+        const hosts = ssh.alias ? (leg.hosts ?? (await hostsOf(ssh.alias))) : [],
+          hops = ssh.alias
+            ? await Promise.all(hosts.map((h, i) => hopOf(h, secrets, i === hosts.length - 1)))
+            : [await ownHop(ssh, secrets)]
+        for (const hop of hops) {
           const from = chain.length ? { client: chain.at(-1), name } : undefined,
             seenFrom = i && /^(localhost|127\.|\[?::1)/i.test(hop.host) ? { seenFrom: exit! } : {}
           chain.push(await signIn({ ...hop, anyKey: !!ssh.ignoreHostKey, ...seenFrom }, from, keys, timeoutMs))

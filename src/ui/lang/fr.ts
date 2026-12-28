@@ -33,8 +33,8 @@ export default {
   Table: 'Table',
   '(whole schema)': '(tout le schéma)',
   'Close to agents': 'Ne plus autoriser les requêtes',
-  'Let agents query…': 'Autoriser les requêtes des agents…',
-  'Let agents query': 'Autoriser les requêtes des agents',
+  'MCP settings…': 'Réglages MCP…',
+  'MCP settings': 'Réglages MCP',
   Save: 'Enregistrer',
   'Agents on this computer can see the tables of the ticked connections and run queries that only read; anything that writes is refused. What they read becomes part of their conversation, and so goes to the model they use.':
     'Les agents de cet ordinateur peuvent voir les tables des connexions cochées et exécuter des requêtes qui ne font que lire ; toute écriture est refusée. Ce qu’ils lisent entre dans leur conversation et est donc envoyé au modèle qu’ils utilisent.',
@@ -237,6 +237,12 @@ export default {
   'Make a new schema': 'Créer un nouveau schéma',
   'Make a new database': 'Créer une nouvelle base de données',
   Tables: 'Tables',
+  Keywords: 'Mots-clés',
+  'The structure of this table could not be read completely': 'Impossible de lire toute la structure de cette table',
+  'The structure of {0} tables could not be read completely, and what is missing is not compared':
+    'Impossible de lire toute la structure de {0} tables : ce qui manque n’est pas comparé',
+  'The structure of {0} could not be read, so completion may lack columns: {1}':
+    'La structure de {0} n’a pas pu être lue ; des colonnes peuvent manquer dans la complétion : {1}',
   'All {0}': 'Toutes ({0})',
   Contents: 'Contenu',
   'With the rows': 'Avec les lignes',
@@ -931,15 +937,15 @@ export default {
   '{0} row': '{0} ligne',
   'The target data source is read-only': 'La source de données cible est en lecture seule',
   '\nNothing was saved.': '\nRien n’a été enregistré.',
-  '\nThe connection was lost while saving. Check the data before doing it again.':
-    '\nLa connexion a été perdue pendant l’enregistrement. Vérifiez les données avant de recommencer.',
+  '\nIt is not known whether this was saved. Check the data before doing it again.':
+    '\nOn ne sait pas si l’enregistrement a eu lieu. Vérifiez les données avant de recommencer.',
   '\nThe first $1 changes were saved.': '\nModifications enregistrées avant cela : $1.',
   '\n$1 rows before this were saved.': '\nLignes enregistrées avant cela : $1.',
   Cancelled: 'Annulé',
   'The connection to the database was lost': 'La connexion à la base de données a été perdue',
   'This session was closed': 'Cette session a été fermée',
-  'The query did not stop, so its connection was closed; an open transaction was not saved':
-    'La requête ne s’est pas arrêtée, sa connexion a donc été fermée ; une transaction ouverte n’a pas été enregistrée',
+  'The query did not stop, so its connection was closed, and what was not committed is gone. If it was saving something, check the data before doing it again.':
+    'La requête ne s’est pas arrêtée ; sa connexion a été fermée et ce qui n’était pas validé est perdu. Si elle enregistrait quelque chose, vérifiez les données avant de recommencer.',
   'To use an SSH tunnel, write the host and the port in the JDBC URL':
     'Pour utiliser un tunnel SSH, indiquez l’hôte et le port dans l’URL JDBC',
   'An SSH tunnel cannot be used with the option connectString; fill in host, port and service':
@@ -999,6 +1005,8 @@ export default {
   'A filter cannot contain comments': 'Un filtre ne peut pas contenir de commentaires',
   'Unclosed quote or comment in the filter': 'Guillemet ou commentaire non fermé dans le filtre',
   'Unbalanced parentheses in the filter': 'Parenthèses non appariées dans le filtre',
+  'The server closed the connection before the sign-in was over. Check the port':
+    'Le serveur a fermé la connexion avant la fin de l’authentification. Vérifiez le port',
   'The server accepted the connection but does not answer': 'Le serveur a accepté la connexion, mais ne répond pas',
   'There is no consistency level $1; use one of $2': 'Le niveau de cohérence $1 n’existe pas ; utilisez l’un de ceux-ci : $2',
   'Cassandra cannot cancel a running statement': 'Cassandra ne peut pas annuler une instruction en cours d’exécution',
@@ -1076,6 +1084,7 @@ export default {
   '$1 cannot cancel a running statement': '$1 ne peut pas annuler une instruction en cours d’exécution',
   'Already in $1: $2. Nothing was copied.': 'Déjà présent dans $1 : $2. Rien n’a été copié.',
   '\nThe $1 tables before it were copied and stay.': '\nTables copiées avant celle-ci, qui sont conservées : $1.',
+  '\nThe $1 statements before this were run.': '\nInstructions exécutées avant celle-ci : $1.',
   'Line $1: $2 is a command of psql only': 'Ligne $1 : $2 est une commande propre à psql',
   'Line $1: COPY … FROM stdin with options is not supported': 'Ligne $1 : COPY … FROM stdin avec des options n’est pas pris en charge',
   'Line $1: the rows of COPY do not end; the file may be incomplete':
@@ -1207,5 +1216,12 @@ export default {
   'Dump {0}': 'Exporter {0}',
   'Rename {0}': 'Renommer {0}',
   'Modify table {0}': 'Modifier la table {0}',
-  'Could not read {0}': 'Lecture impossible de {0}'
+  'Could not read {0}': 'Lecture impossible de {0}',
+  'Saving the changes…': 'Enregistrement des modifications…',
+  'Committing…': 'Validation en cours…',
+  'Rolling back…': 'Annulation en cours…',
+  'Importing…': 'Importation en cours…',
+  'Running…': 'Exécution en cours…',
+  'It has not stopped yet. Stop it again to end its connection.': 'Pas encore arrêté. Arrêtez de nouveau pour fermer la connexion.',
+  'The other computer cannot be reached any more': 'L’autre ordinateur n’est plus joignable'
 } as Record<string, string>

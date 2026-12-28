@@ -486,7 +486,8 @@ test('SQLite: a long query holds up nobody, and a stopped write leaves nothing',
     assert.ok(Date.now() - t0 < 600, 'the worker stays free')
     await h.m['job.cancel']({ id: job })
     const s = await soon(h.wait(job), 1500)
-    assert.equal(s.statements[0]?.error ?? s.error, 'Cancelled')
+    // It was ended from outside, so only looking tells whether that was just after its end.
+    assert.match(s.statements[0]?.error ?? '', /^Cancelled\nIt is not known whether this was saved\./)
     assert.deepEqual(await done('select a from t'), [[1]])
     await nap(4000)
     assert.deepEqual(await done('select a from t'), [[1]])
@@ -697,10 +698,11 @@ test('more ways to write a password or to leave read-only are caught', async () 
 test('SQLite: an endless query is really stopped, and lets go of the file', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'odbt-rg-')),
     h = await start(),
+    // Only those of this test, as others run at the same time.
     busy = () =>
-      execFileSync('ps', ['-eo', 'args'], { encoding: 'utf8' })
+      execFileSync('ps', ['-eo', 'ppid,args'], { encoding: 'utf8' })
         .split('\n')
-        .filter((l) => l.includes('sqlite-process') && !l.includes('ps -eo')).length,
+        .filter((l) => Number(/^\s*(\d+)/.exec(l)?.[1]) === process.pid && l.includes('sqlite-process')).length,
     before = busy()
   const go = (sql: string) => h.m['exec.start']({ ds: 'l', session: 's', maxRows: 10, statements: [{ text: sql }] }),
     run = async (sql: string) => {
@@ -715,7 +717,7 @@ test('SQLite: an endless query is really stopped, and lets go of the file', asyn
     const job = await go('update t set a = (with recursive r(i) as (select 1 union all select i + 1 from r) select count(*) from r)')
     await nap(300)
     await h.m['job.cancel']({ id: job })
-    assert.equal((await soon(h.wait(job), 1500)).statements[0]?.error, 'Cancelled')
+    assert.match((await soon(h.wait(job), 1500)).statements[0]?.error ?? '', /^Cancelled\nIt is not known whether this was saved\./)
     const t0 = Date.now()
     await run('update t set a = a + 1')
     assert.ok(Date.now() - t0 < 1500, 'the file is free at once')

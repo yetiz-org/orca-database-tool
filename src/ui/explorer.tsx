@@ -172,13 +172,13 @@ export function Explorer() {
     }
   }
   const load = (n: Node, again = false): Promise<void> | undefined => {
-    const at = { ds: n.ds?.id ?? '', ...(n.catalog ? { catalog: n.catalog } : {}) }
+    const at = { ds: n.ds?.id ?? '', ...(n.catalog ? { catalog: n.catalog } : {}), ...(again ? { fresh: true } : {}) }
     if (!again && data.has(n.key) && !(data.get(n.key) instanceof Error)) return undefined
     const d = n.ds && DIALECTS[n.ds.kind]
     if (n.type === 'source')
       return fetch_(n.key, async () =>
         d!.catalogs && (!n.ds!.database || n.ds!.databases)
-          ? { catalogs: await call('tree.catalogs', { ds: n.ds!.id }) }
+          ? { catalogs: await call('tree.catalogs', { ds: at.ds, ...(again ? { fresh: true } : {}) }) }
           : { schemas: await call('tree.schemas', at) }
       )
     if (n.type === 'catalog') return fetch_(n.key, async () => ({ schemas: await call('tree.schemas', at) }))
@@ -1223,7 +1223,7 @@ export function Explorer() {
     { label: t('從 .env 匯入…', 'Import from .env…'), icon: 'up', run: () => detectDialog() },
     ...(others ? [{ label: t('加入其他專案的連線…', 'Add from another project…'), icon: 'schema', run: () => othersDialog() }] : []),
     { label: t('連線存放位置…', 'Where connections are kept…'), icon: 'save', run: () => folderDialog() },
-    { label: t('讓 agent 查詢…', 'Let agents query…'), icon: 'bot', disabled: !allSources.value.length, run: () => agentsDialog() },
+    { label: t('MCP 設定…', 'MCP settings…'), icon: 'bot', disabled: !allSources.value.length, run: () => agentsDialog() },
     {
       label: t('比較結構', 'Compare structure'),
       icon: 'diff',

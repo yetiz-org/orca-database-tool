@@ -10,6 +10,7 @@ import {
   DIALECTS,
   fromThere,
   isCql,
+  isJdbc,
   isMy,
   isPg,
   kindOfType,
@@ -17,9 +18,12 @@ import {
   literal,
   paginate,
   qualify,
-  quoteId
+  quoteId,
+  spoken,
+  written,
+  stored
 } from '../shared/dialects.ts'
-import { classify, codeOnly, familyOf, hasComment, stripLeading } from '../shared/split.ts'
+import { classify, codeOnly, familyOf, hasComment, holds, stripLeading } from '../shared/split.ts'
 import { clock } from '../shared/clock.ts'
 import { plainSelect } from '../shared/lint.ts'
 import { countedBy, likeSql } from '../shared/filters.ts'
@@ -70,15 +74,30 @@ import { type Account, hasAccounts } from '../shared/admin.ts'
 import { NOWHERE, ORCA, baseId, goesTo, idAt, onLoopback, placeIn } from '../shared/places.ts'
 import { accountGrants, listAccounts } from './accounts.ts'
 import { type DataDiff, DataDiffer, type DiffStatus, diffChanges, stillSame } from './datadiff.ts'
-import { DbError, type Connection, type Driver, query, within, tryQuery, theirsOf } from './drivers/base.ts'
+import {
+  DbError,
+  type Connection,
+  type Driver,
+  UNSURE,
+  around,
+  commit,
+  doubtful,
+  query,
+  within,
+  tryQuery,
+  theirsOf,
+  unsure
+} from './drivers/base.ts'
 import { downloadJars, missingJars } from './drivers/jdbc.ts'
 import { type Machine, hasTerminal, isNamed, proofOf, seatOf, waysTo, whoCommand } from './machine.ts'
 import { Projects, gitDir, repoOf } from './projects.ts'
 import { Kept, Results, trimPage } from './results.ts'
-import { type Opened, Sessions, firstMode, guard, hasTx, openConnection } from './sessions.ts'
-import { leave } from './far.ts'
+import { Line } from './line.ts'
+import { unreadOf } from '../shared/diff.ts'
+import { type Opened, type Session, Sessions, firstMode, guard, hasTx, legsOf, openConnection } from './sessions.ts'
+import { type Seat, leave } from './far.ts'
 import { WORKBENCH, benchFile, makeBench } from './far/workbench.ts'
-import { type Leg, NoExit, openTunnel, runAt } from './tunnel.ts'
+import { type Leg, NoExit, looked, openTunnel, runAt, wayThrough } from './tunnel.ts'
 import { SharedFolder, alone, answered, foldersFrom, isFolder } from './shared-folder.ts'
 import { sshHosts } from './ssh-config.ts'
 import {
@@ -97,7 +116,8 @@ import {
   fitValues,
   translateTable
 } from './transfer.ts'
-import { dump } from './dump.ts'
+import { definition, dump } from './dump.ts'
+import { Structures, type Where } from './structure.ts'
 import { type Copied, KINDS, addExtras, addTypes, relations } from './extras.ts'
 import { fromBytes, moved, Script, unowned, utf8 } from './script.ts'
 
@@ -114,6 +134,7 @@ export interface Host {
   post(event: string, payload: any): void
   status(text: string, tone: 'neutral' | 'warning'): void
   log(message: string): void
+  /** The folder for the structure of databases; without one it is not kept. */ structures?: string
   /** On the desktop, if the person allows it. */
   notify(title: string, body: string): void
   workspaces(): Promise<
@@ -138,6 +159,12 @@ interface Job {
   cancel: () => Promise<void>
   wake: (() => void)[]
   cancelled: boolean
+  /** The connections of its own, and those on their way. */
+  live: Opened[]
+  opening: Set<Line>
+  /** What is there already when it is stopped now. */ stays?: string
+  /** When it was stopped first. */
+  stopping?: number
   seen?: boolean
   finishedAt?: number
   ended: Promise<void>
@@ -156,6 +183,7 @@ interface Found {
   /** The machine. */ name?: string
   at?: Machine
   alias?: string
+  /** Where that host led when it was found. */ proof?: string
   address?: string
   /** Another machine answers at that address. */ other?: boolean
   why?: string[]
@@ -163,6 +191,49 @@ interface Found {
 
 const SECRET_FIELDS = ['password', 'sshPassword', 'sshPassphrase', 'options'] as const,
   HOST_FIELDS = ['sshPassword', 'sshPassphrase'] as const
+
+/** Goes back to a savepoint. A stop that comes late may meet this, too. */
+/** Where only what was done last should have been taken back. */
+const STUCK = '\nThe transaction could not be set back to where it was before this. Roll it back, and do its work again.'
+/** More worth telling than that it was stopped. */
+const stuck = (e: any): Error => Object.assign(around(e, e.message + STUCK), { stuck: true })
+async function wentBack(conn: Connection, sql: string): Promise<boolean> {
+  for (let n = 0; n < 3; n++)
+    try {
+      await conn.run(sql, quiet)
+      return true
+    } catch {
+      if (!conn.open) return false
+    }
+  return false
+}
+/** Something the person did not ask for, or only wants to see. In PostgreSQL an error in it would end the transaction that is open. */
+async function aside<T>(s: Session, c: Connection, kind: DbKind, look: () => Promise<T>): Promise<T> {
+  if (written(kind) !== 'postgres' && kind !== 'cockroachdb') return look()
+  if (!s.inTx) return look()
+  const release = () => s.hold(() => c.run('RELEASE SAVEPOINT odbt_look', quiet))
+  await s.hold(() => c.run('SAVEPOINT odbt_look', quiet))
+  try {
+    const r = await look()
+    await release()
+    return r
+  } catch (e: any) {
+    const back =
+      (await s.hold(() => wentBack(c, 'ROLLBACK TO SAVEPOINT odbt_look'))) &&
+      (await release().then(
+        () => true,
+        () => false
+      ))
+    throw back || !c.open ? e : stuck(e)
+  }
+}
+/** Whether Oracle can take a statement back by itself, within a transaction. */
+const takesBack = (sql: string): boolean => /^(insert|update|delete|merge|with|begin|declare|call|<<)/i.test(stripLeading(sql, 'oracle'))
+
+const aliasLeg = (alias: string, secrets: Secrets = {}): Extract<Leg, { secrets: Secrets }> => ({
+  ssh: { enabled: true, host: '', port: 22, user: '', auth: 'key', alias },
+  secrets
+})
 
 export class Service {
   /** Changes with every worker start, so a panel can tell its sessions are gone. */
@@ -215,32 +286,24 @@ export class Service {
   /** Tabs for the main area of a workspace, until a workbench there takes them. */
   private waiting: { ws: string; tabs: unknown[] } | undefined
   /** Reads of a table that can still be stopped, by the name the page gave them. */
-  private readonly reads = new Map<string, (force?: boolean) => Promise<boolean>>()
+  /** How to stop what runs, by the name that who asked for it gave it. */
+  private readonly stops = new Map<string, (force?: boolean) => Promise<boolean>>()
   /** Workbench files being made on other machines, by workspace. */
   private readonly making = new Map<string, Promise<void>>()
   readonly files = new Files()
   readonly sessions: Sessions
-  private readonly imports = new Map<
-    string,
-    {
-      writer: RowWriter
-      conn: Connection
-      tx: boolean
-      /** Takes the table back that was made for this import. */ made?: string
-      release: () => void
-      tail: Promise<void>
-    }
-  >()
+  private readonly imports = new Map<string, Import>()
   private history: HistoryItem[] = []
   private marks: Marks = { pins: [], recent: [], queries: [] }
   private marking: Promise<unknown> = Promise.resolve()
   private looks: Record<string, { at: number; look: TableLook }> = {}
   /** The connections agents may read, on this computer only: a shared folder must not open one here. */
   private toAgents: string[] = []
+  private writing: Promise<unknown> = Promise.resolve()
   readonly agents = new Agents(
     {
       sources: (cwd) => this.agentSources(cwd),
-      connect: (s, catalog) => this.connect(s, catalog),
+      connect: (s, catalog, line) => this.connect(s, catalog, undefined, line),
       remember: (h) => this.remember(h),
       log: (m) => this.host.log(m)
     },
@@ -248,10 +311,12 @@ export class Service {
   )
   private saving: Promise<void> = Promise.resolve()
 
+  private readonly structures: Structures
   constructor(private readonly host: Host) {
+    this.structures = new Structures(host.structures, host.storage)
     this.sessions = new Sessions(
       (id) => this.source(id),
-      (s, catalog) => this.connect(s, catalog),
+      (s, catalog, line) => this.connect(s, catalog, undefined, line),
       this.hostKeys,
       () => this.announce()
     )
@@ -288,6 +353,7 @@ export class Service {
     this.looks = ((await this.host.storage.get('looks')) as Service['looks'] | null) ?? {}
     this.toAgents = ((await this.host.storage.get('agents')) as string[] | null) ?? []
     this.announce()
+    void this.structures.sweep(this.raw.map((s) => s.id))
   }
   private last = ''
   private announce(): void {
@@ -310,7 +376,7 @@ export class Service {
   private source(id: string): DataSource {
     const s = this.sources.find((x) => x.id === baseId(id))
     if (!s) throw new DbError('This data source no longer exists', { code: 'NO_SOURCE' })
-    return { ...s, id }
+    return { ...spoken(s), id }
   }
 
   // ---- data sources ------------------------------------------------------
@@ -385,9 +451,10 @@ export class Service {
       .catch((e: Error) => {
         f.why = [e.message]
       })
-      .then(() => {
+      .then(async () => {
         f.busy = false
         f.since = Date.now()
+        await this.astray(place).catch(() => {})
         this.host.post('sources', {})
         // Orca could not tell. What is in view asks again; to go on signing in where that failed is left to the person.
         if (f.name) return
@@ -438,6 +505,7 @@ export class Service {
         proven: [...new Set([...(r.proven ?? []), one.proof])]
       }))
       f.alias = one.alias
+      f.proof = one.proof
       // Passwords from before may be there by the name of the host, if it led to this machine then, too.
       if (!before.hosts.includes(one.alias) || before.proven?.includes(one.proof)) key = one.alias
     } else {
@@ -460,6 +528,7 @@ export class Service {
         x.since = Date.now()
       }
     this.host.post('sources', {})
+    await this.astray(place)
     return true
   }
   /** Forgets the SSH host found for a place when ~/.ssh/config leads it elsewhere now. */
@@ -467,7 +536,7 @@ export class Service {
     const f = this.found.get(place)
     if (!f?.at || !f.alias || f.alias === ORCA || this.picked(place) !== undefined) return
     const proof = await proofOf(f.at, f.alias)
-    if (!this.routes.proven?.includes(proof) && this.found.get(place) === f) this.found.delete(place)
+    if ((proof !== f.proof || !this.routes.proven?.includes(proof)) && this.found.get(place) === f) this.found.delete(place)
   }
   /** SSH is faster, so while Orca stands in for it, it is tried again now and then, beside what goes on. */
   private retrySsh(place: string): void {
@@ -502,8 +571,9 @@ export class Service {
       ? this.find(placeIn(s.id), 3000)
       : undefined
   }
+  /** All that are being opened, whoever asked for them. */ private readonly coming = new Set<Line>()
   /** The one way to a database. */
-  private async connect(s: DataSource, catalog?: string, given = () => this.secretsOf(s)): Promise<Opened> {
+  private async connect(s: DataSource, catalog?: string, given = () => this.secretsOf(s), line = new Line()): Promise<Opened> {
     const place = placeIn(s.id)
     if (!s.direct) await this.checkFound(place)
     const lost = this.lost(s)
@@ -515,7 +585,17 @@ export class Service {
     return this.over(place, way, (exit) => {
       // The passwords are those for the machine it was then.
       if (this.keyOf(place) !== key) throw new DbError('The way to this machine was changed meanwhile; try again')
-      return openConnection(s, secrets, catalog, exit, this.sessions.tunnels)
+      // Nobody is left to close what opens after the end.
+      const ended = () => new DbError('This session was closed', { code: 'CLOSED' })
+      if (this.stopped) throw ended()
+      this.coming.add(line)
+      return openConnection(s, secrets, catalog, exit, this.sessions.tunnels, line)
+        .then(async (o) => {
+          if (!this.stopped) return o
+          await shut(o)
+          throw ended()
+        })
+        .finally(() => this.coming.delete(line))
     })
   }
   /** Goes that way, and over Orca when nobody chose it and it leads nowhere. */
@@ -528,11 +608,15 @@ export class Service {
       return go(ORCA)
     }
   }
+  /** The machines that a terminal of Orca led to, by place. */
+  private readonly seats = new Map<string, string>()
   private async terminalAt(place: string): Promise<Leg> {
     try {
       const m = this.found.get(place)?.at ?? (await this.host.machineOf(place, this.routes.machines?.[place]))
       if (!m) throw new Error('Orca does not say which machine this workspace is on')
-      return { orca: await seatOf(m, place) }
+      const seat = await seatOf(m, place)
+      this.seats.set(place, seat.id)
+      return { orca: seat }
     } catch (e: any) {
       throw new NoExit(e.message)
     }
@@ -546,7 +630,7 @@ export class Service {
       const v = given[f] ?? (await this.secret(`host:${alias}.${f}`))
       if (v) secrets[f] = v
     }
-    return { ssh: { enabled: true, host: '', port: 22, user: '', auth: 'key', alias }, secrets }
+    return aliasLeg(alias, secrets)
   }
   /** The name a secret is kept by. On another machine localhost is another server, so what signs in there is kept apart. */
   private secretName(s: DataSource, f: keyof Secrets): string {
@@ -654,7 +738,7 @@ export class Service {
         if (this.late.has(s.id))
           throw new DbError('This connection was changed on another computer; end its transaction here first', { code: 'IN_TX_LATE' })
         changed.set(s.id, password?.id === s.id ? { password: password.has } : {})
-        return this.projects.stored(s, was?.projects)
+        return this.projects.stored(stored(s), was?.projects)
       })
       const gone = this.raw.filter((s) => !raw.some((x) => x.id === s.id)).map((s) => s.id)
       if (this.folder) await answered(this.folder.write(raw, changed, gone))
@@ -708,7 +792,11 @@ export class Service {
       await this.host.storage.set('dataSources', raw)
       for (const s of before) {
         const next = raw.find((x) => x.id === s.id)
-        if (!next || !isDeepStrictEqual(wire(next), wire(s))) this.sessions.closeWhere((d) => baseId(d) === s.id)
+        if (!next || !isDeepStrictEqual(wire(next), wire(s))) {
+          this.sessions.closeWhere((d) => baseId(d) === s.id)
+          void this.structures.forget(s.id, !next)
+          this.host.post('structure', { ds: s.id, gone: true })
+        }
       }
     } else if (was === JSON.stringify([this.trouble, this.odd])) return
     this.host.post('sources', {})
@@ -729,7 +817,7 @@ export class Service {
       void this.pull()
       return {
         epoch: this.epoch,
-        sources: sources.map((s) => ({ ...s, id: idAt(s.id, at) })),
+        sources: sources.map((s) => ({ ...spoken(s), id: idAt(s.id, at) })),
         /** The machine what is opened here goes out from: `by` is the SSH host that leads there, '' when connections go out from this computer all the same, null when that is not known. `machine`: the name of the machine, when nobody chose the host. `why`: what went wrong with those that were tried. `address`: where Orca reaches it; `other`: but another machine answers there. */
         at: {
           place: at,
@@ -785,7 +873,11 @@ export class Service {
         secrets.password === undefined || names[0]![1].includes('@') ? undefined : { id: s.id, has: !!secrets.password }
       )
       const kept = await this.keepSecrets(source, names, secrets)
-      if (!same) this.sessions.closeWhere((d) => baseId(d) === s.id)
+      if (!same) {
+        this.sessions.closeWhere((d) => baseId(d) === s.id)
+        await this.structures.forget(s.id)
+        this.host.post('structure', { ds: s.id, gone: true })
+      }
       this.host.post('sources', {})
       this.host.post('saved', { id: s.id })
       return { source: { ...s, id: source.id }, kept }
@@ -859,6 +951,7 @@ export class Service {
       // A query is worth something without its connection.
       await this.mark({ pins: this.marks.pins.filter((x) => x.ds !== id), recent: this.marks.recent.filter((x) => x.ds !== id) })
       this.sessions.closeWhere((d) => baseId(d) === id)
+      await this.structures.forget(id, true)
       for (const name of this.secretNames(id)) await this.keepSecret(name, undefined)
       await this.keepEntered(Object.fromEntries(this.secretNames(id).map((name) => [name, undefined])))
       this.host.post('sources', {})
@@ -968,7 +1061,11 @@ export class Service {
       const key = this.keyOf(p.place)
       if (p.alias && !this.routes.hosts.includes(key)) await this.keepRoutes((r) => ({ hosts: [...r.hosts, key] }))
       for (const place of this.found.keys()) if (this.machine(place) === machine) this.found.delete(place)
-      if (was !== this.wayTo(p.place)) this.sessions.closeWhere(here)
+      if (was !== this.wayTo(p.place)) {
+        this.sessions.closeWhere(here)
+        // Only what goes out from there; the others stay as they are.
+        this.unlead((at, _, s) => this.machine(at) === machine && !s.direct && fromThere(s.kind))
+      }
       await this.find(p.place, 0)
       this.host.post('sources', {})
     },
@@ -1021,25 +1118,83 @@ export class Service {
       }).id,
 
     // ---- explorer --------------------------------------------------------
-    'tree.catalogs': (p: { ds: string }) =>
-      this.meta(p.ds, undefined, async (c, d) => (d.catalogs ? this.chosen(p.ds, await d.catalogs(c)) : [])),
-    'tree.schemas': (p: { ds: string; catalog?: string }) =>
-      this.meta(p.ds, p.catalog, async (c, d) => (d.catalogs ? d.schemas(c) : this.chosen(p.ds, await d.schemas(c)))),
-    'tree.objects': (p: { ds: string; catalog?: string; schema: string }) => this.meta(p.ds, p.catalog, (c, d) => d.objects(c, p.schema)),
+    // `fresh`: somebody asked to read it again, and with it what is kept of the structure.
+    'tree.catalogs': async (p: { ds: string; fresh?: boolean }) => {
+      if (p.fresh) {
+        this.structures.outdate(p.ds)
+        this.host.post('structure', { ds: p.ds })
+      }
+      return this.meta(p.ds, undefined, async (c, d) => (d.catalogs ? this.chosen(p.ds, await d.catalogs(c)) : []))
+    },
+    'tree.schemas': async (p: { ds: string; catalog?: string; fresh?: boolean }) => {
+      if (p.fresh) this.structures.outdate(p.ds)
+      const l = await this.meta(p.ds, p.catalog, async (c, d) => (d.catalogs ? d.schemas(c) : this.chosen(p.ds, await d.schemas(c))))
+      if (p.fresh) this.host.post('structure', { ds: p.ds, ...(p.catalog ? { catalog: p.catalog } : {}), schemas: l })
+      this.learn(p.ds, p.catalog, l, p.fresh)
+      return l
+    },
+    'tree.objects': async (p: { ds: string; catalog?: string; schema: string; fresh?: boolean }) => {
+      if (p.fresh) {
+        this.structures.outdate(p.ds, p)
+        this.learn(p.ds, p.catalog, [{ name: p.schema, current: true }], true)
+      }
+      return this.meta(p.ds, p.catalog, (c, d) => d.objects(c, p.schema))
+    },
     'tree.table': (p: { ds: string; ref: ObjRef }) =>
       this.meta(p.ds, p.ref.catalog, async (c, d) => (await d.describe(c, p.ref.schema ?? '', p.ref.name))[0] ?? null),
-    'tree.model': (p: { ds: string; catalog?: string; schema: string }) => this.meta(p.ds, p.catalog, (c, d) => d.describe(c, p.schema)),
+    'tree.model': async (p: { ds: string; catalog?: string; schema: string }): Promise<TableInfo[]> => {
+      const w = await this.placed(p.ds, p.catalog, p.schema),
+        theirs = this.reading.get(this.readAs(w)),
+        tables = this.readSchema(w),
+        // Of the same session it is as if it had asked itself.
+        shared = tables === theirs?.tables && theirs.purpose !== 'meta'
+      try {
+        return await tables
+      } catch (e: any) {
+        // Who disconnects ends it for everybody, and nobody connects again for it. What went wrong on another connection may work on this one.
+        if (!shared || this.stopped || e.code === 'CLOSED') throw e
+        return this.describe(p.ds, p.catalog, p.schema)
+      }
+    },
+    /** The same as it was read last, without asking the database. `have`: the time of the one that is there already, which then comes without its tables. */
+    'tree.kept': async (p: {
+      ds: string
+      catalog?: string
+      schema: string
+      have?: number
+    }): Promise<{ at: number; old: boolean; tables?: TableInfo[] } | null> => {
+      // Before it is known what leads there, nothing is known of what is there.
+      await this.found.get(placeIn(p.ds))?.done
+      const w = await this.whereIs(p.ds, p.catalog, p.schema)
+      if (w.way === undefined) return null
+      this.led(p.ds, p.catalog, w.way)
+      const k = await this.structures.get(w)
+      return k ? { at: k.at, old: k.old, ...(k.at === p.have ? {} : { tables: k.tables }) } : null
+    },
+    /** Something in the database was changed, in whichever schema: what is shown of it is read again, the rest when it is used. */
+    'tree.changed': async (p: { ds: string }) => {
+      this.structures.outdate(p.ds)
+      this.host.post('structure', { ds: p.ds })
+    },
     ddl: (p: { ds: string; ref: ObjRef }) =>
       this.meta(p.ds, p.ref.catalog, async (c, d) => {
-        const own = await d.ddl?.(c, p.ref)
+        const own = await d.ddl?.(c, p.ref),
+          { kind } = this.source(p.ds)
         if (own) return own
         if (p.ref.kind !== 'table' && p.ref.kind !== 'collection')
-          return `-- ${DIALECTS[this.source(p.ds).kind].label}: no definition available for this ${p.ref.kind}`
-        const t = (await d.describe(c, p.ref.schema ?? '', p.ref.name))[0]
-        if (!t) throw new DbError(`${p.ref.name} was not found`)
-        return createTable(this.source(p.ds).kind, t)
-          .map((s) => s + ';')
-          .join('\n\n')
+          return `-- ${DIALECTS[kind].label}: no definition available for this ${p.ref.kind}`
+        // Names are written with their schema then, and mean the same elsewhere.
+        const path = /^(postgres|greenplum)$/.test(written(kind))
+          ? (await query(c, "SELECT current_setting('search_path') AS p, set_config('search_path', 'pg_catalog', false) AS x"))[0]?.['p']
+          : undefined
+        try {
+          const t = (await d.describe(c, p.ref.schema ?? '', p.ref.name))[0]
+          if (!t) throw new DbError(`${p.ref.name} was not found`)
+          const sql = (await definition(c, kind, p.ref.schema ?? '', t)).map((s) => s + ';').join('\n\n')
+          return t.unknown ? `-- Could not be read: ${unreadOf(t)}.\n${sql}` : sql
+        } finally {
+          if (path !== undefined) await query(c, `SELECT set_config('search_path', ${literal('postgres', path)}, false) AS x`)
+        }
       }),
 
     // ---- console ---------------------------------------------------------
@@ -1059,7 +1214,8 @@ export class Service {
         began = Date.now()
       for (const x of p.statements) guard(source, x.text)
       const all = p.statements.flatMap((x) => Array.from({ length: x.repeat ?? 1 }, () => x))
-      let mine = false
+      let mine = false,
+        /** What runs now is there for good once it is done. */ saving = false
       const job = this.job(
         (j) =>
           s
@@ -1071,7 +1227,8 @@ export class Service {
                   const t0 = performance.now(),
                     out: StatementResult = { sql: x.text, ms: 0 }
                   j.state.statements.push(out)
-                  let stored: ReturnType<Results['create']> | undefined
+                  let stored: ReturnType<Results['create']> | undefined,
+                    back = false
                   const finish = () => {
                     if (stored)
                       out.result = { id: stored.id, columns: stored.columns, rowCount: stored.rows.length, truncated: stored.truncated }
@@ -1079,9 +1236,23 @@ export class Service {
                   try {
                     if (
                       !/^\s*(begin|start\s|commit|rollback|end|abort)\b/i.test(stripLeading(x.text, familyOf(source.kind))) ||
-                      source.kind === 'oracle'
+                      familyOf(source.kind) === 'oracle'
                     )
                       await s.ensureTx(conn)
+                    saving =
+                      !classify(x.text, source.kind).read &&
+                      (!s.inTx || !holds(x.text, source.kind) || /^(commit|end)\b/i.test(stripLeading(x.text, familyOf(source.kind))))
+                    // A stop meets Oracle just as the statement is done, and nothing tells: in a transaction it would stay.
+                    if (s.inTx && written(source.kind) === 'oracle' && takesBack(x.text)) {
+                      await conn.run('SAVEPOINT odbt_statement', quiet).catch((e) => {
+                        // Nothing of it was begun.
+                        e.lost = false
+                        throw e
+                      })
+                      back = true
+                      if (j.cancelled) throw new DbError('Cancelled')
+                    }
+                    if (j.cancelled) throw new DbError('Cancelled')
                     const info = await conn.run(
                       x.text,
                       {
@@ -1119,12 +1290,21 @@ export class Service {
                     // USE and SET search_path move the default away from the one picked in the toolbar.
                     if (/^\s*(use|set|alter\s+session)\b/i.test(x.text)) s.forgetSchema()
                   } catch (e: any) {
+                    if (back && j.cancelled && conn.open) {
+                      // It may have committed on its way.
+                      e.lost = !(await wentBack(conn, 'ROLLBACK TO SAVEPOINT odbt_statement'))
+                    }
                     s.askTx(conn)
-                    out.error = j.cancelled ? 'Cancelled' : e.message
+                    // One that was stopped by the end of its connection may have been saving.
+                    const stopped = j.cancelled && (!doubtful(e, conn) || !(saving || s.inTx))
+                    out.error = stopped ? 'Cancelled' : e.message
                     if (e.pos) out.errorPos = e.pos
-                    const theirs = !j.cancelled && theirsOf(e)
+                    const theirs = !stopped && theirsOf(e)
                     if (theirs) out.theirs = theirs
+                    // In a transaction that went with its connection, what comes next is told so. One that is still open may have it.
+                    if (doubtful(e, conn) && e.code !== 'FORCED' && (saving || (conn.open && s.inTx))) out.error += UNSURE
                   }
+                  saving = false
                   out.ms = Math.round(performance.now() - t0)
                   this.remember({
                     at: Date.now(),
@@ -1138,7 +1318,7 @@ export class Service {
                   this.wake(j)
                   if (out.error && (!p.keepGoing || j.cancelled)) {
                     // Or everything after this would be read and not run, without a word.
-                    if (source.kind === 'sqlserver' && /\bset\s+noexec\s+on\b/i.test(x.text))
+                    if (written(source.kind) === 'sqlserver' && /\bset\s+noexec\s+on\b/i.test(x.text))
                       await conn.run('SET NOEXEC OFF', quiet).catch(() => {})
                     if (unsettled(all.slice(0, i).map((y) => stripLeading(y.text, familyOf(source.kind)))))
                       out.error +=
@@ -1153,6 +1333,10 @@ export class Service {
                 mine = true
               }
             )
+            .catch((e) => {
+              // Its connection was closed by somebody.
+              throw saving && e.code === 'CLOSED' ? unsure(e) : e
+            })
             .finally(() => {
               mine = false
             }),
@@ -1184,8 +1368,11 @@ export class Service {
       // The others that share it have to know.
       this.host.post('connections', this.sessions.stats())
     },
-    'tx.finish': async (p: { ds: string; catalog?: string; session: string; how: 'commit' | 'rollback' }) => {
-      await this.sessions.get(p.ds, p.catalog, `c:${p.session}`).finish(p.how)
+    /** To stop it is to end its connection: no database takes a commit back. */
+    'tx.finish': async (p: { ds: string; catalog?: string; session: string; how: 'commit' | 'rollback'; run?: string }) => {
+      const s = this.sessions.get(p.ds, p.catalog, `c:${p.session}`),
+        turn = new Turn()
+      await this.stoppable(p.run, () => turn.stop(() => s.giveUp()), turn.or(s.finish(p.how, turn.come)))
     },
     'session.state': async (p: { ds: string; catalog?: string; session: string }) => {
       const s = this.sessions.peek(p.ds, p.catalog, `c:${p.session}`)
@@ -1222,9 +1409,10 @@ export class Service {
       // A session that has ended is not begun again for this: what it was led to is gone with it.
       if (!q || s.readOnly || !editsResults(s.kind) || !this.sessions.peek(p.ds, p.catalog, `c:${p.session}`)?.connected)
         return Promise.resolve(null)
-      return this.sessions.get(p.ds, p.catalog, `c:${p.session}`).use(async (c, d) => {
-        const at = await whereIs(c, s.kind, q),
-          info = at && (await d.describe(c, at.schema, at.name))[0]
+      const session = this.sessions.get(p.ds, p.catalog, `c:${p.session}`)
+      return session.use(async (c, d) => {
+        const at = await aside(session, c, s.kind, () => whereIs(c, s.kind, q)),
+          info = at && (await aside(session, c, s.kind, () => d.describe(c, at.schema, at.name)))[0]
         if (!info || info.kind !== 'table') return null
         const all = info.columns.filter((x) => !x.invisible),
           of = (n: string) => info.columns.find((x) => x.name === n) ?? info.columns.find((x) => x.name.toLowerCase() === n.toLowerCase()),
@@ -1240,7 +1428,7 @@ export class Service {
           key,
           columns: once.map((n) => {
             const x = n === null ? undefined : info.columns.find((y) => y.name === n)
-            return x && !x.generated ? { name: x.name, type: x.type, kind: kindOfType(baseType(x)), nullable: x.nullable } : null
+            return x && !x.generated ? { name: x.name, type: x.type, kind: kindOfType(baseType(x), s.kind), nullable: x.nullable } : null
           }),
           keyAt: key.map((k) => once.indexOf(k))
         }
@@ -1254,15 +1442,16 @@ export class Service {
         read = classify(p.sql, source.kind).read
       if (p.analyze && !read && !isPg(source.kind)) throw new DbError('This would run the statement for real; use Explain Plan')
       if (p.analyze) guard(source, p.sql)
-      return this.sessions.get(p.ds, p.catalog, `c:${p.session}`).use(async (c, d) => {
-        if (!d.explain) throw new DbError(`${DIALECTS[source.kind].label} has no plan to show here`)
-        if (!p.analyze || read) return d.explain(c, p.sql, p.analyze)
+      const session = this.sessions.get(p.ds, p.catalog, `c:${p.session}`)
+      return session.use(async (c, d) => {
+        const { explain } = d
+        if (!explain) throw new DbError(`${DIALECTS[source.kind].label} has no plan to show here`)
+        if (!p.analyze || read) return aside(session, c, source.kind, () => explain(c, p.sql, p.analyze))
         // EXPLAIN ANALYZE runs the statement; a savepoint would do too, but an own transaction cannot leak.
-        const s = this.sessions.get(p.ds, p.catalog, `c:${p.session}`)
-        if (s.inTx) throw new DbError('Commit or roll back before analysing a statement that writes')
+        if (session.inTx) throw new DbError('Commit or roll back before analysing a statement that writes')
         await c.begin!()
         try {
-          return await d.explain(c, p.sql, true)
+          return await explain(c, p.sql, true)
         } finally {
           await c.rollback!()
         }
@@ -1282,19 +1471,24 @@ export class Service {
       const j = this.jobs.get(p.id)
       if (j) j.seen = true
     },
-    'job.cancel': async (p: { id: string }) => {
+    /** Resolves to whether it has ended. A second time, some seconds later, ends its connection. */
+    'job.cancel': async (p: { id: string }): Promise<boolean> => {
       const j = this.jobs.get(p.id)
-      if (j && !j.state.done) {
-        j.cancelled = true
-        await j.cancel()
-      }
+      if (!j || j.state.done) return true
+      j.cancelled = true
+      for (const l of j.opening) l.cut()
+      if (j.stopping && Date.now() - j.stopping > 3000) for (const o of j.live) o.cut()
+      j.stopping ??= Date.now()
+      await within(j.cancel(), 5000)
+      await within(j.ended, 3100)
+      return j.state.done
     },
 
     // ---- table data ------------------------------------------------------
     'data.page': (p: PageRequest & { ds: string; run?: string }) =>
       this.read(p, (c, d, going) => this.page(this.source(p.ds), c, d, p, going)),
-    /** Ends a read, also one that waits for its turn. The others on the same connection go on. False when it goes on, too, as an open transaction could be lost with it; `force` says to do it all the same. */
-    'data.stop': async (p: { run: string; force?: boolean }): Promise<boolean> => (await this.reads.get(p.run)?.(p.force)) ?? true,
+    /** Ends a read, an edit, a commit or an import, also one that waits for its turn. The others on the same connection go on. False when it goes on, too, as an open transaction could be lost with it; `force` says to do it all the same. */
+    'data.stop': async (p: { run: string; force?: boolean }): Promise<boolean> => (await this.stops.get(p.run)?.(p.force)) ?? true,
     'data.count': (p: { ds: string; ref: ObjRef; where?: string; run?: string }) =>
       this.read(p, async (c, d) => {
         const s = this.source(p.ds)
@@ -1404,6 +1598,7 @@ export class Service {
       types?: Record<string, string>
       dryRun?: boolean
       /** The console they are made in, so that they go into its transaction. */ session?: string
+      run?: string
     }) => this.changes(p),
 
     // ---- transfer --------------------------------------------------------
@@ -1421,128 +1616,120 @@ export class Service {
       const source = this.source(p.ds),
         f = p.from
       if (f.type === 'sql') guard({ ...source, readOnly: true }, f.sql)
-      let live: Connection | undefined
-      return this.job(
-        async (j) => {
-          const file = await this.files.create(p.name.replace(/[\\/:*?"<>|\x00-\x1f]/g, '_')),
-            out = new Out(file.path)
-          const sink = fileSink(out, { ...p.options, kind: source.kind }, (n) => {
-            this.progress(j, String(n))
-            if (j.cancelled) throw new DbError('Cancelled')
-          })
-          try {
-            if (f.type === 'rows') {
-              sink.columns(f.columns)
-              await sink.rows(f.rows)
-            } else if (f.type === 'result') {
-              const r = this.results.get(f.id),
-                rows = f.rows ? f.rows.map((i) => r.rows[i]!).filter(Boolean) : r.rows
-              sink.columns(r.columns)
-              for (let i = 0; i < rows.length; i += 1000) await sink.rows(rows.slice(i, i + 1000))
-            } else {
-              // A connection of its own: a long export must not hold up the grids.
-              const catalog = f.type === 'table' ? f.ref.catalog : f.catalog
-              const o = await this.connect(source, catalog)
-              live = o.conn
-              try {
-                if (f.type === 'dump')
-                  await dump(o.conn, o.driver, source, f.schema, f.tables, f, out, (s) => {
-                    this.progress(j, s)
+      return this.job(async (j) => {
+        const file = await this.files.create(p.name.replace(/[\\/:*?"<>|\x00-\x1f]/g, '_')),
+          out = new Out(file.path)
+        const sink = fileSink(out, { ...p.options, kind: source.kind }, (n) => {
+          this.progress(j, String(n))
+          if (j.cancelled) throw new DbError('Cancelled')
+        })
+        try {
+          if (f.type === 'rows') {
+            sink.columns(f.columns)
+            await sink.rows(f.rows)
+          } else if (f.type === 'result') {
+            const r = this.results.get(f.id),
+              rows = f.rows ? f.rows.map((i) => r.rows[i]!).filter(Boolean) : r.rows
+            sink.columns(r.columns)
+            for (let i = 0; i < rows.length; i += 1000) await sink.rows(rows.slice(i, i + 1000))
+          } else {
+            // A connection of its own: a long export must not hold up the grids.
+            const catalog = f.type === 'table' ? f.ref.catalog : f.catalog
+            const o = await this.own(j, source, catalog)
+            try {
+              if (f.type === 'dump')
+                await dump(o.conn, o.driver, source, f.schema, f.tables, f, out, (s) => {
+                  this.progress(j, s)
+                  if (j.cancelled) throw new DbError('Cancelled')
+                })
+              else if (f.type === 'table' && o.driver.browse) {
+                // One set of columns has to fit every page, and only the last page completes it: rows wait in a file.
+                const wait = await this.files.create('rows'),
+                  hold = new Out(wait.path)
+                let columns: Column[] = [],
+                  more = true,
+                  n = 0
+                try {
+                  for (let offset = 0; more; offset += 1000) {
                     if (j.cancelled) throw new DbError('Cancelled')
-                  })
-                else if (f.type === 'table' && o.driver.browse) {
-                  // One set of columns has to fit every page, and only the last page completes it: rows wait in a file.
-                  const wait = await this.files.create('rows'),
-                    hold = new Out(wait.path)
-                  let columns: Column[] = [],
-                    more = true,
-                    n = 0
-                  try {
-                    for (let offset = 0; more; offset += 1000) {
-                      if (j.cancelled) throw new DbError('Cancelled')
-                      const r = await o.driver.browse(o.conn, f.ref, {
-                        offset,
-                        limit: 1000,
-                        ...(f.where ? { where: f.where } : {}),
-                        ...(f.orderBy ? { orderBy: f.orderBy } : {})
-                      })
-                      for (const c of r.columns) if (!columns.some((x) => x.name === c.name)) columns = [...columns, c]
-                      const at = r.columns.map((c) => columns.findIndex((x) => x.name === c.name))
-                      await hold.write(
-                        r.rows
-                          .map((x) => {
-                            const y: Cell[] = []
-                            x.forEach((v, i) => {
-                              y[at[i]!] = v
-                            })
-                            return JSON.stringify(y) + '\n'
+                    const r = await o.driver.browse(o.conn, f.ref, {
+                      offset,
+                      limit: 1000,
+                      ...(f.where ? { where: f.where } : {}),
+                      ...(f.orderBy ? { orderBy: f.orderBy } : {})
+                    })
+                    for (const c of r.columns) if (!columns.some((x) => x.name === c.name)) columns = [...columns, c]
+                    const at = r.columns.map((c) => columns.findIndex((x) => x.name === c.name))
+                    await hold.write(
+                      r.rows
+                        .map((x) => {
+                          const y: Cell[] = []
+                          x.forEach((v, i) => {
+                            y[at[i]!] = v
                           })
-                          .join('')
-                      )
-                      more = r.hasMore && r.rows.length > 0
-                      this.progress(j, String((n += r.rows.length)))
-                    }
-                    await hold.end()
-                    sink.columns(columns)
-                    let batch: Cell[][] = []
-                    for await (const line of createInterface({ input: createReadStream(wait.path), crlfDelay: Infinity })) {
-                      const r = JSON.parse(line) as Cell[]
-                      batch.push(columns.map((_, i) => r[i] ?? null))
-                      if (batch.length >= 1000) {
-                        await sink.rows(batch)
-                        batch = []
-                      }
-                    }
-                    if (batch.length) await sink.rows(batch)
-                  } finally {
-                    await hold.end().catch(() => {})
-                    await this.files.drop(wait.id)
-                  }
-                } else {
-                  if (f.type === 'sql' && f.schema && o.conn.use) await o.conn.use(f.schema)
-                  const table = f.type === 'table' ? (await o.driver.describe(o.conn, f.ref.schema ?? '', f.ref.name))[0] : undefined
-                  const sql = f.type === 'sql' ? f.sql : exportSelect(source, table, f)
-                  sink.identity = !!table?.columns.some((c) => c.auto)
-                  sink.table = table
-                  const writable = p.options.format.startsWith('sql-')
-                    ? (table?.columns
-                        .filter((c) => c.generated || (numbered(c) && p.options.skipAuto && /^sql-(insert|rows)$/.test(p.options.format)))
-                        .map((c) => c.name) ?? [])
-                    : []
-                  const exact = { written: p.options.format.startsWith('sql-') }
-                  if (!writable.length) await o.conn.run(sql, sink, exact)
-                  else {
-                    let keep: number[] = []
-                    await o.conn.run(
-                      sql,
-                      {
-                        columns: (c) => {
-                          keep = c.map((_, i) => i).filter((i) => !writable.includes(c[i]!.name))
-                          sink.columns(keep.map((i) => c[i]!))
-                        },
-                        rows: (r) => sink.rows(r.map((x) => keep.map((i) => x[i]!)))
-                      },
-                      exact
+                          return JSON.stringify(y) + '\n'
+                        })
+                        .join('')
                     )
+                    more = r.hasMore && r.rows.length > 0
+                    this.progress(j, String((n += r.rows.length)))
                   }
+                  await hold.end()
+                  sink.columns(columns)
+                  let batch: Cell[][] = []
+                  for await (const line of createInterface({ input: createReadStream(wait.path), crlfDelay: Infinity })) {
+                    const r = JSON.parse(line) as Cell[]
+                    batch.push(columns.map((_, i) => r[i] ?? null))
+                    if (batch.length >= 1000) {
+                      await sink.rows(batch)
+                      batch = []
+                    }
+                  }
+                  if (batch.length) await sink.rows(batch)
+                } finally {
+                  await hold.end().catch(() => {})
+                  await this.files.drop(wait.id)
                 }
-              } finally {
-                await o.conn.close()
-                o.release()
+              } else {
+                if (f.type === 'sql' && f.schema && o.conn.use) await o.conn.use(f.schema)
+                const table = f.type === 'table' ? (await o.driver.describe(o.conn, f.ref.schema ?? '', f.ref.name))[0] : undefined
+                const sql = f.type === 'sql' ? f.sql : exportSelect(source, table, f)
+                sink.identity = !!table?.columns.some((c) => c.auto)
+                sink.table = table
+                const writable = p.options.format.startsWith('sql-')
+                  ? (table?.columns
+                      .filter((c) => c.generated || (numbered(c) && p.options.skipAuto && /^sql-(insert|rows)$/.test(p.options.format)))
+                      .map((c) => c.name) ?? [])
+                  : []
+                const exact = { written: p.options.format.startsWith('sql-') }
+                if (!writable.length) await o.conn.run(sql, sink, exact)
+                else {
+                  let keep: number[] = []
+                  await o.conn.run(
+                    sql,
+                    {
+                      columns: (c) => {
+                        keep = c.map((_, i) => i).filter((i) => !writable.includes(c[i]!.name))
+                        sink.columns(keep.map((i) => c[i]!))
+                      },
+                      rows: (r) => sink.rows(r.map((x) => keep.map((i) => x[i]!)))
+                    },
+                    exact
+                  )
+                }
               }
+            } finally {
+              await shut(o)
             }
-            await sink.finish()
-            return { file: file.id, name: p.name, size: await out.end() }
-          } catch (e) {
-            await out.end().catch(() => {})
-            await this.files.drop(file.id)
-            throw e
           }
-        },
-        async () => {
-          await live?.cancel()
+          await sink.finish()
+          return { file: file.id, name: p.name, size: await out.end() }
+        } catch (e) {
+          await out.end().catch(() => {})
+          await this.files.drop(file.id)
+          throw e
         }
-      ).id
+      }).id
     },
     'file.read': (p: { id: string; offset: number; length: number }) => this.files.read(p.id, p.offset, p.length),
     'file.downloads': (p: { id: string }) => this.files.toDownloads(p.id),
@@ -1557,105 +1744,101 @@ export class Service {
     'script.start': async (p: { ds: string; catalog?: string; schema?: string; file: string; keepGoing?: boolean }) => {
       const source = this.source(p.ds)
       if (source.readOnly) throw new DbError('This data source is read-only', { code: 'READ_ONLY' })
-      let live: Connection | undefined
-      return this.job(
-        async (j) => {
+      return this.job(async (j) => {
+        try {
+          const { path } = this.files.at(p.file),
+            { size } = await stat(path),
+            o = await this.own(j, source, p.catalog)
           try {
-            const { path } = this.files.at(p.file),
-              { size } = await stat(path),
-              o = await this.connect(source, p.catalog)
-            live = o.conn
-            try {
-              if (p.schema && o.conn.use) await o.conn.use(p.schema)
-              let text: TextDecoder | undefined,
-                read = 0
-              const bytes = isMy(source.kind)
-              const script = new Script(o.conn, source.kind, {
-                ...(p.keepGoing ? { optional: /^/ } : {}),
-                ...(bytes ? { edit: (s) => (text ? s : fromBytes(s)) } : {}),
-                step: () => {
-                  this.progress(j, `${Math.floor((read / size) * 100)}% · ${script.statements}`)
-                  if (j.cancelled) throw new DbError('Cancelled')
-                }
-              })
-              for await (const b of createReadStream(path, { highWaterMark: 1 << 18 }) as AsyncIterable<Buffer>) {
-                const wide = b[0] === 0xff && b[1] === 0xfe
-                if (!read && (wide || !bytes)) text = new TextDecoder(wide ? 'utf-16le' : 'utf-8', { fatal: true })
-                read += b.length
-                await script.write(text ? utf8(text, b) : b.toString('latin1'))
+            if (p.schema && o.conn.use) await o.conn.use(p.schema)
+            let text: TextDecoder | undefined,
+              read = 0
+            const bytes = isMy(source.kind)
+            const script = new Script(o.conn, source.kind, {
+              ...(p.keepGoing ? { optional: /^/ } : {}),
+              ...(bytes ? { edit: (s) => (text ? s : fromBytes(s)) } : {}),
+              step: () => {
+                this.progress(j, `${Math.floor((read / size) * 100)}% · ${script.statements}`)
+                if (script.statements) j.stays = `\nThe ${script.statements} statements before this were run.`
+                if (j.cancelled) throw new DbError('Cancelled')
               }
-              await script.write(text ? utf8(text) : '')
-              await script.end()
-              return { statements: script.statements, failed: script.failed }
-            } finally {
-              this.forgetShapes(p.ds)
-              await o.conn.close()
-              o.release()
+            })
+            for await (const b of createReadStream(path, { highWaterMark: 1 << 18 }) as AsyncIterable<Buffer>) {
+              const wide = b[0] === 0xff && b[1] === 0xfe
+              if (!read && (wide || !bytes)) text = new TextDecoder(wide ? 'utf-16le' : 'utf-8', { fatal: true })
+              read += b.length
+              await script.write(text ? utf8(text, b) : b.toString('latin1'))
             }
+            await script.write(text ? utf8(text) : '')
+            await script.end()
+            return { statements: script.statements, failed: script.failed }
           } finally {
-            await this.files.drop(p.file)
+            this.forgetShapes(p.ds)
+            await shut(o)
           }
-        },
-        async () => {
-          await live?.cancel()
+        } finally {
+          await this.files.drop(p.file)
         }
-      ).id
+      }).id
     },
-    'import.open': async (p: { ds: string; ref: ObjRef; columns: string[]; create?: TableInfo; truncate?: boolean }) => {
+    /** Its `run` stops it until it is over, whatever part of it is on its way. */
+    'import.open': async (p: { ds: string; ref: ObjRef; columns: string[]; create?: TableInfo; truncate?: boolean; run?: string }) => {
       const source = this.source(p.ds)
       if (source.readOnly) throw new DbError('This data source is read-only', { code: 'READ_ONLY' })
-      const o = await this.connect(source, p.ref.catalog)
-      let made: string | undefined
+      const i = new Import(),
+        id = p.run ?? randomUUID()
+      this.stops.set(id, i.stop)
       try {
-        if (p.create)
-          for (const s of createTable(source.kind, p.create)) {
-            await o.conn.run(s, quiet)
-            made = `DROP TABLE ${qualify(source.kind, p.create)}`
-          }
-        const info = (await o.driver.describe(o.conn, p.ref.schema ?? '', p.ref.name))[0]
-        if (!info && !o.driver.browse) throw new DbError(`${p.ref.name} was not found`)
-        const columns = p.columns.map((name): Column => {
-          const c = info?.columns.find((x) => x.name === name)
-          if (!c && !o.driver.browse) throw new DbError(`Column ${name} was not found`)
-          const type = c ? baseType(c) : 'text'
-          return { name, type, kind: kindOfType(type) }
+        const { conn, driver } = await i.connect(this.connect(source, p.ref.catalog, undefined, i.line))
+        await i.step(async () => {
+          if (p.create)
+            for (const s of createTable(source.kind, p.create)) {
+              i.going()
+              await conn.run(s, quiet).catch((e) => {
+                throw !i.made && doubtful(e, conn) ? unsure(e) : e
+              })
+              i.made = `DROP TABLE ${qualify(source.kind, p.create)}`
+            }
+          const info = (await driver.describe(conn, p.ref.schema ?? '', p.ref.name))[0]
+          if (!info && !driver.browse) throw new DbError(`${p.ref.name} was not found`)
+          const columns = p.columns.map((name): Column => {
+            const c = info?.columns.find((x) => x.name === name)
+            if (!c && !driver.browse) throw new DbError(`Column ${name} was not found`)
+            const type = c ? baseType(c) : 'text'
+            return { name, type, kind: kindOfType(type, source.kind) }
+          })
+          i.writer = new RowWriter(conn, driver, source.kind, p.ref, columns, info, i.going)
+          i.tx = hasTx(source) && !!conn.begin
+          i.going()
+          if (i.tx) await conn.begin!()
+          i.going()
+          // DELETE, not TRUNCATE: it can still be undone when a later row fails.
+          // CQL has no DELETE for a whole table, and nothing to undo it with either.
+          if (p.truncate)
+            await conn.run(isCql(source.kind) ? truncateTable(source.kind, p.ref) : `DELETE FROM ${qualify(source.kind, p.ref)}`, quiet)
         })
-        const tx = hasTx(source) && !!o.conn.begin
-        if (tx) await o.conn.begin!()
-        // DELETE, not TRUNCATE: it can still be undone when a later row fails.
-        // CQL has no DELETE for a whole table, and nothing to undo it with either.
-        if (p.truncate)
-          await o.conn.run(isCql(source.kind) ? truncateTable(source.kind, p.ref) : `DELETE FROM ${qualify(source.kind, p.ref)}`, quiet)
-        const id = randomUUID()
-        this.imports.set(id, {
-          writer: new RowWriter(o.conn, o.driver, source.kind, p.ref, columns, info),
-          conn: o.conn,
-          tx,
-          ...(made ? { made } : {}),
-          release: o.release,
-          tail: Promise.resolve()
-        })
-        return { id, transactional: tx }
+        this.imports.set(id, i)
+        return { id, transactional: i.tx }
       } catch (e) {
-        if (made) await o.conn.run(made, quiet).catch(() => {})
-        await o.conn.close()
-        o.release()
+        this.stops.delete(id)
+        if (i.o) {
+          if (i.made) await i.o.conn.run(i.made, quiet).catch(() => {})
+          await shut(i.o)
+        }
         throw e
       }
     },
     'import.rows': async (p: { id: string; rows: Cell[][] }) => {
       const i = this.imports.get(p.id)
       if (!i) throw new DbError('This import has ended')
-      const step = i.tail.then(() => i.writer.write(p.rows))
+      const step = i.tail.then(() => i.step(() => i.writer.write(p.rows)))
       i.tail = step.catch(() => {})
       try {
         await step
-      } catch (e: any) {
-        await this.endImport(p.id, false)
-        throw new DbError(e.message + (i.tx ? '\nNothing was saved.' : `\n${i.writer.written} rows before this were saved.`), {
-          code: e.code,
-          theirs: theirsOf(e)
-        })
+      } catch (x: any) {
+        const e = !i.tx && doubtful(x, i.o!.conn) ? unsure(x) : x
+        await this.endImport(p.id, false).catch(() => {})
+        throw around(e, e.message + (i.tx ? '\nNothing was saved.' : `\n${i.writer.written} rows before this were saved.`))
       }
       return i.writer.written
     },
@@ -1808,6 +1991,7 @@ export class Service {
         for (const [i, name] of names.entries()) {
           const where = `${i + 1}/${names.length} ${name}`,
             map = p.columns?.[name]
+          if (i) j.stays = `\nThe ${i} tables before it were copied and stay.`
           try {
             await this.copyTable(
               src,
@@ -1824,10 +2008,7 @@ export class Service {
               (n) => step(`${where}: ${n}`)
             )
           } catch (e: any) {
-            throw new DbError(`${name}: ${e.message}${i ? `\nThe ${i} tables before it were copied and stay.` : ''}`, {
-              code: e.code,
-              theirs: theirsOf(e)
-            })
+            throw around(e, `${name}: ${e.message}${i ? `\nThe ${i} tables before it were copied and stay.` : ''}`)
           }
         }
         return { tables: names.length, ...(await addExtras(src, dst, list, parts, at, step)) }
@@ -1835,55 +2016,47 @@ export class Service {
     /** Where a name is used: foreign keys, and the source text of views, routines and triggers. */
     'usages.start': async (p: { ds: string; catalog?: string; schema: string; name: string }) => {
       const s = this.source(p.ds)
-      let live: Connection | undefined
-      return this.job(
-        async (j) => {
-          const o = await this.connect(s, p.catalog)
-          live = o.conn
-          const hits: { ref: ObjRef; how: 'fk' | 'code'; line?: number; text: string }[] = [],
-            base = { ...(p.catalog ? { catalog: p.catalog } : {}), schema: p.schema }
-          const word = new RegExp(`(?<![\\p{L}\\p{N}_$#])${p.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}_$#])`, 'iu')
-          try {
-            for (const x of await o.driver.describe(o.conn, p.schema))
-              for (const f of x.foreignKeys)
-                if (f.refTable === p.name)
-                  hits.push({
-                    ref: { ...base, name: x.name, kind: 'table' },
-                    how: 'fk',
-                    text: `${f.name}: ${f.columns.join(', ')} → ${f.refTable} (${f.refColumns.join(', ')})`
-                  })
-            const objects = (await o.driver.objects(o.conn, p.schema)).filter((x) =>
-              [
-                'view',
-                'matview',
-                'function',
-                'aggregate',
-                'procedure',
-                'package',
-                'trigger',
-                ...(isCql(this.source(p.ds).kind) ? ['type'] : [])
-              ].includes(x.kind)
-            )
-            for (const [i, x] of objects.entries()) {
-              if (j.cancelled) throw new DbError('Cancelled')
-              this.progress(j, `${i + 1}/${objects.length} ${x.name}`)
-              const ref: ObjRef = { ...base, name: x.name, kind: x.kind, ...(x.detail ? { detail: x.detail } : {}) },
-                text = await o.driver.ddl?.(o.conn, ref).catch(() => undefined)
-              // An object always names itself in its own first line.
-              const lines = (text ?? '').split('\n'),
-                n = lines.findIndex((l, k) => word.test(k === 0 && x.name === p.name ? l.replace(word, '') : l))
-              if (n >= 0) hits.push({ ref, how: 'code', line: n + 1, text: lines[n]!.trim().slice(0, 300) })
-            }
-          } finally {
-            await o.conn.close()
-            o.release()
+      return this.job(async (j) => {
+        const o = await this.own(j, s, p.catalog)
+        const hits: { ref: ObjRef; how: 'fk' | 'code'; line?: number; text: string }[] = [],
+          base = { ...(p.catalog ? { catalog: p.catalog } : {}), schema: p.schema }
+        const word = new RegExp(`(?<![\\p{L}\\p{N}_$#])${p.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}_$#])`, 'iu')
+        try {
+          for (const x of await o.driver.describe(o.conn, p.schema))
+            for (const f of x.foreignKeys)
+              if (f.refTable === p.name)
+                hits.push({
+                  ref: { ...base, name: x.name, kind: 'table' },
+                  how: 'fk',
+                  text: `${f.name}: ${f.columns.join(', ')} → ${f.refTable} (${f.refColumns.join(', ')})`
+                })
+          const objects = (await o.driver.objects(o.conn, p.schema)).filter((x) =>
+            [
+              'view',
+              'matview',
+              'function',
+              'aggregate',
+              'procedure',
+              'package',
+              'trigger',
+              ...(isCql(this.source(p.ds).kind) ? ['type'] : [])
+            ].includes(x.kind)
+          )
+          for (const [i, x] of objects.entries()) {
+            if (j.cancelled) throw new DbError('Cancelled')
+            this.progress(j, `${i + 1}/${objects.length} ${x.name}`)
+            const ref: ObjRef = { ...base, name: x.name, kind: x.kind, ...(x.detail ? { detail: x.detail } : {}) },
+              text = await o.driver.ddl?.(o.conn, ref).catch(() => undefined)
+            // An object always names itself in its own first line.
+            const lines = (text ?? '').split('\n'),
+              n = lines.findIndex((l, k) => word.test(k === 0 && x.name === p.name ? l.replace(word, '') : l))
+            if (n >= 0) hits.push({ ref, how: 'code', line: n + 1, text: lines[n]!.trim().slice(0, 300) })
           }
-          return hits
-        },
-        async () => {
-          await live?.cancel()
+        } finally {
+          await shut(o)
         }
-      ).id
+        return hits
+      }).id
     },
     'accounts.list': (p: { ds: string; catalog?: string }) => {
       const k = this.source(p.ds).kind
@@ -1913,103 +2086,89 @@ export class Service {
       key?: string[]
     }) => {
       const a = this.source(p.from.ds),
-        b = this.source(p.to.ds),
-        live: Connection[] = []
+        b = this.source(p.to.ds)
       for (const s of [a, b])
         if (!DIALECTS[s.kind].sql || isCql(s.kind) || ['dynamodb', 'couchbase'].includes(s.kind))
           throw new DbError(`${DIALECTS[s.kind].label}: data cannot be compared here`)
-      return this.job(
-        async (j) => {
-          const open = async (s: DataSource, ref: ObjRef) => {
-            const o = await this.connect(s, ref.catalog)
-            live.push(o.conn)
-            return o
-          }
-          const x = await open(a, p.from.ref)
+      return this.job(async (j) => {
+        const x = await this.own(j, a, p.from.ref.catalog)
+        try {
+          const y = await this.own(j, b, p.to.ref.catalog)
           try {
-            const y = await open(b, p.to.ref)
-            try {
-              const [ta, tb] = [
-                (await x.driver.describe(x.conn, p.from.ref.schema ?? '', p.from.ref.name))[0],
-                (await y.driver.describe(y.conn, p.to.ref.schema ?? '', p.to.ref.name))[0]
-              ]
-              if (!ta || !tb) throw new DbError(`${(ta ? p.to : p.from).ref.name} was not found`)
-              // The target's zone: what is written later is written in it.
-              if (isMy(a.kind) && isMy(b.kind)) await oneZone(y.conn, x.conn, true)
-              const key = p.key?.length ? p.key : keyOf(tb).length ? keyOf(tb) : keyOf(ta)
-              // Names meet without case, so ID in one database is id in the other.
-              const pairs = tb.columns
-                .filter((c) => !c.generated)
-                .flatMap((c) => {
-                  const f =
-                    ta.columns.find((z) => z.name === c.name) ?? ta.columns.find((z) => z.name.toLowerCase() === c.name.toLowerCase())
-                  return f ? [{ to: c, from: f }] : []
-                })
-              const columns = pairs.map((q): Column => ({ name: q.to.name, type: baseType(q.to), kind: kindOfType(baseType(q.to)) }))
-              if (!key.length) throw new DbError('These tables have no key; name the columns that identify a row')
-              for (const k of key) if (!columns.some((c) => c.name === k)) throw new DbError(`Column ${k} is not in both tables`)
-              const d = new DataDiffer(columns, key, a.kind === 'oracle' || b.kind === 'oracle'),
-                read = (...x: Parameters<Service['readSide']> extends [Job, ...infer R] ? R : never) => this.readSide(j, ...x)
-              const fit = fitValues(
-                a.kind,
-                b.kind,
-                columns.map((c) => c.type)
-              )
-              await read(
-                b,
-                y.conn,
-                tb,
-                p.to,
-                pairs.map((q) => q.to.name),
-                (r) => d.addTarget(r)
-              )
-              await read(
-                a,
-                x.conn,
-                ta,
-                p.from,
-                pairs.map((q) => q.from.name),
-                (r) => d.addSource(r.map(fit))
-              )
-              d.finish()
-              const id = randomUUID()
-              this.diffs.set(id, {
-                ds: b.id,
-                ref: p.to.ref,
-                ...(p.to.where ? { where: p.to.where } : {}),
-                columns,
-                key,
-                rows: d.rows,
-                same: d.same
+            const [ta, tb] = [
+              (await x.driver.describe(x.conn, p.from.ref.schema ?? '', p.from.ref.name))[0],
+              (await y.driver.describe(y.conn, p.to.ref.schema ?? '', p.to.ref.name))[0]
+            ]
+            if (!ta || !tb) throw new DbError(`${(ta ? p.to : p.from).ref.name} was not found`)
+            // The target's zone: what is written later is written in it.
+            if (isMy(a.kind) && isMy(b.kind)) await oneZone(y.conn, x.conn, true)
+            const key = p.key?.length ? p.key : keyOf(tb).length ? keyOf(tb) : keyOf(ta)
+            // Names meet without case, so ID in one database is id in the other.
+            const pairs = tb.columns
+              .filter((c) => !c.generated)
+              .flatMap((c) => {
+                const f = ta.columns.find((z) => z.name === c.name) ?? ta.columns.find((z) => z.name.toLowerCase() === c.name.toLowerCase())
+                return f ? [{ to: c, from: f }] : []
               })
-              // Only the last few are kept; each can be large.
-              for (const old of [...this.diffs.keys()].slice(0, -4)) this.diffs.delete(old)
-              const count = (s: DiffStatus) => d.rows.reduce((n, r) => n + (r.status === s ? 1 : 0), 0)
-              return {
-                id,
-                columns,
-                key,
-                same: d.same,
-                added: count('added'),
-                changed: count('changed'),
-                removed: count('removed'),
-                skipped: [...ta.columns, ...tb.columns]
-                  .filter((c) => !pairs.some((q) => q.to.name.toLowerCase() === c.name.toLowerCase()))
-                  .map((c) => c.name)
-              }
-            } finally {
-              await y.conn.close()
-              y.release()
+            const columns = pairs.map((q): Column => ({ name: q.to.name, type: baseType(q.to), kind: kindOfType(baseType(q.to)) }))
+            if (!key.length) throw new DbError('These tables have no key; name the columns that identify a row')
+            for (const k of key) if (!columns.some((c) => c.name === k)) throw new DbError(`Column ${k} is not in both tables`)
+            const d = new DataDiffer(columns, key, a.kind === 'oracle' || b.kind === 'oracle'),
+              read = (...x: Parameters<Service['readSide']> extends [Job, ...infer R] ? R : never) => this.readSide(j, ...x)
+            const fit = fitValues(
+              a.kind,
+              b.kind,
+              columns.map((c) => c.type)
+            )
+            await read(
+              b,
+              y.conn,
+              tb,
+              p.to,
+              pairs.map((q) => q.to.name),
+              (r) => d.addTarget(r)
+            )
+            await read(
+              a,
+              x.conn,
+              ta,
+              p.from,
+              pairs.map((q) => q.from.name),
+              (r) => d.addSource(r.map(fit))
+            )
+            d.finish()
+            const id = randomUUID()
+            this.diffs.set(id, {
+              ds: b.id,
+              ref: p.to.ref,
+              ...(p.to.where ? { where: p.to.where } : {}),
+              columns,
+              key,
+              rows: d.rows,
+              same: d.same
+            })
+            // Only the last few are kept; each can be large.
+            for (const old of [...this.diffs.keys()].slice(0, -4)) this.diffs.delete(old)
+            const count = (s: DiffStatus) => d.rows.reduce((n, r) => n + (r.status === s ? 1 : 0), 0)
+            return {
+              id,
+              columns,
+              key,
+              same: d.same,
+              added: count('added'),
+              changed: count('changed'),
+              removed: count('removed'),
+              skipped: [...ta.columns, ...tb.columns]
+                .filter((c) => !pairs.some((q) => q.to.name.toLowerCase() === c.name.toLowerCase()))
+                .map((c) => c.name)
             }
           } finally {
-            await x.conn.close()
-            x.release()
+            await shut(y)
           }
-        },
-        async () => {
-          await Promise.all(live.map((c) => c.cancel().catch(() => {})))
+        } finally {
+          await shut(x)
         }
-      ).id
+      }).id
     },
     'datadiff.page': async (p: { id: string; only: DiffStatus[]; offset: number; limit: number }) => {
       const d = this.diffOf(p.id),
@@ -2031,16 +2190,21 @@ export class Service {
       return { total: all.length, sql: all.slice(0, Math.min(p.limit, 2000)).map((c) => changeSql(k, d.ref, c, types, 'inline').sql) }
     },
     'datadiff.apply': async (p: { id: string; only: DiffStatus[] }) => {
-      const d = this.diffOf(p.id)
-      return this.job(async (j) => {
-        await this.checkTarget(j, d, p.only)
-        const l = await this.changes({ ds: d.ds, ref: d.ref, changes: diffChanges(d, p.only) }, (n) => {
-          this.progress(j, String(n))
+      const d = this.diffOf(p.id),
+        run = randomUUID()
+      return this.job(
+        async (j) => {
+          await this.checkTarget(j, d, p.only)
           if (j.cancelled) throw new DbError('Cancelled')
-        })
-        this.diffs.delete(p.id)
-        return { changes: l.length }
-      }).id
+          const l = await this.changes({ ds: d.ds, ref: d.ref, changes: diffChanges(d, p.only), run }, (n) => this.progress(j, String(n)))
+          this.diffs.delete(p.id)
+          return { changes: l.length }
+        },
+        async (j) => {
+          await this.stops.get(run)?.()
+          await Promise.all(j.live.map((o) => o.conn.cancel().catch(() => {})))
+        }
+      ).id
     },
     'search.start': async (p: { ds: string; catalog?: string; schema: string; text: string; tables?: string[] }) => this.search(p),
 
@@ -2334,16 +2498,15 @@ export class Service {
   }
   /** Connects with settings that may not be saved yet, for one question. */
   private async probe<T>(p: { source: DataSource; secrets?: Secrets }, ask: (c: Connection, d: Driver) => Promise<T>): Promise<T> {
-    const { conn, driver, release } = await this.connect(clean(p.source), undefined, async () => {
+    const o = await this.connect(clean(p.source), undefined, async () => {
       const old = await this.stored(p.source, p.secrets, true),
         { secrets } = hideOptions(clean(p.source), p.secrets, old)
       return { ...old, ...Object.fromEntries(Object.entries(secrets).filter(([, v]) => v !== undefined)) }
     })
     try {
-      return await ask(conn, driver)
+      return await ask(o.conn, o.driver)
     } finally {
-      await conn.close()
-      release()
+      await shut(o)
     }
   }
   /** Those the source is set to list. The one it is connected to stays, since statements run there. */
@@ -2361,14 +2524,14 @@ export class Service {
   }
   private async openTo(ids: string[], on: boolean): Promise<void> {
     const rest = this.toAgents.filter((x) => !ids.includes(x))
-    if (!on && rest.length === this.toAgents.length) return
     this.toAgents = on ? [...rest, ...ids.filter((x) => this.raw.some((s) => s.id === x))] : rest
-    await this.host.storage.set('agents', this.toAgents)
-    if (!on) await this.agents.shut((id) => ids.includes(id))
+    // One after the other, as with the marks. What could not be written is written when it is asked for again, though nothing changes here.
+    this.writing = this.writing.catch(() => {}).then(() => this.host.storage.set('agents', this.toAgents))
+    await Promise.all([on || this.agents.shut((id) => ids.includes(id)), this.writing])
   }
   /** Those open to agents: of the project whose folder this is in, and those for all projects. In no known folder it is all of them. */
   private async agentSources(cwd: string): Promise<DataSource[]> {
-    const open = this.sources.filter((s) => this.toAgents.includes(s.id)),
+    const open = this.sources.filter((s) => this.toAgents.includes(s.id)).map(spoken),
       real = (dir: string) => realpath(dir).catch(() => dir),
       at = await real(cwd),
       spaces = (await this.spaces().catch(() => [])).filter((x) => x.local && x.project && x.path),
@@ -2382,8 +2545,210 @@ export class Service {
     const keys = [this.projects.here(home.project!).key, ...this.projects.also(home.project!, this.raw)]
     return open.filter((s) => !s.projects || s.projects.some((p) => keys.includes(p.key)))
   }
+  /** What the next connection goes over; nothing while that is not known. */
+  private async wayOf(s: DataSource): Promise<string | undefined> {
+    const place = placeIn(s.id)
+    let exit: Leg | null = null
+    if (place && !s.direct && fromThere(s.kind)) {
+      await this.checkFound(place)
+      const way = this.wayTo(place)
+      if (way === undefined) return undefined
+      if (way === ORCA) {
+        // Somebody may have chosen it before the machine was known.
+        if (!this.seats.has(place) && !this.routes.machines?.[place]) {
+          const m = await this.host.machineOf(place).catch(() => undefined)
+          if (m) this.seats.set(place, m.id)
+        }
+        exit = { orca: { id: this.seats.get(place) ?? this.machine(place) } as Seat }
+      } else if (way) exit = aliasLeg(way)
+    }
+    return wayThrough(await looked(legsOf(s, {}, exit)))
+  }
+  /** What the structure that is shown was read over, by data source and database. */
+  private readonly ways = new Map<string, string>()
+  /** Tells who shows a structure when another way leads to it now, as that may be another database. */
+  private led(ds: string, catalog = '', way?: string): void {
+    const key = JSON.stringify([ds, catalog]),
+      was = this.ways.get(key)
+    if (way === undefined || way === was) return
+    this.ways.set(key, way)
+    if (was !== undefined) this.host.post('structure', { ds, catalog, gone: true })
+  }
+  /** The ways that pass are no more: tells who shows what was read over them. */
+  private unlead(test: (place: string, way: string, s: DataSource) => boolean): void {
+    for (const [k, way] of this.ways) {
+      const [ds, catalog] = JSON.parse(k) as [string, string],
+        s = this.sources.find((x) => x.id === baseId(ds))
+      if (s && !test(placeIn(ds), way, s)) continue
+      this.ways.delete(k)
+      if (s) this.host.post('structure', { ds, catalog, gone: true })
+    }
+  }
+  /** Tells who shows what was read over a way that the next connection will not go. What is still connected goes on as before. */
+  private async astray(place: string): Promise<void> {
+    for (const [k, way] of [...this.ways]) {
+      const [ds, catalog] = JSON.parse(k) as [string, string],
+        s = this.sources.find((x) => x.id === baseId(ds)),
+        live = () => this.sessions.peek(ds, catalog || undefined, 'meta')?.way === way
+      if (!s || this.machine(placeIn(ds)) !== this.machine(place) || live()) continue
+      const next = await this.wayOf({ ...s, id: ds })
+      if (next === undefined || next === way || live() || this.ways.get(k) !== way) continue
+      this.ways.delete(k)
+      this.host.post('structure', { ds, catalog, gone: true })
+    }
+  }
+  /** Which database a schema is in, as far as this computer can tell: the one the explorer is connected to, or else would be. */
+  private async whereIs(ds: string, catalog: string | undefined, schema: string): Promise<Where> {
+    const s = this.source(ds),
+      open = () => this.sessions.peek(ds, catalog, 'meta')?.way,
+      next = open() === undefined ? await this.wayOf(s) : undefined
+    return { id: baseId(ds), ds, source: wire(s), way: open() ?? next, catalog, schema }
+  }
+  /** What is being read just now, for whoever else wants it. `way` is `known` once it is connected. */
+  private readonly reading = new Map<
+    string,
+    { turn: number; purpose: string; way?: string | undefined; known: Promise<unknown>; live: () => boolean; tables: Promise<TableInfo[]> }
+  >()
+  private readAs(w: Where): string {
+    return this.structures.key({ ...w, way: undefined })
+  }
+  private async describe(ds: string, catalog: string | undefined, schema: string, purpose = 'meta'): Promise<TableInfo[]> {
+    return this.readSchema(await this.placed(ds, catalog, schema, purpose), purpose)
+  }
+  /** Where to read from. */
+  private placed(ds: string, catalog: string | undefined, schema: string, purpose = 'meta'): Promise<Where> {
+    return this.sessions.before(ds, catalog, purpose, async () => {
+      const w = await this.whereIs(ds, catalog, schema),
+        now = this.reading.get(this.readAs(w))
+      // Another session is at it, and may be on its way to the same place.
+      if (now?.live() && now.purpose !== purpose && now.way === undefined) await within(now.known, 1000)
+      return w
+    })
+  }
+  /** Refusals that whoever shows the schema knows of. */
+  private readonly said = new WeakSet<Error>()
+  /** Reads a schema, unless somebody else is at it. */
+  private readSchema(w: Where, purpose = 'meta'): Promise<TableInfo[]> {
+    const { ds, catalog, schema } = w,
+      key = this.readAs(w),
+      now = this.reading.get(key)
+    // Another session may go elsewhere, so it has to be known that it does not.
+    if (now?.live() && (now.purpose === purpose || (now.way !== undefined && now.way === w.way)) && !this.structures.asked(w, now.turn))
+      return now.tables
+    let know = () => {}
+    const turn = this.structures.begin(w),
+      session = this.sessions.get(ds, catalog, purpose),
+      // What a line that is cut leaves behind is not all there is.
+      live = () => this.sessions.peek(ds, catalog, purpose) === session,
+      whole = (c: Connection) => c.open && live(),
+      tables = session.use(async (c, d) => {
+        // Only the connection tells what it went over.
+        const { way } = session,
+          here = { ...w, way }
+        its.way = way
+        know()
+        // What is shown is what the explorer is connected to.
+        if (purpose === 'meta') this.led(ds, catalog, way)
+        let l: TableInfo[]
+        await turn.mark
+        try {
+          l = await aside(session, c, this.source(ds).kind, () => d.describe(c, schema))
+        } catch (e: any) {
+          // Only what it says itself: it may also have been too slow, or out of reach.
+          if (way !== undefined && d.denied?.test(e.code) && (await this.structures.refused(here, turn))) {
+            // Whoever shows it asks again, and is told why there is nothing.
+            this.host.post('structure', { ds, ...(catalog ? { catalog } : {}), schema })
+            this.said.add(e)
+          }
+          throw e
+        }
+        if (!whole(c)) throw new DbError('This session was closed', { code: 'CLOSED' })
+        if (way !== undefined) await this.structures.keep(here, turn, l)
+        return l
+      }),
+      its: NonNullable<typeof now> = { turn: turn.turn, purpose, known: new Promise<void>((ok) => (know = ok)), live, tables },
+      done = () => {
+        know()
+        if (this.reading.get(key) === its) this.reading.delete(key)
+      }
+    this.reading.set(key, its)
+    tables.then(done, done)
+    return tables
+  }
+  /** Schemas still to read, by database, and whether what is kept of them is out of date. */
+  private readonly unread = new Map<string, Map<string, boolean>>()
+  /** One database of a connection after the other. */
+  private readonly learning = new Map<string, Promise<void>>()
+  /** Reads the structure of a database that was just connected to, unless it is kept already, one schema after the other. On a connection of its own, so that nobody waits for it; on another machine, where the way may be slow, on that of the explorer and only the schema at hand. `again`: what is kept is out of date, and whoever shows it is told of the new one, or to ask for it. */
+  private learn(ds: string, catalog: string | undefined, schemas: { name: string; current: boolean }[], again = false): void {
+    const MOST = 50,
+      s = this.source(ds),
+      d = DIALECTS[s.kind],
+      away = !s.direct && !!placeIn(ds),
+      key = JSON.stringify([ds, catalog ?? '']),
+      busy = this.unread.get(key),
+      // Of all its databases.
+      waiting = () => [...this.unread].reduce((n, [k, x]) => n + ((JSON.parse(k) as string[])[0] === ds ? x.size : 0), 0),
+      // Those two ask every table for it, a JDBC driver starts another Java, and one session for all would have it in its transaction.
+      able = d.sql && !/^(dynamodb|couchbase)$/.test(s.kind) && !isJdbc(s.kind) && !s.over && !s.session?.shared,
+      all = schemas
+        .filter((x) => (x.name || !d.schemas) && (x.current || !d.systemSchemas?.test(x.name)))
+        .sort((a, b) => Number(b.current) - Number(a.current))
+        .map((x) => x.name)
+    let room = able ? (away ? 1 : MOST) - waiting() : 0
+    // Those that wait already, and as many as there is room for.
+    const wanted = all.filter((x) => busy?.has(x) || room-- > 0)
+    // Whoever shows one of the others asks for it.
+    if (again && wanted.length < all.length) this.host.post('structure', { ds })
+    if (busy) {
+      for (const x of wanted) busy.set(x, again || !!busy.get(x))
+      return
+    }
+    if (!wanted.length || this.stopped) return
+    const left = new Map(wanted.map((x) => [x, again])),
+      purpose = away ? 'meta' : 'structure'
+    this.unread.set(key, left)
+    const run = (this.learning.get(ds) ?? Promise.resolve()).then(async () => {
+      try {
+        for (const [schema, anew] of left) {
+          left.delete(schema)
+          const have = await this.structures.get(await this.whereIs(ds, catalog, schema))
+          // What is only old is read when it is used.
+          if (have && !(anew && have.asked)) continue
+          // Whoever disconnected does not want it back.
+          if (this.stopped || !this.sessions.peek(ds, catalog, 'meta')?.connected) break
+          try {
+            await this.describe(ds, catalog, schema, purpose)
+            this.host.post('structure', { ds, ...(catalog ? { catalog } : {}), schema })
+          } catch (e: any) {
+            // One that may not be read, or was dropped meanwhile, is no reason to leave out the others. Whoever needs it asks again, and is told why.
+            const its = this.sessions.peek(ds, catalog, purpose),
+              // One that was asked for by somebody else needed no connection here.
+              cut = !!its && !its.connected
+            // Somebody asked for the new one, and what is shown is still the old one.
+            if (anew && e.code !== 'CLOSED' && !this.said.has(e))
+              this.host.post('structure', { ds, ...(cut ? {} : { ...(catalog ? { catalog } : {}), schema }) })
+            if (e.code === 'CLOSED' || cut) break
+          }
+        }
+      } catch {
+        // The connection was deleted.
+      } finally {
+        this.unread.delete(key)
+        if (this.learning.get(ds) === run) this.learning.delete(ds)
+        if (!away) this.sessions.closeWhere((x, c, p) => x === ds && c === (catalog ?? '') && p === purpose)
+      }
+    })
+    this.learning.set(ds, run)
+  }
+
   private meta<T>(ds: string, catalog: string | undefined, fn: (c: Connection, d: Driver) => Promise<T>): Promise<T> {
-    return this.sessions.get(ds, catalog, 'meta').use(fn)
+    const session = this.sessions.get(ds, catalog, 'meta')
+    return session.use((c, d) => {
+      this.led(ds, catalog, session.way)
+      // All of a connection may share one session, with the transaction of a console.
+      return aside(session, c, this.source(ds).kind, () => fn(c, d))
+    })
   }
 
   /** A job with a connection of its own to each of two databases. */
@@ -2397,33 +2762,20 @@ export class Service {
     const a = this.source(from),
       b = this.source(to)
     if (b.readOnly) throw new DbError('The target data source is read-only', { code: 'READ_ONLY' })
-    const live: Connection[] = []
-    const side = async (source: DataSource, catalog: string | undefined) => {
-      const o = await this.connect(source, catalog)
-      live.push(o.conn)
-      return { ...o, source }
-    }
-    return this.job(
-      async (j) => {
-        const src = await side(a, fromCatalog)
+    return this.job(async (j) => {
+      const src = { ...(await this.own(j, a, fromCatalog)), source: a }
+      try {
+        const dst = { ...(await this.own(j, b, toCatalog)), source: b }
         try {
-          const dst = await side(b, toCatalog)
-          try {
-            return await run(j, src, dst)
-          } finally {
-            this.forgetShapes(to)
-            await dst.conn.close()
-            dst.release()
-          }
+          return await run(j, src, dst)
         } finally {
-          await src.conn.close()
-          src.release()
+          this.forgetShapes(to)
+          await shut(dst)
         }
-      },
-      async () => {
-        await Promise.all(live.map((c) => c.cancel().catch(() => {})))
+      } finally {
+        await shut(src)
       }
-    ).id
+    }).id
   }
   private stepOf(j: Job): (s: string) => void {
     return (s) => {
@@ -2442,19 +2794,26 @@ export class Service {
     step: (s: string) => void,
     skip: ObjInfo['kind'][] = []
   ): Promise<{ rows: number | undefined; failed: string[] }> {
+    let at = ''
     const { kind } = dst.source,
+      tell = (s: string) => {
+        at = s
+        step(s)
+      },
       script = new Script(dst.conn, kind, {
         edit: (s) => moved(unowned(s, kind), kind, from, to),
         // An account or a role of the one server need not be known to the other.
-        optional: /^(GRANT|DENY|CREATE POLICY)\b/
+        optional: /^(GRANT|DENY|CREATE POLICY)\b/,
+        // Nothing more is sent once it was stopped.
+        step: () => step(at)
       })
     try {
-      const rows = await dump(src.conn, src.driver, src.source, from, tables, { ddl: true, data, empty: false, skip }, script, step)
+      const rows = await dump(src.conn, src.driver, src.source, from, tables, { ddl: true, data, empty: false, skip }, script, tell)
       await script.end()
       return { rows, failed: script.failed }
     } catch (e: any) {
       if (/^(postgres|greenplum|sqlserver|sqlite)$/.test(kind)) throw e
-      throw new DbError(`${e.message}\nWhat was copied before this stays.`, { code: e.code, theirs: theirsOf(e) })
+      throw around(e, `${e.message}\nWhat was copied before this stays.`)
     }
   }
   /** Columns, primary key and rows. */
@@ -2497,12 +2856,19 @@ export class Service {
       }
       if (create && DIALECTS[b].editStructure)
         for (const s of createTable(b, target)) {
-          await dst.conn.run(a === b ? moved(s, b, from.ref.schema ?? '', to.schema ?? '') : s, quiet)
+          await dst.conn.run(a === b ? moved(s, b, from.ref.schema ?? '', to.schema ?? '') : s, quiet).catch((e) => {
+            throw !made && doubtful(e, dst.conn) ? unsure(e) : e
+          })
           made = true
         }
       if (from.rows === false) return { rows: 0, table }
       if (src.driver.copy && a === b && !from.map)
-        return { rows: await src.driver.copy(src.conn, from.ref, dst.conn, to, from.where, step), table }
+        return {
+          rows: await src.driver.copy(src.conn, from.ref, dst.conn, to, from.where, step).catch((e) => {
+            throw e.lost && !made ? unsure(e) : e
+          }),
+          table
+        }
       const goes = (name: string) => (from.map ? from.map.find((m) => m.from === name)?.to : name)
       const info = create ? target : (await dst.driver.describe(dst.conn, to.schema ?? '', to.name))[0]
       tx = hasTx(dst.source) && !!dst.conn.begin
@@ -2541,7 +2907,7 @@ export class Service {
             keep.map((i) => {
               const c = columns[i]!,
                 type = typeOf(c)
-              return { name: goes(c.name)!, type, kind: kindOfType(type) }
+              return { name: goes(c.name)!, type, kind: kindOfType(type, b) }
             }),
             info
           )
@@ -2551,7 +2917,11 @@ export class Service {
             keep.map((i) => typeOf(columns[i]!))
           )
         }
-        if (rows.length) await writer.write(rows.map((r) => fit(keep.map((i) => r[i]!))))
+        if (rows.length)
+          await writer.write(rows.map((r) => fit(keep.map((i) => r[i]!)))).catch((e) => {
+            // What was made for this copy goes away again, and a transaction with the line.
+            throw !tx && !made && doubtful(e, dst.conn) ? unsure(e) : e
+          })
         step(earlier + writer.written)
       }
       if (src.driver.browse)
@@ -2580,12 +2950,12 @@ export class Service {
       }
       await writer?.finish()
       if (tx) {
-        await dst.conn.commit!()
+        await commit(dst.conn)
         tx = false
       }
       made = false
       // Oracle's sequence does not follow the rows, and moving it would commit them.
-      const id = b === 'oracle' && create && writer?.written ? info?.columns.find((c) => c.auto) : undefined
+      const id = written(b) === 'oracle' && create && writer?.written ? info?.columns.find((c) => c.auto) : undefined
       if (id)
         await dst.conn.run(
           `ALTER TABLE ${qualify(b, to)} MODIFY (${quoteId(b, id.name)} GENERATED BY DEFAULT AS IDENTITY (START WITH LIMIT VALUE))`,
@@ -2600,10 +2970,30 @@ export class Service {
     }
   }
 
-  private job(run: (j: Job) => Promise<unknown>, cancel: () => Promise<void> = async () => {}): { id: string; state: JobState } {
+  /** A connection for this job alone. */
+  private async own(j: Job, s: DataSource, catalog?: string): Promise<Opened> {
+    if (j.cancelled) throw new DbError('Cancelled')
+    const line = new Line()
+    j.opening.add(line)
+    const o = await this.connect(s, catalog, undefined, line).finally(() => j.opening.delete(line))
+    if (j.cancelled) {
+      await shut(o)
+      throw new DbError('Cancelled')
+    }
+    j.live.push(o)
+    // A job does nothing but wait for its connections.
+    void o.line.waiting(j.ended)
+    return o
+  }
+  private job(
+    run: (j: Job) => Promise<unknown>,
+    cancel = async (j: Job) => {
+      await Promise.all(j.live.map((o) => o.conn.cancel().catch(() => {})))
+    }
+  ): { id: string; state: JobState } {
     const id = randomUUID(),
       state: JobState = { id, done: false, statements: [], current: 0, total: 0 }
-    const j: Job = { state, cancel, wake: [], cancelled: false, ended: Promise.resolve() }
+    const j: Job = { state, cancel: () => cancel(j), wake: [], cancelled: false, live: [], opening: new Set(), ended: Promise.resolve() }
     this.jobs.set(id, j)
     for (const [k, x] of this.jobs) if (x.finishedAt && Date.now() - x.finishedAt > 5 * 60_000) this.jobs.delete(k)
     j.ended = run(j)
@@ -2612,8 +3002,11 @@ export class Service {
           if (v !== undefined) state.value = v
         },
         (e) => {
-          state.error = j.cancelled ? 'Cancelled' : e.message
-          const theirs = !j.cancelled && theirsOf(e)
+          const stopped = j.cancelled && !e.unsure && e.code !== 'FORCED'
+          state.error =
+            (stopped ? 'Cancelled' : e.message) +
+            (j.stays && (stopped || (j.cancelled && e.unsure && !e.message.includes(j.stays))) ? j.stays : '')
+          const theirs = !stopped && theirsOf(e)
           if (theirs) state.theirs = theirs
           if (e.code) state.value = { code: e.code }
         }
@@ -2638,7 +3031,8 @@ export class Service {
   private historyTimer: NodeJS.Timeout | undefined
   private remember(h: HistoryItem): void {
     // Statements that set passwords stay out of the stored history.
-    if (hasSecret(h.sql, this.sources.find((s) => s.id === h.ds)?.kind))
+    const from = this.sources.find((s) => s.id === h.ds)
+    if (hasSecret(h.sql, from && spoken(from).kind))
       h = { ...h, sql: `${/^\s*[A-Za-z]+/.exec(h.sql)?.[0].trim() ?? ''} … (not kept: may contain a password)` }
     if (this.history[0]?.sql === h.sql && this.history[0].ds === h.ds && this.history[0].agent === h.agent) this.history.shift()
     this.history.unshift(h)
@@ -2681,7 +3075,7 @@ export class Service {
   private async checkTarget(j: Job, d: DataDiff, only: DiffStatus[]): Promise<void> {
     if (this.source(d.ds).readOnly || !d.rows.some((r) => r.b && only.includes(r.status))) return
     const s = this.source(d.ds),
-      o = await this.connect(s, d.ref.catalog),
+      o = await this.own(j, s, d.ref.catalog),
       now = stillSame(d, only)
     try {
       const t = (await o.driver.describe(o.conn, d.ref.schema ?? '', d.ref.name))[0]
@@ -2697,8 +3091,7 @@ export class Service {
       )
       now.end()
     } finally {
-      await o.conn.close()
-      o.release()
+      await shut(o)
     }
   }
   /** Table structures of recent pages, so paging does not read the catalog every time. */
@@ -2716,6 +3109,19 @@ export class Service {
     for (const k of this.shapes.keys()) if (baseId((JSON.parse(k) as string[])[0]!) === baseId(ds)) this.shapes.delete(k)
   }
 
+  /** Something that saves. What ends says itself what became of it. */
+  private async stoppable<T>(run: string | undefined, stop: () => Promise<unknown>, work: Promise<T>): Promise<T> {
+    if (run)
+      this.stops.set(run, async () => {
+        await within(stop(), 5000)
+        return true
+      })
+    try {
+      return await work
+    } finally {
+      if (run) this.stops.delete(run)
+    }
+  }
   /** `going` throws once the read was stopped, for work between two queries. */
   private async read<T>(
     p: { ds: string; ref: ObjRef; run?: string },
@@ -2739,12 +3145,12 @@ export class Service {
       else out(halt())
       return true
     }
-    if (p.run) this.reads.set(p.run, stop)
+    if (p.run) this.stops.set(p.run, stop)
     const work = s.use(
       async (c, d) => {
         try {
           going()
-          const v = await f(c, d, going)
+          const v = await aside(s, c, this.source(p.ds).kind, () => f(c, d, going))
           going()
           return v
         } finally {
@@ -2761,9 +3167,9 @@ export class Service {
       return await Promise.race([work, early])
     } catch (e: any) {
       // That its connection had to be closed is worth telling.
-      throw stopped && e.code !== 'CLOSED' ? halt() : e
+      throw stopped && e.code !== 'CLOSED' && !e.stuck ? halt() : e
     } finally {
-      if (p.run) this.reads.delete(p.run)
+      if (p.run) this.stops.delete(p.run)
     }
   }
   private async page(s: DataSource, c: Connection, d: Driver, p: PageRequest, going = () => {}): Promise<PageResult> {
@@ -2818,7 +3224,7 @@ export class Service {
       ...(rowId ? { rowId } : {})
     })
     // These have no OFFSET, so earlier rows are read and passed over.
-    const skip = isCql(s.kind) || s.kind === 'jdbc' ? p.offset : 0
+    const skip = isCql(s.kind) || isJdbc(s.kind) ? p.offset : 0
     let columns: Column[] = [],
       seen = 0
     const rows: Cell[][] = []
@@ -2872,57 +3278,79 @@ export class Service {
   }
 
   private async changes(
-    p: { ds: string; ref: ObjRef; changes: RowChange[]; types?: Record<string, string>; dryRun?: boolean; session?: string },
+    p: { ds: string; ref: ObjRef; changes: RowChange[]; types?: Record<string, string>; dryRun?: boolean; session?: string; run?: string },
     onRow?: (n: number) => void
   ): Promise<string[]> {
     const s = this.source(p.ds)
     if (s.readOnly && !p.dryRun) throw new DbError('This data source is read-only', { code: 'READ_ONLY' })
     const session = this.sessions.get(p.ds, p.ref.catalog, p.session ? `c:${p.session}` : 'data')
-    return session.use(async (c, d) => {
+    const turn = new Turn()
+    const work = session.use(async (c, d) => {
+      turn.come()
       if (d.applyChanges)
-        return d.applyChanges(c, p.ref, p.changes, !!p.dryRun).catch((e) => {
-          throw e instanceof DbError && e.saved !== undefined
-            ? new DbError(e.message + (e.saved ? `\nThe first ${e.saved} change(s) were saved.` : '\nNothing was saved.'), {
-                code: e.code!,
-                theirs: e.theirs
-              })
-            : e
+        return d.applyChanges(c, p.ref, p.changes, !!p.dryRun).catch((x) => {
+          if (x.saved === undefined) throw x
+          const e = doubtful(x, c) ? unsure(x) : x
+          throw around(e, e.message + kept(x.saved, e.unsure))
         })
-      const info = (await d.describe(c, p.ref.schema ?? '', p.ref.name))[0]
-      const types = Object.fromEntries((info?.columns ?? []).map((x) => [x.name, baseType(x)]))
-      // Without a fixed structure, what `describe` knows comes from a few rows, and not from the ones that were edited.
-      if (d.browse) for (const [n, type] of Object.entries(p.types ?? {})) if (type !== 'null') types[n] = type
-      const identity = s.kind === 'postgres' ? (info?.columns ?? []).filter((x) => x.auto).map((x) => x.name) : []
-      const preview = p.changes.map((ch) => changeSql(s.kind, p.ref, ch, types, 'inline', identity).sql)
-      if (p.dryRun) return preview
-      const key = keyOf(info),
-        own = s.kind === 'sqlite' && !key.length && hasRowId(info) ? ['rowid'] : key
-      // An edit may only ever name one row, whatever the caller says its key is.
-      for (const ch of p.changes)
-        if (ch.type !== 'insert' && (!own.length || own.some((k) => !(k in (ch.key ?? {})))))
-          throw new DbError('This table has no key that names a single row')
-      if (s.kind === 'sqlserver') {
-        const pages = new CodePages(c, p.ref)
-        for (const x of info?.columns ?? [])
-          await pages.check(
-            x,
-            p.changes.map((ch) => {
-              const v = ch.values?.[x.name]
-              return typeof v === 'string' ? v : undefined
-            })
-          )
+      const ms = written(s.kind) === 'sqlserver',
+        tx = !p.dryRun && hasTx(s) && !!c.begin,
+        // A console that shares the session has a transaction open: these go into it, and only they can be taken back here.
+        join = async () => {
+          await c.run(ms ? 'SAVE TRANSACTION odbt_edit' : 'SAVEPOINT odbt_edit', quiet)
+          joined = true
+        },
+        leave = () => wentBack(c, ms ? 'ROLLBACK TRANSACTION odbt_edit' : 'ROLLBACK TO SAVEPOINT odbt_edit')
+      let joined = false
+      // In PostgreSQL also what is only read ends the transaction where it is stopped.
+      if (tx && session.inTx) await turn.hold(join)
+      const ready = async () => {
+        turn.come()
+        const info = (await d.describe(c, p.ref.schema ?? '', p.ref.name))[0]
+        turn.come()
+        const types = Object.fromEntries((info?.columns ?? []).map((x) => [x.name, baseType(x)]))
+        // Without a fixed structure, what `describe` knows comes from a few rows, and not from the ones that were edited.
+        if (d.browse) for (const [n, type] of Object.entries(p.types ?? {})) if (type !== 'null') types[n] = type
+        const identity = written(s.kind) === 'postgres' ? (info?.columns ?? []).filter((x) => x.auto).map((x) => x.name) : []
+        const preview = p.changes.map((ch) => changeSql(s.kind, p.ref, ch, types, 'inline', identity).sql)
+        if (p.dryRun) return { info, types, identity, preview }
+        const key = keyOf(info),
+          own = s.kind === 'sqlite' && !key.length && hasRowId(info) ? ['rowid'] : key
+        // An edit may only ever name one row, whatever the caller says its key is.
+        for (const ch of p.changes)
+          if (ch.type !== 'insert' && (!own.length || own.some((k) => !(k in (ch.key ?? {})))))
+            throw new DbError(
+              info?.unknown?.includes('primary key')
+                ? 'The key of this table could not be read'
+                : 'This table has no key that names a single row'
+            )
+        if (ms) {
+          const pages = new CodePages(c, p.ref)
+          for (const x of info?.columns ?? [])
+            await pages.check(
+              x,
+              p.changes.map((ch) => {
+                const v = ch.values?.[x.name]
+                return typeof v === 'string' ? v : undefined
+              })
+            )
+        }
+        return { info, types, identity, preview }
       }
-      const tx = hasTx(s) && !!c.begin
-      if (tx) await session.ensureTx(c)
-      // A console that shares the session has a transaction open: these go into it, and only they can be taken back here.
-      const joined = tx && session.inTx,
-        ms = s.kind === 'sqlserver'
-      if (joined) await c.run(ms ? 'SAVE TRANSACTION odbt_edit' : 'SAVEPOINT odbt_edit', quiet)
-      else if (tx) await c.begin!()
-      let done = 0,
-        ending = false
+      const { info, types, identity, preview } = await (p.dryRun ? aside(session, c, s.kind, ready) : ready()).catch(async (x) => {
+        // Whatever it says then, it is for that.
+        const e = c.open && turn.over && !x.stuck ? new DbError('Cancelled') : x
+        throw !joined || (await leave()) || !c.open ? e : stuck(e)
+      })
+      if (p.dryRun) return preview
+      if (tx && !joined)
+        await turn.hold(async () => {
+          await session.ensureTx(c)
+          await (session.inTx ? join() : c.begin!())
+        })
+      let done = 0
       // SQL Server takes a value for an identity column only when told so, one table at a time.
-      const ids = s.kind === 'sqlserver' ? new Set(info?.columns.filter((x) => x.auto).map((x) => x.name)) : undefined,
+      const ids = ms ? new Set(info?.columns.filter((x) => x.auto).map((x) => x.name)) : undefined,
         given = (ch: RowChange) =>
           ch.type === 'insert' && Object.entries(ch.values ?? {}).some(([n, v]) => !!ids?.has(n) && v !== null && typeof v !== 'object')
       let on = false
@@ -2937,6 +3365,7 @@ export class Service {
       try {
         if (before) await c.run(before, quiet)
         for (const [i, ch] of p.changes.entries()) {
+          turn.come()
           if (ch.type === 'insert') await numbers(given(ch))
           const b = changeSql(s.kind, p.ref, ch, types, d.params, identity),
             r = await c.run(b.sql, quiet, { params: b.params })
@@ -2964,45 +3393,58 @@ export class Service {
           .map((x) => x.name)
         if (numbered.length) await followRows(c, s.kind, p.ref, numbered)
         if (after) await c.run(after, quiet)
-        if (tx && !joined) {
-          ending = true
-          await c.commit!()
-        }
-      } catch (e: any) {
-        if (joined) await c.run(ms ? 'ROLLBACK TRANSACTION odbt_edit' : 'ROLLBACK TO SAVEPOINT odbt_edit', quiet).catch(() => {})
-        else if (tx) await c.rollback!().catch(() => {})
+        if (tx && !joined) await commit(c)
+      } catch (x: any) {
+        const back = !joined || (await leave()),
+          // In Oracle nothing else ends the transaction, so it may still be in it.
+          e = (!tx && doubtful(x, c)) || (!back && c.open && written(s.kind) === 'oracle') ? unsure(x) : x
+        if (tx && !joined) await c.rollback!().catch(() => {})
         if (after) await c.run(after, quiet).catch(() => {})
         await numbers(false).catch(() => {})
-        const what =
-          // The answer to the commit did not come, but the commit may have got there.
-          ending && !c.open
-            ? '\nThe connection was lost while saving. Check the data before doing it again.'
-            : tx || !done
-              ? '\nNothing was saved.'
-              : `\nThe first ${done} change(s) were saved.`
-        throw new DbError(e.message + what, {
-          code: e.code,
-          theirs: theirsOf(e)
-        })
+        throw around(e, e.message + kept(tx ? 0 : done, e.unsure) + (back || !c.open ? '' : STUCK))
       }
       return preview
     })
+    return this.stoppable(
+      p.run,
+      () => turn.stop(() => session.cancel()),
+      turn.or(work).catch((e) => {
+        // Its connection was closed by somebody.
+        throw turn.came && !p.dryRun && e.code === 'CLOSED' ? unsure(e) : e
+      })
+    )
   }
 
-  private async endImport(id: string, commit: boolean): Promise<number> {
+  private async endImport(id: string, save: boolean): Promise<number> {
     const i = this.imports.get(id)
     if (!i) return 0
     this.imports.delete(id)
     await i.tail
+    const o = i.o!,
+      { conn } = o,
+      undo = async () => {
+        if (i.tx) await conn.rollback!()
+        if (i.made && (i.tx || !i.writer.written)) await conn.run(i.made, quiet).catch(() => {})
+      }
     try {
-      if (commit) await i.writer.finish()
-      if (i.tx) await (commit ? i.conn.commit!() : i.conn.rollback!())
-      if (!commit && i.made && (i.tx || !i.writer.written)) await i.conn.run(i.made, quiet).catch(() => {})
+      if (!save) await o.line.waiting(undo())
+      else
+        await i.step(async () => {
+          await i.writer.finish()
+          if (i.tx) await i.commit()
+        })
+    } catch (x: any) {
+      if (!save) throw x
+      const e = !i.tx && doubtful(x, conn) ? unsure(x) : x
+      if (e.unsure && i.tx) throw e
+      // Stopped before the commit was sent, or refused.
+      await undo().catch(() => {})
+      throw around(e, e.message + (i.tx ? '\nNothing was saved.' : `\n${i.writer.written} rows before this were saved.`))
     } finally {
-      await i.conn.close()
-      i.release()
+      this.stops.delete(id)
+      await shut(o)
     }
-    return commit || !i.tx ? i.writer.written : 0
+    return save || !i.tx ? i.writer.written : 0
   }
 
   private async search(p: { ds: string; catalog?: string; schema: string; text: string; tables?: string[] }): Promise<string> {
@@ -3010,72 +3452,67 @@ export class Service {
       k = s.kind
     if ((!DIALECTS[k].sql && k !== 'mongodb') || k === 'dynamodb' || isCql(k) || k === 'couchbase')
       throw new DbError(`${DIALECTS[k].label}: search is not available`)
-    let live: Connection | undefined
-    return this.job(
-      async (j) => {
-        const o = await this.connect(s, p.catalog)
-        live = o.conn
-        const hits: { ref: ObjRef; columns: Column[]; rows: Cell[][]; where: string; more: boolean }[] = [],
-          skipped: string[] = []
-        try {
-          const tables = (await o.driver.describe(o.conn, p.schema)).filter(
-            (t) => t.kind !== 'view' && (!p.tables || p.tables.includes(t.name))
-          )
-          for (const [i, t] of tables.entries()) {
-            if (j.cancelled) throw new DbError('Cancelled')
-            this.progress(j, `${i + 1}/${tables.length} ${t.name}`)
-            const cols = t.columns.filter((c) => kindOfType(baseType(c)) !== 'binary')
-            if (!cols.length) continue
-            const ref: ObjRef = {
-              ...(p.catalog ? { catalog: p.catalog } : {}),
-              schema: p.schema,
-              name: t.name,
-              kind: t.kind === 'collection' ? 'collection' : 'table'
-            }
-            const where =
-              k === 'mongodb'
-                ? JSON.stringify({
-                    $or: cols
-                      .filter((c) => /string/.test(c.type))
-                      .map((c) => ({ [c.name]: { $regex: p.text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' } }))
-                  })
-                : cols
-                    .flatMap(
-                      (c) =>
-                        likeSql(s.kind, { name: c.name, type: baseType(c), kind: kindOfType(baseType(c)) }, p.text, 'contains', true) ?? []
-                    )
-                    .join(' OR ')
-            if (!where || where === '{"$or":[]}') continue
-            try {
-              const r = await this.page(s, o.conn, o.driver, { ref, offset: 0, limit: 20, where })
-              if (r.rows.length)
-                hits.push({
-                  ref,
-                  columns: r.columns,
-                  rows: r.rows.map((x) => x.map((c) => (typeof c === 'string' ? c.slice(0, 200) : c))),
-                  where,
-                  more: r.hasMore
-                })
-            } catch (e: any) {
-              if (j.cancelled) throw e
-              skipped.push(`${t.name}: ${e.message.split('\n')[0]}`)
-            }
+    return this.job(async (j) => {
+      const o = await this.own(j, s, p.catalog)
+      const hits: { ref: ObjRef; columns: Column[]; rows: Cell[][]; where: string; more: boolean }[] = [],
+        skipped: string[] = []
+      try {
+        const tables = (await o.driver.describe(o.conn, p.schema)).filter(
+          (t) => t.kind !== 'view' && (!p.tables || p.tables.includes(t.name))
+        )
+        for (const [i, t] of tables.entries()) {
+          if (j.cancelled) throw new DbError('Cancelled')
+          this.progress(j, `${i + 1}/${tables.length} ${t.name}`)
+          const cols = t.columns.filter((c) => kindOfType(baseType(c)) !== 'binary')
+          if (!cols.length) continue
+          const ref: ObjRef = {
+            ...(p.catalog ? { catalog: p.catalog } : {}),
+            schema: p.schema,
+            name: t.name,
+            kind: t.kind === 'collection' ? 'collection' : 'table'
           }
-        } finally {
-          await o.conn.close()
-          o.release()
+          const where =
+            k === 'mongodb'
+              ? JSON.stringify({
+                  $or: cols
+                    .filter((c) => /string/.test(c.type))
+                    .map((c) => ({ [c.name]: { $regex: p.text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' } }))
+                })
+              : cols
+                  .flatMap(
+                    (c) =>
+                      likeSql(s.kind, { name: c.name, type: baseType(c), kind: kindOfType(baseType(c)) }, p.text, 'contains', true) ?? []
+                  )
+                  .join(' OR ')
+          if (!where || where === '{"$or":[]}') continue
+          try {
+            const r = await this.page(s, o.conn, o.driver, { ref, offset: 0, limit: 20, where })
+            if (r.rows.length)
+              hits.push({
+                ref,
+                columns: r.columns,
+                rows: r.rows.map((x) => x.map((c) => (typeof c === 'string' ? c.slice(0, 200) : c))),
+                where,
+                more: r.hasMore
+              })
+          } catch (e: any) {
+            if (j.cancelled) throw e
+            skipped.push(`${t.name}: ${e.message.split('\n')[0]}`)
+          }
         }
-        return { hits, skipped }
-      },
-      async () => {
-        await live?.cancel()
+      } finally {
+        await shut(o)
       }
-    ).id
+      return { hits, skipped }
+    }).id
   }
 
   private stopped = false
   async stop(): Promise<void> {
     this.stopped = true
+    // Startup SQL has no end of its own.
+    for (const x of this.coming) x.cut()
+    this.structures.stop()
     clearTimeout(this.again)
     await this.agents.stop()
     if (this.historyTimer) {
@@ -3143,6 +3580,110 @@ const sameMark = (a: { ds: string; ref: ObjRef }, b: { ds: string; ref: ObjRef }
   lookKey(a) + a.ref.kind + (a.ref.detail ?? '') === lookKey(b) + b.ref.kind + (b.ref.detail ?? '')
 const lookKey = (p: { ds: string; ref: ObjRef }): string =>
   JSON.stringify([baseId(p.ds), p.ref.catalog ?? '', p.ref.schema ?? '', p.ref.name])
+/** What a batch that failed has saved: nothing, its first changes, or nobody knows. */
+const kept = (n: number, unsure?: boolean): string => (n ? `\nThe first ${n} change(s) were saved.` : unsure ? '' : '\nNothing was saved.')
+/** Ends a connection, whether or not the server still answers. */
+async function shut(o: Opened): Promise<void> {
+  await within(o.conn.close(), 2000)
+  o.cut()
+  o.release()
+}
+/** Something that waits for its turn on a session others work on as well: stopping it may not hit what runs before it. */
+class Turn {
+  came = false
+  private stopped = false
+  private out: (e: Error) => void = () => {}
+  private readonly early = new Promise<never>((_, fail) => {
+    this.out = fail
+  })
+  /** To be called when the turn has come, and between the steps of what is done then. */
+  readonly come = (): void => {
+    if (this.stopped) throw new DbError('Cancelled')
+    this.came = true
+  }
+  get over(): boolean {
+    return this.stopped
+  }
+  private held = false
+  /** For a step that must not be hit, as what was done before it would go with it. A stop counts once it is done. */
+  async hold(step: () => Promise<unknown>): Promise<void> {
+    this.come()
+    this.held = true
+    await step().finally(() => (this.held = false))
+  }
+  async stop(running: () => Promise<unknown>): Promise<void> {
+    this.stopped = true
+    if (this.held) return
+    if (this.came) await running()
+    // It does nothing any more when its turn comes.
+    else this.out(new DbError('Cancelled'))
+  }
+  or<T>(work: Promise<T>): Promise<T> {
+    this.early.catch(() => {})
+    work.catch(() => {})
+    return Promise.race([work, this.early])
+  }
+}
+/** An import on its way, from before there is a connection until that is closed. The window sends it in pieces, and a stop between two of them counts, too. */
+class Import {
+  o: Opened | undefined
+  readonly line = new Line()
+  writer!: RowWriter
+  tx = false
+  /** Takes the table back that was made for it. */ made: string | undefined
+  tail: Promise<void> = Promise.resolve()
+  private stopped = 0
+  private busy = false
+  private committing = false
+  private out: (e: Error) => void = () => {}
+  private readonly early = new Promise<never>((_, fail) => {
+    this.out = fail
+  })
+  constructor() {
+    this.early.catch(() => {})
+  }
+  readonly stop = async (): Promise<boolean> => {
+    const again = this.stopped && Date.now() - this.stopped > 3000
+    this.stopped ||= Date.now()
+    if (!this.o) {
+      this.out(new DbError('Cancelled'))
+      this.line.cut()
+    }
+    // The second time, some seconds later, and at once under a commit, as no database takes that back.
+    else if (again || this.committing) this.o.cut()
+    else if (this.busy) await within(this.o.conn.cancel(), 5000)
+    return true
+  }
+  /** To be asked before everything that changes something: not every database can be stopped, and what it was at may go on. */
+  readonly going = (): void => {
+    if (this.stopped) throw new DbError('Cancelled')
+  }
+  /** The connection for it, which nobody wants any more when it was stopped meanwhile. */
+  async connect(opening: Promise<Opened>): Promise<Opened> {
+    try {
+      const o = await Promise.race([opening, this.early])
+      this.going()
+      return (this.o = o)
+    } catch (e) {
+      void opening.then(shut, () => {})
+      throw e
+    }
+  }
+  async step<T>(f: () => Promise<T>): Promise<T> {
+    this.going()
+    this.busy = true
+    try {
+      return await this.o!.line.waiting(f())
+    } finally {
+      this.busy = false
+    }
+  }
+  commit(): Promise<void> {
+    this.going()
+    this.committing = true
+    return commit(this.o!.conn)
+  }
+}
 const countOf = (r: Record<string, any>[]): number => Number(Object.values(r[0] ?? { n: 0 })[0])
 /** Columns that name exactly one row: the primary key, else a unique index without NULLs. */
 function keyOf(t: TableInfo | undefined): string[] {
@@ -3152,8 +3693,8 @@ function keyOf(t: TableInfo | undefined): string[] {
     t.indexes.find(
       (i) =>
         i.unique &&
-        !i.def &&
-        !/ WHERE /.test(i.body ?? '') &&
+        !(i.def && (i.constraint || !/^CREATE UNIQUE INDEX /.test(i.def))) &&
+        !/ WHERE /.test(i.def ?? i.body ?? '') &&
         !/\(\d+\)|^\(\(/.test(i.body ?? '') &&
         i.columns.length &&
         i.columns.every((c) => t.columns.some((x) => x.name === c && !x.nullable))
@@ -3269,7 +3810,8 @@ const placeOfHome = (id: string, l: Awaited<ReturnType<Host['workspaces']>>): st
       : project && (l.find((x) => x.project?.key === project)?.place ?? project)
 }
 /** Keeps only known fields, so nothing secret typed elsewhere ends up in plain storage. */
-function clean(s: DataSource): DataSource {
+function clean(given: DataSource): DataSource {
+  const s = stored(given)
   if (!DIALECTS[s.kind]) throw new DbError(`Unknown database kind ${s.kind}`)
   const {
     id,

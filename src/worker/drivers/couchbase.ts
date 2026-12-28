@@ -47,15 +47,22 @@ class CbConnection implements Connection {
       try {
         j = JSON.parse(text)
       } catch {
-        throw new DbError(`HTTP ${r.status}: ${text.slice(0, 500) || 'no answer from the query service'}`)
+        j = undefined
       }
-      if (j.errors?.length) {
-        const text = j.errors.map((e: any) => e.msg).join('\n')
-        throw new DbError(text, { code: String(j.errors[0].code), theirs: text })
+      // Something in between may answer for it, also in JSON; the query service gives each request a name.
+      if (!j?.requestID) throw new DbError(`HTTP ${r.status}: ${text.slice(0, 500) || 'no answer from the query service'}`, { lost: true })
+      if (j.errors?.length || !/^(success|completed)$/.test(j.status)) {
+        const text = j.errors?.map((e: any) => e.msg).join('\n') || String(j.status)
+        // One that was ended halfway may have changed something.
+        throw new DbError(text, {
+          code: String(j.errors?.[0].code ?? ''),
+          theirs: text,
+          lost: j.status !== 'errors' && j.status !== 'fatal'
+        })
       }
       return j
-    } catch (e) {
-      if (abort.signal.aborted) throw new DbError('Cancelled')
+    } catch (e: any) {
+      if (abort.signal.aborted) throw new DbError('Cancelled', { lost: e.lost })
       throw e
     } finally {
       this.running = undefined
@@ -223,7 +230,7 @@ export const couchbase: Driver = {
       if (!dryRun) {
         const saved = out.length
         const r = await (c as CbConnection).raw(text).catch((e) => {
-          throw new DbError(e.message, { code: e.code, saved, theirs: e.theirs })
+          throw new DbError(e.message, { code: e.code, saved, theirs: e.theirs, lost: e.lost })
         })
         if (r.metrics?.mutationCount !== 1) throw new DbError(`This change matched no document: ${text}`, { saved })
       }

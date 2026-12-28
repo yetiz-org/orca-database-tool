@@ -11,21 +11,7 @@ import { geoDialog, isGeo } from './geo.tsx'
 import { FindBox, Grid, type GridHandle, type Range, summarize } from './grid.tsx'
 import { num, t, tag } from './i18n.ts'
 import { Btn, Elapsed, Icon, type MenuItem, Spin, confirmBox, mac, mod, openMenu, promptBox } from './kit.tsx'
-import {
-  type Tab,
-  failed,
-  keep,
-  openConsole,
-  openData,
-  opened,
-  patchTab,
-  resolveDs,
-  setDirty,
-  sources,
-  toast,
-  useCell,
-  useReader
-} from './store.ts'
+import { failed, keep, openConsole, openData, opened, patchTab, resolveDs, saving, setDirty, sources, type Tab, toast, useCell, useReader } from './store.ts'
 import { PanelButton, RowPanel, panel, togglePanel } from './rowpanel.tsx'
 import { exportDialog, exportSelection, importDialog } from './transfer.tsx'
 import { valueDialog } from './value.tsx'
@@ -399,7 +385,7 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
         return
       }
       setBusy(true)
-      await call('data.changes', p)
+      await saving(t('正在儲存變更…', 'Saving the changes…'), (run) => call('data.changes', { ...p, run }))
       // They are saved, whatever becomes of the next page, and are seen until it is there.
       setPage({
         ...page,

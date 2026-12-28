@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { DIALECTS, literal, prettyId, quoteId } from '../../src/shared/dialects.ts'
+import { DIALECTS, literal, prettyId, quoteId, written } from '../../src/shared/dialects.ts'
 import { diffSchemas, diffScript } from '../../src/shared/diff.ts'
 import { createFormatter, formatRows, guessTypes, parseDelimited, parseJsonRows } from '../../src/shared/formats.ts'
 import { splitParts } from '../../src/shared/rpc.ts'
@@ -13,7 +13,7 @@ test('hostile names and values stay inside their quotes', () => {
   const evil = `a"b]c\`d'; DROP TABLE x; --`
   for (const kind of Object.keys(DIALECTS) as DbKind[]) {
     if (!DIALECTS[kind].sql) continue
-    if (kind === 'oracle') {
+    if (written(kind) === 'oracle') {
       assert.throws(() => quoteId(kind, evil))
       continue
     }
@@ -43,6 +43,35 @@ test('row changes bind values and need a key', () => {
     "DELETE FROM `s`.`t` WHERE `id` IS NULL AND `k` = 'a'"
   )
   assert.throws(() => changeSql('mysql', ref, { type: 'delete', key: {} }, {}, 'inline'))
+  // A cast to a type with a length cuts what is too long, and says nothing.
+  for (const [type, cast] of [
+    ['character varying(5)', 'character varying'],
+    ['varchar( 5 )', 'varchar'],
+    ['VarChar (5) [ ]', 'VarChar [ ]'],
+    ['character  varying\n( 5 ) []', 'character  varying []'],
+    ['pg_catalog.varchar(5)', 'pg_catalog.varchar'],
+    ['national character varying(5)', 'national character varying'],
+    ['character( 5 )', 'bpchar'],
+    ['pg_catalog . char (5)', 'bpchar'],
+    ['nchar(5)[3]', 'bpchar[3]'],
+    ['character', 'bpchar'],
+    ['bit( 3 )', 'varbit'],
+    ['BIT', 'varbit'],
+    ['bit varying(3)', 'bit varying'],
+    ['STRING(5)', 'STRING'],
+    ['"char"', '"char"'],
+    ['"s"."odd (5) name"', '"s"."odd (5) name"'],
+    ['numeric(4, 1)', 'numeric'],
+    ['timestamp(3) with time zone', 'timestamp with time zone']
+  ] as const)
+    assert.equal(
+      changeSql('postgres', ref, { type: 'insert', values: { a: 'x' } }, { a: type }, 'dollar').sql,
+      `INSERT INTO "s"."t" ("a") VALUES ($1::${cast})`
+    )
+  assert.match(
+    changeSql('redshift', ref, { type: 'insert', values: { a: 'x' } }, { a: 'character varying(5)' }, 'dollar').sql,
+    /\$1::varchar\(65535\)/
+  )
   assert.equal(
     changeSql('postgres', ref, { type: 'insert', values: { a: { default: true } } }, {}, 'inline').sql,
     'INSERT INTO "s"."t" DEFAULT VALUES'
@@ -72,7 +101,7 @@ test('alter table', () => {
   })
   assert.deepEqual(alterTable('postgres', table, to), [
     'ALTER TABLE "public"."t" RENAME COLUMN "a" TO "b"',
-    'ALTER TABLE "public"."t" ALTER COLUMN "b" TYPE varchar(10) USING "b"::varchar(10)',
+    'ALTER TABLE "public"."t" ALTER COLUMN "b" TYPE varchar(10) USING "b"::varchar',
     'ALTER TABLE "public"."t" ALTER COLUMN "b" SET NOT NULL',
     'ALTER TABLE "public"."t" ADD COLUMN "c" int'
   ])
@@ -101,6 +130,72 @@ test('schema comparison', () => {
   )
   assert.deepEqual(d[2]!.sql, ['ALTER TABLE "public"."t" DROP COLUMN "old"'])
   assert.equal(diffSchemas('postgres', [table], [table])[0]!.status, 'same')
+  // What one account may not see is not dropped for another, nor made twice.
+  const seen: TableInfo = { ...table, indexes: [{ name: 'i', columns: ['a'], unique: false }] },
+    unseen: TableInfo = { ...table, indexes: [], unknown: ['indexes'] }
+  for (const [x, y] of [
+    [seen, unseen],
+    [unseen, seen],
+    [unseen, unseen]
+  ] as const)
+    assert.deepEqual(diffSchemas('clickhouse', [x], [y]), [
+      { name: 't', status: 'same', notes: [], sql: [], after: [], refs: [], unknown: ['indexes'] }
+    ])
+  assert.match(diffSchemas('clickhouse', [{ ...seen, indexes: [] }], [seen])[0]!.sql.join(), /DROP INDEX/)
+  // Another difference is still found, and only that.
+  assert.deepEqual(
+    diffSchemas('clickhouse', [{ ...unseen, columns: [...table.columns, { name: 'n', type: 'Int32', nullable: false }] }], [seen])[0]!.sql.map((x) =>
+      /ADD COLUMN|INDEX/.exec(x)?.[0]
+    ),
+    ['ADD COLUMN']
+  )
+  // An index of ClickHouse is made where the table is, and is the same one there.
+  const skips = (schema: string): TableInfo => ({
+    ...table,
+    schema,
+    indexes: [{ name: 'i', columns: ['id'], unique: false, def: `ALTER TABLE \`${schema}\`.\`t\` ADD INDEX \`i\` id TYPE minmax GRANULARITY 2` }]
+  })
+  assert.match(diffSchemas('clickhouse', [skips('a $& b')], [], 'c')[0]!.sql.join(), /ALTER TABLE `c`\.`t` ADD INDEX `i` id TYPE minmax GRANULARITY 2$/)
+  assert.equal(diffSchemas('clickhouse', [skips('a $& b')], [skips('c')], 'c')[0]!.status, 'same')
+  // A key has a direction where the database keeps one.
+  const down = (desc?: string[]): TableInfo => ({
+    ...table,
+    columns: ['a', 'b'].map((name) => ({ name, type: 'int', nullable: false })),
+    primaryKey: { name: 'k', columns: ['a', 'b'], ...(desc ? { desc } : {}) }
+  })
+  assert.match(createTable('sqlserver', down(['b']))[0]!, /PRIMARY KEY \(\[a\], \[b\] DESC\)/)
+  assert.match(createTable('mysql', down(['a']))[0]!, /PRIMARY KEY \(`a` DESC, `b`\)/)
+  assert.match(createTable('postgres', down(['b']))[0]!, /PRIMARY KEY \("a", "b"\)/)
+  assert.equal(diffSchemas('sqlserver', [down(['b'])], [down(['b'])])[0]!.status, 'same')
+  assert.deepEqual(diffSchemas('sqlserver', [down(['b'])], [down()])[0]!.sql, [
+    'ALTER TABLE [public].[t] DROP CONSTRAINT [k]',
+    'ALTER TABLE [public].[t] ADD CONSTRAINT [k] PRIMARY KEY ([a], [b] DESC)'
+  ])
+  // One that does not tell the direction is no reason to make the key anew, nor to guess one.
+  const dim = (l: string[]): TableInfo => ({ ...down(), primaryKey: { name: 'k', columns: l }, unknown: ['direction'] })
+  for (const [x, y] of [
+    [dim(['a', 'b']), down(['b'])],
+    [down(['b']), dim(['a', 'b'])]
+  ] as const)
+    assert.deepEqual([diffSchemas('sqlserver', [x], [y])[0]!.status, diffSchemas('sqlserver', [x], [y])[0]!.sql], ['same', []])
+  const moved = diffSchemas('sqlserver', [dim(['b', 'a'])], [down(['b'])])[0]!
+  assert.deepEqual([moved.sql, moved.after], [[], []])
+  assert.match(moved.error!, /direction of the primary key could not be read/)
+  // A server that never tells is no reason not to make a table, but it is said what may be missing.
+  const [made] = diffSchemas('sqlserver', [{ ...down(), unknown: ['foreign keys', 'primary key'] }], [])
+  assert.match(made!.sql[0]!, /^-- Could not be read: its foreign keys, its primary key\.\nCREATE TABLE /)
+  assert.deepEqual([made!.status, made!.notes[1], made!.error], ['added', 'Could not be read: its foreign keys, its primary key', undefined])
+  // The same for keys that could not be read at all.
+  const bare: TableInfo = { ...down(), foreignKeys: [], unknown: ['primary key', 'foreign keys'] },
+    whole: TableInfo = { ...down(['b']), foreignKeys: [{ name: 'f', columns: ['a'], refTable: 't', refColumns: ['a'] }] }
+  delete bare.primaryKey
+  for (const [x, y] of [
+    [bare, whole],
+    [whole, bare]
+  ] as const) {
+    const [d] = diffSchemas('sqlserver', [x], [y])
+    assert.deepEqual([d!.status, d!.sql, d!.after], ['same', [], []])
+  }
   const serial = (schema: string): TableInfo => ({
     ...table,
     schema,

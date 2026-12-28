@@ -176,7 +176,11 @@ describe('a table in the main area', { concurrency: false }, () => {
     const status = pane().locator('.status > span').first(),
       seen: string[] = []
     for (let i = 0; i < 4; i++) {
-      await until('its page', async () => !seen.includes(await status.innerText()) && (await tool(/^重新整理/).isEnabled()))
+      // It says 0 until the first page is asked for.
+      await until('its page', async () => {
+        const now = await status.innerText()
+        return now.includes('–') && !seen.includes(now) && (await tool(/^重新整理/).isEnabled())
+      })
       seen.push(await status.innerText())
       if (i < 3) await pane().getByRole('button', { name: '下一頁' }).click()
     }

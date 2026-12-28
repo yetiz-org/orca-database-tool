@@ -1,4 +1,4 @@
-import type { Cell, DbKind, ValueKind, Written } from './types.ts'
+import type { Cell, DataSource, DbKind, ValueKind, Written } from './types.ts'
 
 interface Dialect {
   kind: DbKind
@@ -110,6 +110,14 @@ const my = {
   systemSchemas: /^(mysql|sys|performance_schema|information_schema)$/,
   types: MY_TYPES,
   quote: ['`', '`'] as [string, string]
+}
+const jdbc = {
+  ...base,
+  kind: 'jdbc' as const,
+  label: 'JDBC',
+  highlight: 'StandardSQL' as const,
+  formatter: 'sql',
+  types: ['INTEGER', 'BIGINT', 'VARCHAR(255)', 'DECIMAL(10,2)', 'DOUBLE', 'BOOLEAN', 'DATE', 'TIMESTAMP', 'CLOB', 'BLOB']
 }
 
 export const DIALECTS: Record<DbKind, Dialect> = {
@@ -303,18 +311,47 @@ export const DIALECTS: Record<DbKind, Dialect> = {
     types: [],
     quote: ['`', '`']
   },
-  jdbc: {
-    ...base,
-    kind: 'jdbc',
-    label: 'JDBC',
-    highlight: 'StandardSQL',
-    formatter: 'sql',
-    types: ['INTEGER', 'BIGINT', 'VARCHAR(255)', 'DECIMAL(10,2)', 'DOUBLE', 'BOOLEAN', 'DATE', 'TIMESTAMP', 'CLOB', 'BLOB']
-  }
+  jdbc,
+  jdbcticks: { ...jdbc, kind: 'jdbcticks', quote: ['`', '`'] },
+  jdbcms: { ...jdbc, kind: 'jdbcms', highlight: 'MSSQL', formatter: 'transactsql' },
+  jdbcpg: { ...jdbc, kind: 'jdbcpg', highlight: 'PostgreSQL', formatter: 'postgresql' },
+  jdbcora: { ...jdbc, kind: 'jdbcora', highlight: 'PLSQL', formatter: 'plsql' }
 }
 
 export const isPg = (k: DbKind) => k === 'postgres' || k === 'cockroachdb' || k === 'redshift' || k === 'greenplum'
 export const isMy = (k: DbKind) => k === 'mysql' || k === 'mariadb'
+/** Databases the plugin knows only by their JDBC driver. */
+export const isJdbc = (k: DbKind) => k.startsWith('jdbc')
+/** The built-in kind that writes values, types and structure as this one does. How its rows and tables are read is up to the JDBC driver. */
+export const written = (k: DbKind): DbKind =>
+  (({ jdbcms: 'sqlserver', jdbcpg: 'postgres', jdbcora: 'oracle' }) as Partial<Record<DbKind, DbKind>>)[k] ?? k
+/** What is behind a JDBC URL, where the plugin knows how to speak with it: how names and texts are written is not in the driver. */
+export function spoken(s: DataSource): DataSource {
+  if (s.kind !== 'jdbc') return s
+  const x =
+      /^jdbc:(?:(?:aws-wrapper|p6spy|tracing|otel|log4jdbc|datadirect|weblogic|microsoft):)*([a-z0-9]+)/i
+        .exec(s.jdbc?.url ?? '')?.[1]
+        ?.toLowerCase() ?? '',
+    kind =
+      x === 'mariadb'
+        ? x
+        : /^(mysql|singlestore)$/.test(x)
+          ? 'mysql'
+          : /^(hive2|spark|databricks|impala|bigquery)$/.test(x)
+            ? 'jdbcticks'
+            : /^(sqlserver|jtds|sybase)$/.test(x)
+              ? 'jdbcms'
+              : /^(postgresql|pgsql|edb|opengauss)$/.test(x)
+                ? 'jdbcpg'
+                : x === 'oracle'
+                  ? 'jdbcora'
+                  : s.kind
+  return kind === s.kind ? s : { ...s, kind, over: 'jdbc' }
+}
+/** As it is kept and edited. */
+export function stored({ over, ...s }: DataSource): DataSource {
+  return over ? { ...s, kind: over } : s
+}
 /** Those that can be reached over SSH hosts of their own: not a file, nor a web service of AWS. */
 export const byNetwork = (k: DbKind) => k !== 'sqlite' && k !== 'dynamodb'
 /** Whether they are used from the machine a workspace is on. */
@@ -327,7 +364,7 @@ const CQL_NATIVE =
 export function quoteId(kind: DbKind, name: string): string {
   const [open, close] = DIALECTS[kind].quote
   if (name.includes('\0')) throw new Error('Identifier contains a NUL character')
-  if (kind === 'oracle' && name.includes('"')) throw new Error('Oracle names cannot contain "')
+  if (written(kind) === 'oracle' && name.includes('"')) throw new Error('Oracle names cannot contain "')
   // Couchbase and ClickHouse read backslashes inside backticks.
   const safe = kind === 'clickhouse' ? name.replaceAll('\\', '\\\\') : name
   return open + safe.replaceAll(close, close + close) + close
@@ -345,7 +382,7 @@ export function prettyId(kind: DbKind, name: string): string {
   const plain =
     kind === 'oracle'
       ? /^[A-Z][A-Z0-9_$#]*$/
-      : kind === 'jdbc'
+      : isJdbc(kind)
         ? /^[A-Z_][A-Z0-9_]*$/
         : isPg(kind) || isCql(kind)
           ? PLAIN
@@ -391,6 +428,7 @@ function partiql(v: any): string {
 }
 
 export function literal(kind: DbKind, value: Cell | Written, type?: string, valueKind?: ValueKind): string {
+  kind = written(kind)
   if (value === null) return 'NULL'
   if (typeof value === 'object') return value.sql
   if (typeof value === 'boolean')
@@ -473,6 +511,8 @@ function text(kind: DbKind, s: string): string {
     const f = standIn(s)
     return `REPLACE(${text(kind, s.replace(/\\(?=[\r\n])/g, f))} COLLATE Latin1_General_BIN2, N'${f}', N'\\')`
   }
+  // One of these reads '' as two texts.
+  if (kind === 'jdbcticks') return `'${s.replace(/[\\']/g, '\\$&').replaceAll('\n', '\\n').replaceAll('\r', '\\r')}'`
   if (isMy(kind) || kind === 'clickhouse' || kind === 'couchbase') s = s.replaceAll('\\', '\\\\')
   // The mysql and sqlite3 clients drop carriage returns when they read a file, and stop at some control characters.
   if (isMy(kind)) s = s.replace(/[\0\r\x1a]/g, (c) => ({ '\0': '\\0', '\r': '\\r' })[c] ?? '\\Z')
@@ -491,7 +531,7 @@ function text(kind: DbKind, s: string): string {
 
 /** The least a server can be asked. The others answer each request on its own and keep no connection. */
 export const ping = (kind: DbKind): string | undefined =>
-  kind === 'oracle'
+  written(kind) === 'oracle'
     ? 'SELECT 1 FROM dual'
     : kind === 'redis'
       ? 'PING'
@@ -511,6 +551,10 @@ export function paginate(kind: DbKind, select: string, orderBy: string, offset: 
     case 'oracle':
       return `${select}${order} OFFSET ${offset} ROWS FETCH NEXT ${limit} ROWS ONLY`
     case 'jdbc':
+    case 'jdbcticks':
+    case 'jdbcms':
+    case 'jdbcpg':
+    case 'jdbcora':
       return `${select}${order}`
     case 'cassandra':
     case 'keyspaces':
@@ -526,10 +570,12 @@ export function paginate(kind: DbKind, select: string, orderBy: string, offset: 
 /** Whether the table numbers the column itself. */
 export const numbered = (c: { auto?: boolean; default?: string | null }): boolean => !!c.auto || /^nextval\(/.test(c.default ?? '')
 export const baseType = (c: { type: string; base?: string }): string => c.base ?? c.type
-export function kindOfType(type: string): ValueKind {
+export function kindOfType(type: string, kind?: DbKind): ValueKind {
   const t = type.toLowerCase()
   if (/^(array|map|tuple|nested|list|set)\b|\[\]$|^_|json|variant|object\b/.test(t)) return 'json'
-  if (/^(nullable|lowcardinality)\((.*)\)$/.test(t)) return kindOfType(t.replace(/^\w+\(/, '').replace(/\)$/, ''))
+  if (/^(nullable|lowcardinality)\((.*)\)$/.test(t)) return kindOfType(t.replace(/^\w+\(/, '').replace(/\)$/, ''), kind)
+  // One bit of PostgreSQL is a text of one digit, and no yes or no.
+  if (/^bit\b/.test(t) && kind && isPg(written(kind))) return 'text'
   if (/^bool|^bit$|^bit\(1\)$/.test(t)) return 'bool'
   if (/interval|point|range/.test(t)) return 'text'
   if (

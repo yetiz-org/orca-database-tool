@@ -2,7 +2,7 @@
 
 **English** · [繁體中文](zh-TW/agents.md)
 
-The plugin is also an MCP server, so that an agent such as Claude Code or Codex can look into a database by itself. No connection is open to agents until you open it: **⋯ → Let agents query…** in the explorer, or the context menu of a connection. The choice stays on this computer, also when connections are kept in a shared folder. Passwords never reach the agent, but what it reads becomes part of its conversation, and so goes to the model it uses.
+The plugin is also an MCP server, so that an agent such as Claude Code or Codex can look into a database by itself. No connection is open to agents until you open it: **⋯ → MCP settings…** in the explorer, or the context menu of a connection. The choice stays on this computer, also when connections are kept in a shared folder. Passwords never reach the agent, but what it reads becomes part of its conversation, and so goes to the model it uses.
 
 | Tool | What it does |
 |---|---|
@@ -18,6 +18,6 @@ The plugin is also an MCP server, so that an agent such as Claude Code or Codex 
 
 ## Limits and safety
 
-- Everything not known to only read is refused, and so are functions that reach files or other servers, act on the server, run SQL given to them as a text, or tell passwords; the agent is told which one and why. Where the database has transactions, each query also runs in one that is read-only and rolled back. This is a guardrail and no boundary: a function of your own may still do more, so use an account that can only read for important databases.
+- Everything not known to only read is refused, and so are functions that reach files or other servers, act on the server, run SQL given to them as a text, leave a lock or a setting behind, or tell passwords; the agent is told which one and why. Where the database has transactions, each query also runs in one that is read-only and rolled back. This is a guardrail and no boundary: a function of your own may still do more, so use an account that can only read for important databases.
 - What agents ran is in the query history, marked with `agent`.
 - The server listens on a socket in `~/.orca-database-tools` (a named pipe on Windows, which is not tested), open to your account only. Any program that runs under your account can use it, as it could read your files.

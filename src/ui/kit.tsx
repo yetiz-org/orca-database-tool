@@ -2,7 +2,7 @@ import type { ComponentChildren, JSX } from 'preact'
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
 import { clock } from '../shared/clock.ts'
 import { num, t } from './i18n.ts'
-import { Cell_, toasts, useCell } from './store.ts'
+import { Cell_, toasts, useCell, waits } from './store.ts'
 
 const PATHS: Record<string, string> = {
   db: 'M3 4c0-1.1 2.2-2 5-2s5 .9 5 2-2.2 2-5 2-5-.9-5-2zM3 4v8c0 1.100 2.200 2 5 2s5-.9 5-2V4M3 8c0 1.100 2.200 2 5 2s5-.9 5-2',
@@ -524,7 +524,8 @@ function Items({
             disabled={x.disabled}
             aria-haspopup={x.items ? 'menu' : undefined}
             aria-expanded={x.items ? sub?.i === i : undefined}
-            onMouseEnter={(e) => (x.items ? open(i, e.currentTarget, true) : setSub(undefined))}
+            // Not when it is entered: a menu that finds no room is moved, and then it is the menu that came under the pointer.
+            onMouseMove={(e) => sub?.i !== i && (x.items ? open(i, e.currentTarget, true) : setSub(undefined))}
             onClick={(e) => (x.items ? open(i, e.currentTarget, false) : run(x.run))}
           >
             {face(x)}
@@ -615,6 +616,18 @@ export function Picks({
 export function Toasts() {
   return (
     <div class="toasts" aria-live="polite">
+      {useCell(waits).map((x) => (
+        <div key={x.id} class="toast wait">
+          <Spin />
+          {x.text}
+          <Btn
+            icon={x.last ? 'unplug' : 'stop'}
+            kind="warn"
+            label={x.last ? t('中斷連線', 'Disconnect') : t('停止', 'Stop')}
+            onClick={x.stop}
+          />
+        </div>
+      ))}
       {useCell(toasts).map((x) => (
         <div key={x.id} class={`toast ${x.tone}`} onClick={() => toasts.update((l) => l.filter((y) => y !== x))}>
           {x.text}

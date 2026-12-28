@@ -1,5 +1,5 @@
 // What an agent may ask, beyond what read-only mode refuses. A guardrail and no boundary: that is the database account.
-import { DIALECTS } from '../../shared/dialects.ts'
+import { DIALECTS, isJdbc } from '../../shared/dialects.ts'
 import { codeOnly, familyOf, skipToken, uncommented } from '../../shared/split.ts'
 import type { DataSource, DbKind } from '../../shared/types.ts'
 import { DbError } from '../drivers/base.ts'
@@ -23,11 +23,12 @@ const REFUSED: Record<'any' | 'pg' | 'mysql' | 'clickhouse', Partial<Record<Why,
     // SQLite and its shell, H2, DuckDB, Oracle, SQL Server
     files: `readfile writefile edit fsdir zipfile sqlar_\\w+ file_read file_write csvread csvwrite
       read_(text|blob|parquet|(csv|(nd)?json)\\w*) parquet_scan sniff_csv bfilename
-      openrowset dm_os_\\w*file\\w* dm_xcs_enumerate_blobdirectory fn_get_audit_file fn_trace_gettable fn_xe_file_target_read_file fn_dump_dblog\\w*`,
+      openrowset dm_os_\\w*file\\w* dm_xcs_enumerate_blobdirectory fn_get_audit_file fn_trace_gettable fn_xe_file_target_read_file fn_dump_dblog\\w*
+      fn_MSxe_read_event_stream fn_xcs_get_file_rowcount`,
     away: `link_schema curl httpuritype dburitype xdburitype openquery opendatasource fn_ledger_retrieve_digests_from_url ai_generate_\\w+`,
     runs: `load_extension fts3_tokenizer eval sp_\\w+ xp_\\w+`,
     server: `abort_session cancel_session system\\$\\w+`,
-    secret: `loginproperty pwdcompare fn_repldecryptver4`
+    secret: `loginproperty pwdcompare fn_repldecryptver4 fn_getproviderstring`
   },
   pg: {
     files: `pg_read_(binary_)?file\\w* pg_stat_file pg_ls_\\w+ pg_logdir_ls pg_file_\\w+ lo_import lo_export
@@ -38,10 +39,10 @@ const REFUSED: Record<'any' | 'pg' | 'mysql' | 'clickhouse', Partial<Record<Why,
     server: `pg_(cancel|terminate)_backend pg_reload_conf pg_rotate_logfile\\w* pg_log_\\w+ pg_notify pg_promote pg_switch_(wal|xlog)
       pg_create_restore_point pg_(start|stop)_backup pg_backup_\\w+ pg_(wal|xlog)_replay_\\w+ pg_logical_\\w+ pg_replication_\\w+
       pg_(create|copy|drop)_(\\w+_)?replication_slot pg_sync_replication_slots pg_stat_reset\\w* pg_stat_statements_reset
-      pg_(clear|restore)_(attribute|relation)_stats pg_import_system_collations pg_extension_config_dump pg_stop_making_pinned_objects
+      pg_(clear|restore)_(attribute|relation)_stats pg_import_system_collations pg_extension_config_dump pg_stop_making_pinned_objects pg_nextoid binary_upgrade_\\w+
       brin_(de)?summarize_\\w+ gin_clean_pending_list heap_force_\\w+ pg_truncate_visibility_map pg_buffercache_evict\\w* pg_prewarm autoprewarm_\\w+
       lo_creat lo_create lo_from_bytea lo_put lo_truncate lo_truncate64 lo_unlink lowrite`,
-    session: `pg_(try_)?advisory_\\w+ set_config setseed pg_export_snapshot nextval setval`
+    session: `pg_(try_)?advisory_\\w+ set_config set_limit setseed pg_export_snapshot nextval setval`
   },
   mysql: {
     files: `load_file`,
@@ -212,7 +213,7 @@ function refused(kind: DbKind, text: string, within: string[]): { what: string; 
     // Behind JDBC can be any server.
     lists = [
       'any',
-      ...(kind === 'jdbc' ? ['pg', 'mysql'] : family === 'pg' || family === 'mysql' ? [family] : kind === 'clickhouse' ? [kind] : [])
+      ...(isJdbc(kind) ? ['pg', 'mysql'] : family === 'pg' || family === 'mysql' ? [family] : kind === 'clickhouse' ? [kind] : [])
     ]
   for (const [re, why] of lists.flatMap((x) => CALLS[x]!)) {
     const what = re.exec(sql)?.[1]

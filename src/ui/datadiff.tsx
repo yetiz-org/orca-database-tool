@@ -6,7 +6,7 @@ import { call, runJob } from './api.ts'
 import { Grid } from './grid.tsx'
 import { num, t } from './i18n.ts'
 import { Btn, Icon, Spin, byName, confirmBox } from './kit.tsx'
-import { failed, openConsole, sourceOf, toast } from './store.ts'
+import { failed, openConsole, sourceOf, stopJob, toast } from './store.ts'
 import { Pick, type Side } from './tools.tsx'
 
 interface Summary {
@@ -168,7 +168,7 @@ export function DataCompare() {
         />
         <Table side={a} value={ta} set={setTa} />
         {job ? (
-          <Btn icon="stop" label={t('停止', 'Stop')} onClick={() => call('job.cancel', { id: job }).catch(failed)} />
+          <Btn icon="stop" label={t('停止', 'Stop')} onClick={() => stopJob(job).catch(failed)} />
         ) : (
           <Btn kind="go" label={t('比較', 'Compare')} disabled={!ta || !tb} onClick={go} />
         )}

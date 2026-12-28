@@ -336,7 +336,7 @@ export function plainSelect(sql: string, kind: DbKind): PlainSelect | undefined 
   if (splitStatements(sql, kind).length !== 1) return undefined
   const { list, open } = tokens(sql, kind, 0),
     L = list.filter((x, i) => x.k !== ';' || i < list.length - 1),
-    name = (x: Tok) => (x.k && familyOf(kind) === 'pg' ? x.v.toLowerCase() : x.k && kind === 'oracle' ? x.v.toUpperCase() : x.v)
+    name = (x: Tok) => taken(x, kind)
   if (open || L[0]?.k !== 'SELECT') return undefined
   // At the top only: a subquery in a condition changes nothing about whose rows these are.
   let depth = 0
@@ -464,4 +464,172 @@ export function joinConditions(sql: string, pos: number, kind: DbKind, model: Ta
     link(x, last, false)
   }
   return [...out]
+}
+
+export interface Scope {
+  /** What can stand at the position: a table, a value such as a column, or rather a word of the language after one. */
+  want: 'table' | 'value' | 'word'
+  /** The tables whose columns can be named there, the closest first. */
+  /** Without quotes in the case the database gives them. Without a schema it is the one at hand. */
+  tables: { name: string; schema?: string; as?: string }[]
+}
+/** A name as the database takes it. */
+const taken = (x: Tok, kind: DbKind): string =>
+  x.k && familyOf(kind) === 'pg' ? x.v.toLowerCase() : x.k && kind === 'oracle' ? x.v.toUpperCase() : x.v
+/** The same for comparing: where names without quotes are given a case of their own, two may differ in nothing else. */
+export const caseCounts = (kind: DbKind): boolean => familyOf(kind) === 'pg' || kind === 'oracle'
+const VALUES =
+    /^(SELECT|DISTINCT|ALL|TOP|WHERE|PREWHERE|ON|HAVING|QUALIFY|SET|BY|AND|OR|NOT|XOR|LIKE|ILIKE|RLIKE|REGEXP|IN|IS|BETWEEN|CASE|WHEN|THEN|ELSE|RETURNING|ANY|SOME|ESCAPE|DIV|MOD|INTERVAL|USING|STRAIGHT_JOIN|HIGH_PRIORITY|SQL_NO_CACHE|SQL_CALC_FOUND_ROWS)$/,
+  CLAUSE =
+    /^(SELECT|FROM|JOIN|APPLY|WHERE|PREWHERE|ON|USING|HAVING|QUALIFY|SET|GROUP|ORDER|PARTITION|RETURNING|VALUES|WHEN|INTO|UPDATE|LIMIT|OFFSET|FETCH|WINDOW|FOR|WITH|DUPLICATE)$/,
+  MIX = /^(UNION|EXCEPT|INTERSECT|MINUS)$/
+/** What the statement is about at a position, for what to offer there. `pos` is where the word that is being typed begins. Undefined where that is anybody's guess. */
+export function scopeAt(sql: string, pos: number, kind: DbKind): Scope | undefined {
+  const id = (name: string) => (caseCounts(kind) ? name : name.toLowerCase()),
+    { list: all } = tokens(sql, kind, 0),
+    // The word itself says nothing yet.
+    L = all
+      .filter((x) => x.to <= pos || x.from > pos)
+      // It joins, unless it stands behind SELECT, where it says how.
+      .map((x, i, l) => (x.k === 'STRAIGHT_JOIN' && !/^(SELECT|DISTINCT|ALL)$/.test(l[i - 1]?.k ?? '') ? { ...x, k: 'JOIN' } : x)),
+    at = L.filter((x) => x.to <= pos).length,
+    before = L[at - 1]
+  if (all.some((x) => x.t === 'str' && x.from < pos && pos < x.to)) return undefined
+  let verb = L.findIndex((x) => x.k !== '(')
+  if (!before || before.k === '.' || !/^(SELECT|WITH|INSERT|REPLACE|UPDATE|DELETE|MERGE|EXPLAIN)$/.test(L[verb]?.k ?? '')) return undefined
+  const ends = new Map<number, number>(),
+    open: number[] = []
+  for (const [i, x] of L.entries())
+    if (x.k === '(') open.push(i)
+    else if (x.k === ')' && open.length) ends.set(open.pop()!, i)
+  // Behind WITH stands what the statement does.
+  if (L[verb]!.k === 'WITH')
+    for (let i = verb + 1; i < L.length; i++)
+      if (L[i]!.k === '(') i = ends.get(i) ?? L.length
+      else if (/^(SELECT|INSERT|REPLACE|UPDATE|DELETE|MERGE)$/.test(L[i]!.k) && L[i - 1]!.k === ')') {
+        verb = i
+        break
+      }
+  const first = L[verb]!.k
+  // The queries around the position, the closest first; a bracket that holds none belongs to the one it is in.
+  const around = L.slice(0, at)
+      .flatMap((x, i) => (x.k === '(' && (ends.get(i) ?? L.length) >= at && /^(SELECT|WITH)$/.test(L[i + 1]?.k ?? '') ? [i] : []))
+      .reverse(),
+    ctes = new Set(
+      L.flatMap((x, i) => {
+        if (x.t !== 'id' || !/^(WITH|RECURSIVE|,)$/.test(L[i - 1]?.k ?? '')) return []
+        let j = i + 1
+        if (L[j]?.k === '(') j = (ends.get(j) ?? L.length) + 1
+        return L[j]?.k === 'AS' && /^(\(|NOT|MATERIALIZED)$/.test(L[j + 1]?.k ?? '') ? [id(taken(x, kind))] : []
+      })
+    ),
+    tables: Scope['tables'] = [],
+    shadowed = new Set<string>()
+  let clause = '',
+    since = -1
+  for (const [n, start] of [...around, -1].entries()) {
+    // Where the position is in this query: itself, or the bracket it is in.
+    const here = n ? around[n - 1]! : at
+    let end = start < 0 ? L.length : (ends.get(start) ?? L.length),
+      from = start + 1,
+      now = ''
+    const own: number[] = [],
+      seen: string[] = []
+    for (let i = from; i < end; i++) {
+      if (MIX.test(L[i]!.k)) {
+        if (i < here) {
+          from = i + 1
+          own.length = 0
+          continue
+        }
+        end = i
+        break
+      }
+      own.push(i)
+      // What is in brackets is another matter, unless the position is in there.
+      if (L[i]!.k === '(') i = Math.min(ends.get(i) ?? L.length, end)
+    }
+    const begins = (i: number) =>
+      L[i]!.t === 'id' &&
+      CLAUSE.test(L[i]!.k) &&
+      L[i - 1]?.k !== '.' &&
+      !(/^(FROM|ON)$/.test(L[i]!.k) && L[i - 1]?.k === 'DISTINCT') &&
+      !(L[i]!.k === 'WITH' && L[i + 1]?.k === 'TIES')
+    const last = own.findLast((i) => i < here && begins(i)) ?? -1,
+      // ON DUPLICATE KEY UPDATE sets, and names no table.
+      sets = (i: number) => L[i]?.k === 'UPDATE' && L[i - 1]?.k === 'KEY',
+      part = sets(last) ? 'SET' : (L[last]?.k ?? '')
+    if (!n) {
+      since = last
+      clause = part
+    }
+    // What a query reads from does not see what else it reads from, and WITH nothing of what comes after it. LATERAL does.
+    else if (/^(FROM|JOIN|USING|INTO|WITH|)$/.test(part) && L[here - 1]?.k !== 'LATERAL') continue
+    for (const i of own) {
+      const x = L[i]!
+      if (begins(i)) now = x.k
+      const names =
+        (/^(FROM|JOIN|APPLY|INTO|UPDATE)$/.test(x.k) && !sets(i)) ||
+        (x.k === 'MERGE' && i === verb && L[i + 1]?.k !== 'INTO') ||
+        (x.k === ',' && /^(FROM|JOIN|UPDATE)$/.test(now)) ||
+        (x.k === 'USING' && /^(MERGE|DELETE)$/.test(first))
+      // ON sees what is joined up to it.
+      if (!names || (i >= here && /^(ON|JOIN|FROM|APPLY)$/.test(part))) continue
+      let j = i + 1
+      while (/^(LATERAL|ONLY)$/.test(L[j]?.k ?? '')) j++
+      const parts: string[] = []
+      // Such as the database `default` of ClickHouse.
+      if (L[j]?.t === 'id' && (!STOP.has(L[j]!.k) || L[j + 1]?.k === '.')) {
+        parts.push(taken(L[j]!, kind))
+        while (L[j + 1]?.k === '.' && L[j + 2]?.t === 'id') parts.push(taken(L[(j += 2)]!, kind))
+        j++
+      }
+      // A query in brackets, or a function; both can have a name.
+      const made = L[j]?.k === '(' && x.k !== 'INTO'
+      if (made) j = (ends.get(j) ?? L.length) + 1
+      else if (!parts.length) continue
+      if (L[j]?.k === 'AS') j++
+      const as = L[j]?.t === 'id' && !STOP.has(L[j]!.k) && L[j]!.from !== pos ? taken(L[j]!, kind) : undefined,
+        name = parts.at(-1),
+        label = as ?? name,
+        called = label === undefined ? undefined : id(label)
+      // INSERT INTO t SELECT … reads the others.
+      if (x.k === 'INTO' && /^(INSERT|REPLACE)$/.test(first) && /^(SELECT|WHERE|GROUP|ORDER|HAVING)$/.test(clause)) continue
+      // An inner name hides an outer one, whatever it stands for.
+      if (called === undefined || shadowed.has(called)) continue
+      seen.push(called)
+      // Nobody knows the columns of these, nor those of another database.
+      if (made || !name || parts.length > 2 || (parts.length === 1 && ctes.has(id(name)))) continue
+      tables.push({ name, ...(parts.length > 1 ? { schema: parts.at(-2)! } : {}), ...(as ? { as } : {}) })
+    }
+    for (const x of seen) shadowed.add(x)
+  }
+  const prev = before.k,
+    // What stands before the brackets that end here.
+    held = prev === ')' ? [...ends].find(([, end]) => end === at - 1)?.[0] : undefined,
+    // How many, or of which, and not yet what.
+    how = (n: number): boolean =>
+      L[n]?.k === 'TOP' ||
+      (L[n]?.k === 'ON' && L[n - 1]?.k === 'DISTINCT') ||
+      (L[n]?.k === 'PERCENT' && (L[n - 1]?.k === ')' || L[n - 2]?.k === 'TOP')) ||
+      (L[n]?.k === 'TIES' && L[n - 1]?.k === 'WITH'),
+    // SELECT * and t.* are whole, and so is what a word or a value ends.
+    whole =
+      !(how(held === undefined ? at - 2 : held - 1) && (held !== undefined || before.t === 'num')) &&
+      !(/^(PERCENT|TIES)$/.test(prev) && how(at - 1)) &&
+      ((before.t === 'id' && !VALUES.test(prev) && !CLAUSE.test(prev)) ||
+        /^(num|str)$/.test(before.t) ||
+        prev === ')' ||
+        (prev === '*' && /^(SELECT|DISTINCT|ALL|,|\.)$/.test(L[at - 2]?.k ?? '')))
+  if (prev === 'AS') return undefined
+  if (prev === 'MERGE') return { want: 'table', tables }
+  if (/^(FROM|JOIN|APPLY|INTO|UPDATE)$/.test(clause) || (clause === 'USING' && /^(MERGE|DELETE)$/.test(first))) {
+    // The columns of INSERT INTO t (…).
+    const list = clause === 'INTO' && L.slice(since, at).some((x, i) => x.k === '(' && (ends.get(since + i) ?? L.length) >= at)
+    if (list) return whole ? undefined : { want: 'value', tables }
+    return { want: whole ? 'word' : 'table', tables }
+  }
+  if (/^(LIMIT|OFFSET|FETCH|VALUES|FOR|WITH|WINDOW|)$/.test(clause)) return undefined
+  if (/^(GROUP|ORDER|PARTITION|DUPLICATE)$/.test(prev)) return { want: 'word', tables }
+  return { want: whole ? 'word' : 'value', tables }
 }

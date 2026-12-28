@@ -160,16 +160,14 @@ describe('Amazon Keyspaces and Cassandra in the window', { concurrency: false },
     await p.keyboard.press('Control+Shift+Enter')
     await dlg().getByRole('button', { name: '執行' }).click()
     await dlg().waitFor({ state: 'detached' })
-    for (
-      let i = 0;
-      i < 40 &&
-      !s.seen.some(
-        (x) =>
-          /system_schema_mcs\.keyspaces/.test(x.sql) && /odbt_u/.test(x.sql) && s.seen.some((y) => /^CREATE KEYSPACE odbt_u/.test(y.sql))
-      );
-      i++
-    )
-      await p.waitForTimeout(100)
+    // It asks how far the keyspace is once the server has answered. The one before asked the same about its own.
+    const made = () => {
+      const l = s.seen.map((x) => x.sql),
+        at = l.findIndex((x) => /^CREATE KEYSPACE odbt_u/.test(x))
+      return at >= 0 && l.slice(at).some((x) => /system_schema_mcs\.keyspaces/.test(x))
+    }
+    for (let i = 0; i < 400 && !made(); i++) await p.waitForTimeout(100)
+    assert.ok(made())
     await p.waitForTimeout(900)
     await node('AWS 商店').click({ button: 'right' })
     await p.locator('.menu button', { hasText: '重新整理' }).click()

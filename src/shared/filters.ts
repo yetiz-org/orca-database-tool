@@ -1,5 +1,5 @@
 // Conditions for one column, as a person puts them together without writing SQL.
-import { isCql, isMy, isPg, literal, prettyId, quoteId } from './dialects.ts'
+import { isCql, isJdbc, isMy, isPg, literal, prettyId, quoteId, written as behind } from './dialects.ts'
 import type { Cell, Column, DbKind } from './types.ts'
 
 export type Op = '=' | '<>' | '>' | '>=' | '<' | '<=' | 'contains' | 'starts' | 'ends' | 'null' | 'notnull' | 'in' | 'notin'
@@ -75,7 +75,7 @@ function written(kind: DbKind, c: Column): { sql: string; end: boolean } | undef
     return /char|^rowid/.test(t) ? all(`TO_CHAR(${q})`) : undefined
   }
   if (kind === 'clickhouse') return all(c.kind === 'json' ? `toJSONString(${q})` : `toString(${q})`)
-  return all(kind === 'jdbc' ? `CAST(${q} AS VARCHAR(4000))` : `CAST(${q} AS TEXT)`)
+  return all(isJdbc(kind) ? `CAST(${q} AS VARCHAR(4000))` : `CAST(${q} AS TEXT)`)
 }
 
 /** How the database writes any other value, though it is not what is seen: to look through a whole table for a text. */
@@ -87,7 +87,7 @@ function castText(kind: DbKind, c: Column): string | undefined {
   if (kind === 'sqlserver') return `CAST(${q} AS nvarchar(max))`
   if (kind === 'oracle') return `TO_CHAR(${q})`
   if (kind === 'clickhouse') return `toString(${q})`
-  return kind === 'jdbc' ? `CAST(${q} AS VARCHAR(4000))` : `CAST(${q} AS TEXT)`
+  return isJdbc(kind) ? `CAST(${q} AS VARCHAR(4000))` : `CAST(${q} AS TEXT)`
 }
 /** Whether a column holds a text somewhere, without regard to case where the database can. Without a type that can be read as text, nothing; `loose`: then as the database writes it. */
 export function likeSql(
@@ -97,6 +97,7 @@ export function likeSql(
   at: 'contains' | 'starts' | 'ends' = 'contains',
   loose = false
 ): string | undefined {
+  kind = behind(kind)
   const cast = loose ? castText(kind, c) : undefined,
     w = written(kind, c) ?? (cast ? { sql: cast } : undefined),
     t = plainType(c)
@@ -117,12 +118,13 @@ export function likeSql(
     return at === 'ends'
       ? `endsWith(lowerUTF8(${sql}), lowerUTF8(${literal(kind, part)}))`
       : `positionCaseInsensitiveUTF8(${sql}, ${literal(kind, part)}) ${at === 'starts' ? '= 1' : '> 0'}`
-  if (kind === 'oracle' || kind === 'jdbc') return `UPPER(${sql}) LIKE UPPER(${pat}) ESCAPE '!'`
+  if (kind === 'oracle' || isJdbc(kind)) return `UPPER(${sql}) LIKE UPPER(${pat}) ESCAPE '!'`
   return `${sql} LIKE ${pat} ESCAPE '!'`
 }
 
 /** What a filter on this column can say. */
 export function opsOf(kind: DbKind, c: Column): Op[] {
+  kind = behind(kind)
   if (kind === 'redis') return []
   if (isCql(kind)) return ['=', '>', '>=', '<', '<=', 'in']
   const by = compared(kind, c),
@@ -190,6 +192,7 @@ function mongoCondition(c: Column, op: Op, l: Cell[]): string {
 }
 /** One condition. NULL among the values of a list is asked for on its own, as IN never finds it. */
 export function condition(kind: DbKind, c: Column, op: Op, values: Cell[]): string {
+  kind = behind(kind)
   if (kind === 'mongodb') return mongoCondition(c, op, values)
   const { sql: q, value: lit } = compared(kind, c) ?? { sql: prettyId(kind, c.name), value: (v: Cell) => literal(kind, v) },
     column = `${kind === 'couchbase' ? 'd.' : ''}${prettyId(kind, c.name)}`,

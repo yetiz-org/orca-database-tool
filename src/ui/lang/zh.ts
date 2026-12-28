@@ -33,8 +33,8 @@ export default {
   Table: '表',
   '(whole schema)': '（整个 schema）',
   'Close to agents': '不再允许智能体查询',
-  'Let agents query…': '允许智能体查询…',
-  'Let agents query': '允许智能体查询',
+  'MCP settings…': 'MCP 设置…',
+  'MCP settings': 'MCP 设置',
   Save: '保存',
   'Agents on this computer can see the tables of the ticked connections and run queries that only read; anything that writes is refused. What they read becomes part of their conversation, and so goes to the model they use.':
     '这台电脑上的智能体可以看到已勾选连接中的表，并执行只读取数据的查询；任何写入都会被拒绝。读取到的内容会进入智能体的对话，因此也会发送给它所用的模型。',
@@ -232,6 +232,11 @@ export default {
   'Make a new schema': '新建 schema',
   'Make a new database': '新建数据库',
   Tables: '表',
+  Keywords: '关键字',
+  'The structure of this table could not be read completely': '无法完整读取此表的结构',
+  'The structure of {0} tables could not be read completely, and what is missing is not compared':
+    '{0} 张表的结构无法完整读取，缺少的部分未比较',
+  'The structure of {0} could not be read, so completion may lack columns: {1}': '无法读取 {0} 的结构，补全可能缺少列：{1}',
   'All {0}': '全部 {0} 张',
   Contents: '内容',
   'With the rows': '包含数据',
@@ -900,14 +905,14 @@ export default {
   '{0} row': '{0} 行',
   'The target data source is read-only': '目标数据源为只读',
   '\nNothing was saved.': '\n没有保存任何更改。',
-  '\nThe connection was lost while saving. Check the data before doing it again.': '\n保存时连接中断。请先检查数据再重做。',
+  '\nIt is not known whether this was saved. Check the data before doing it again.': '\n无法确定是否已保存。请先检查数据再重做。',
   '\nThe first $1 changes were saved.': '\n前 $1 个更改已保存。',
   '\n$1 rows before this were saved.': '\n在此之前的 $1 行已保存。',
   Cancelled: '已取消',
   'The connection to the database was lost': '与数据库的连接已中断',
   'This session was closed': '此会话已关闭',
-  'The query did not stop, so its connection was closed; an open transaction was not saved':
-    '查询没有停止，因此已关闭其连接；未提交的事务没有保存',
+  'The query did not stop, so its connection was closed, and what was not committed is gone. If it was saving something, check the data before doing it again.':
+    '查询没有停止，因此已关闭其连接，未提交的更改也已丢失。如果它正在保存数据，请先检查再重做。',
   'To use an SSH tunnel, write the host and the port in the JDBC URL': '要使用 SSH 隧道，请在 JDBC URL 中写明主机和端口',
   'An SSH tunnel cannot be used with the option connectString; fill in host, port and service':
     'SSH 隧道不能与 connectString 选项一起使用，请填写主机、端口和 service',
@@ -957,6 +962,7 @@ export default {
   'A filter cannot contain comments': '筛选条件不能包含注释',
   'Unclosed quote or comment in the filter': '筛选条件中的引号或注释没有结束',
   'Unbalanced parentheses in the filter': '筛选条件中的括号不匹配',
+  'The server closed the connection before the sign-in was over. Check the port': '服务器在登录完成前关闭了连接，请确认端口是否正确',
   'The server accepted the connection but does not answer': '服务器接受了连接，但没有响应',
   'There is no consistency level $1; use one of $2': '没有一致性级别 $1，请使用以下之一：$2',
   'Cassandra cannot cancel a running statement': 'Cassandra 无法取消正在执行的语句',
@@ -1025,6 +1031,7 @@ export default {
   '$1 cannot cancel a running statement': '$1 无法取消正在执行的语句',
   'Already in $1: $2. Nothing was copied.': '$1 中已存在：$2。没有复制任何内容。',
   '\nThe $1 tables before it were copied and stay.': '\n在它之前的 $1 张表已复制并会保留。',
+  '\nThe $1 statements before this were run.': '\n在此之前的 $1 条语句已执行。',
   'Line $1: $2 is a command of psql only': '第 $1 行：$2 是 psql 专用的命令',
   'Line $1: COPY … FROM stdin with options is not supported': '第 $1 行：不支持带选项的 COPY … FROM stdin',
   'Line $1: the rows of COPY do not end; the file may be incomplete': '第 $1 行：COPY 的数据没有结束标记，文件可能不完整',
@@ -1136,5 +1143,12 @@ export default {
   'Dump {0}': '导出 {0}',
   'Rename {0}': '重命名 {0}',
   'Modify table {0}': '修改表 {0}',
-  'Could not read {0}': '无法读取 {0}'
+  'Could not read {0}': '无法读取 {0}',
+  'Saving the changes…': '正在保存更改…',
+  'Committing…': '正在提交…',
+  'Rolling back…': '正在回滚…',
+  'Importing…': '正在导入…',
+  'Running…': '正在执行…',
+  'It has not stopped yet. Stop it again to end its connection.': '尚未停止。再停止一次会断开它的连接。',
+  'The other computer cannot be reached any more': '无法再连上对方主机'
 } as Record<string, string>

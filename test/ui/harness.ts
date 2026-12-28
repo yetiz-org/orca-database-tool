@@ -63,7 +63,7 @@ window.saved = []; window.docText = ${JSON.stringify(o.doc?.text ?? '')};
   const post = async (path, body) => { const r = await fetch(path, { method: 'POST', body: JSON.stringify(body) }); const j = await r.json(); locale = ${JSON.stringify(o.locale)}; if (j.error) throw Object.assign(new Error(j.error.message), j.error); return j.output };
   const poll = async () => { for (;;) { try { const l = await post('/events', { after: seq }); for (const e of l) { seq = e.n; for (const f of on[e.event] ?? []) f(e.payload) } } catch {} await new Promise((r) => setTimeout(r, 100)) } }; poll();
   const replace = [];
-  window.orca = Object.freeze({ get locale() { return locale }, api: { major: 1, minor: 10 }, plugin: { request: (name, input) => post('/request', { name, input }), on: (e, f) => { (on[e] ??= []).push(f); return { dispose() {} } } },
+  window.orca = Object.freeze({ get locale() { return locale }, api: { major: 1, minor: 10 }, plugin: { request: (name, input) => post('/request', { name, input }), on: (e, f) => { (on[e] ??= []).push(f); return { dispose() { on[e] = on[e].filter((x) => x !== f) } } } },
     on: (e, f) => { if (e === 'workspace.changed') (window.watch ??= []).push(f); return { dispose() {} } },
     storage: { get: (k) => post('/storage', { get: k }), set: (k, v) => post('/storage', { set: k, value: v }) },
     files: { saveAs: async (x) => { if (!navigator.userActivation.isActive) throw Object.assign(new Error('needs a press'), { code: 'not_permitted' }); window.saved.push({ name: x.suggestedName, size: x.data.byteLength ?? x.data.length, text: typeof x.data === 'string' ? x.data : new TextDecoder().decode(x.data).slice(0, 5000) }); return { status: 'saved' } } },
@@ -230,7 +230,8 @@ export async function open(paths: Record<string, string> = {}) {
         )
       )
       const page = await (await browser.newContext({ viewport: { width: o.width ?? 1280, height: o.height ?? 800 } })).newPage()
-      page.setDefaultTimeout(9000)
+      // A database waits for its disk, and on a busy computer that took 17 seconds.
+      page.setDefaultTimeout(40_000)
       page.on('console', (m) => {
         if (m.type() === 'error' || m.type() === 'warning') problems.push(m.text())
       })

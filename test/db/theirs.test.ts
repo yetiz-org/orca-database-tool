@@ -19,7 +19,7 @@ const KINDS: [Partial<DataSource> & { kind: DbKind }, string, RegExp, string?][]
   ],
   [{ kind: 'cockroachdb', ...at('cockroach', 26257), user: 'root', database: 'defaultdb' }, 'select * from nope', /nope/],
   [
-    { kind: 'mysql', ...at('mysql', 3306), user: 'root', database: 'test' },
+    { kind: 'mysql', ...at('mysql', 3306), user: 'root', database: 'app' },
     "signal sqlstate '45000' set message_text = 'This import has ended'",
     /^This import has ended$/
   ],
@@ -60,33 +60,52 @@ test('nor is what it says only when a transaction is committed', async () => {
   try {
     ok(
       await h.run(
-        `${drop}; create table theirs_t(id int primary key); create function theirs_f() returns trigger language plpgsql as $x$ begin raise exception 'Enter a name'; end $x$; create constraint trigger theirs_g after insert on theirs_t deferrable initially deferred for each row execute function theirs_f()`
+        `${drop}; create table theirs_t(id int primary key); create function theirs_f() returns trigger language plpgsql as $x$ begin raise exception 'Enter a name' using detail = 'Cancelled', hint = 'x'; end $x$; create constraint trigger theirs_g after insert on theirs_t deferrable initially deferred for each row execute function theirs_f()`
       )
     )
     const ref = { schema: 'public', name: 'theirs_t', kind: 'table' as const },
       caught = (e: any) => e,
       e = await h.m['data.changes']({ ds: h.ds, ref, changes: [{ type: 'insert', values: { id: '1' } }] }).catch(caught)
-    assert.equal(e.message, 'Enter a name\nNothing was saved.')
-    assert.equal(e.theirs, 'Enter a name')
+    const all = 'Enter a name\nCancelled\nHint: x'
+    assert.equal(e.message, `${all}\nNothing was saved.`)
+    assert.equal(e.theirs, all)
     await h.m['tx.mode']({ ds: h.ds, session: 's', mode: 'manual' })
     ok(await h.run('insert into theirs_t values (1)'))
     const x = await h.m['tx.finish']({ ds: h.ds, session: 's', how: 'commit' }).catch(caught)
-    assert.equal(theirsOf(x), 'Enter a name')
+    assert.equal(theirsOf(x), all)
     await h.m['tx.mode']({ ds: h.ds, session: 's', mode: 'auto' })
   } finally {
     await h.run(drop)
     await h.service.stop()
   }
 })
+test('a short text of the database is not looked for inside of ours', () => {
+  speak('zh-Hant')
+  assert.equal(said('Line 3: e\nNothing was saved.', 'e'), '第 3 行：e\n沒有任何變更被儲存。')
+  assert.equal(said('Startup SQL: S', 'S'), said('Startup SQL: ') + 'S')
+})
+test('nor is the statement of a file that failed', async () => {
+  const h = await connect({ kind: 'mysql', ...at('mysql', 3306), user: 'root', database: 'app' })
+  try {
+    const sql = "select 'Cancelled'\n\nNothing was saved. from nope",
+      id = await h.m['file.put']({ data: Buffer.from(`${sql};`).toString('base64') }),
+      s = await h.wait((await h.m['script.start']({ ds: h.ds, file: id })) as string)
+    speak('zh-Hant')
+    const shown = said(s.error!, s.theirs)
+    assert.ok(shown.startsWith('第 1 行：') && shown.endsWith(sql), shown)
+  } finally {
+    await h.service.stop()
+  }
+})
 test('what we add to it is translated, and so is what is our own', async () => {
-  const h = await connect({ kind: 'mysql', ...at('mysql', 3306), user: 'root', database: 'test' })
+  const h = await connect({ kind: 'mysql', ...at('mysql', 3306), user: 'root', database: 'app' })
   try {
     ok(
       await h.run(
         "drop table if exists theirs_t; create table theirs_t(id int primary key); create trigger theirs_g before insert on theirs_t for each row signal sqlstate '45000' set message_text = 'Enter a name'"
       )
     )
-    const ref = { schema: 'test', name: 'theirs_t', kind: 'table' as const }
+    const ref = { schema: 'app', name: 'theirs_t', kind: 'table' as const }
     const e = await h.m['data.changes']({ ds: h.ds, ref, changes: [{ type: 'insert', values: { id: '1' } }] }).then(
       () => assert.fail('it was saved'),
       (e: any) => e

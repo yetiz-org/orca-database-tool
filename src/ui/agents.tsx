@@ -16,7 +16,7 @@ const set = async (l: DataSource[], on: boolean) => {
 export const agentItem = (s: DataSource): MenuItem =>
   toAgents(s)
     ? { label: t('不再讓 agent 查詢', 'Close to agents'), icon: 'bot', run: () => set([s], false) }
-    : { label: t('讓 agent 查詢…', 'Let agents query…'), icon: 'bot', run: () => agentsDialog(s) }
+    : { label: t('MCP 設定…', 'MCP settings…'), icon: 'bot', run: () => agentsDialog(s) }
 
 export function agentsDialog(picked?: DataSource): Promise<unknown> {
   return openDialog((close) => <Agents picked={picked} close={() => close()} />)
@@ -42,7 +42,7 @@ function Agents({ picked, close }: { picked: DataSource | undefined; close: () =
   const setup = at && JSON.stringify({ mcpServers: { 'database-tools': { command: 'node', args: [at.bridge] } } }, null, 2)
   return (
     <Dlg
-      title={t('讓 agent 查詢', 'Let agents query')}
+      title={t('MCP 設定', 'MCP settings')}
       width={560}
       footer={
         <>

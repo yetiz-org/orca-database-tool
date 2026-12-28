@@ -6,7 +6,7 @@ import { call, host, runJob } from './api.ts'
 import { num, said, t } from './i18n.ts'
 import { formats, Fields, type Output, output, setOutput } from './formats.tsx'
 import { Btn, Dlg, Hint, Spin, byName, confirmBox, openDialog } from './kit.tsx'
-import { failed, toast } from './store.ts'
+import { failed, saving, toast } from './store.ts'
 
 type From = Parameters<typeof startExport>[0]['from']
 export const startExport = (p: Parameters<import('../worker/service.ts').Methods['export.start']>[0]) => call('export.start', p)
@@ -343,25 +343,28 @@ function Import({
               foreignKeys: [],
               columns: used.map(([i, n]) => ({ name: n, type: types[i]!, nullable: true }))
             }
-      id = (
-        await call('import.open', {
-          ds: ds.id,
-          ref: to,
-          columns: used.map(([, n]) => n),
-          ...(create ? { create } : {}),
-          ...(truncate ? { truncate } : {})
-        })
-      ).id
-      const rows = data!.rows,
-        isJson = used.map(([k, n]) => kindOfType(ref ? (table?.columns.find((c) => c.name === n)?.type ?? '') : types[k]!) === 'json')
-      for (let i = 0; i < rows.length; i += 1000) {
-        const part = rows
-          .slice(i, i + 1000)
-          .map((r, n) => used.map(([k], j): Cell => (isJson[j] && data!.raw ? data!.raw[i + n]![k] : r[k]) ?? null))
-        await call('import.rows', { id, rows: part })
-        setBusy(`${Math.min(rows.length, i + 1000)} / ${rows.length}`)
-      }
-      const n = await call('import.close', { id, commit: true })
+      const n = await saving(t('正在匯入…', 'Importing…'), async (run) => {
+        id = (
+          await call('import.open', {
+            run,
+            ds: ds.id,
+            ref: to,
+            columns: used.map(([, n]) => n),
+            ...(create ? { create } : {}),
+            ...(truncate ? { truncate } : {})
+          })
+        ).id
+        const rows = data!.rows,
+          isJson = used.map(([k, n]) => kindOfType(ref ? (table?.columns.find((c) => c.name === n)?.type ?? '') : types[k]!) === 'json')
+        for (let i = 0; i < rows.length; i += 1000) {
+          const part = rows
+            .slice(i, i + 1000)
+            .map((r, n) => used.map(([k], j): Cell => (isJson[j] && data!.raw ? data!.raw[i + n]![k] : r[k]) ?? null))
+          await call('import.rows', { id, rows: part })
+          setBusy(`${Math.min(rows.length, i + 1000)} / ${rows.length}`)
+        }
+        return call('import.close', { id, commit: true })
+      })
       toast(t('已匯入 {0} 列', n === 1 ? 'Imported {0} row' : 'Imported {0} rows', num(n)))
       close(true)
     } catch (e) {

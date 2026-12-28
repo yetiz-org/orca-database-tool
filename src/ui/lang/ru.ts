@@ -33,8 +33,8 @@ export default {
   Table: 'Таблица',
   '(whole schema)': '(вся схема)',
   'Close to agents': 'Закрыть доступ агентам',
-  'Let agents query…': 'Разрешить запросы агентам…',
-  'Let agents query': 'Разрешить запросы агентам',
+  'MCP settings…': 'Настройки MCP…',
+  'MCP settings': 'Настройки MCP',
   Save: 'Сохранить',
   'Agents on this computer can see the tables of the ticked connections and run queries that only read; anything that writes is refused. What they read becomes part of their conversation, and so goes to the model they use.':
     'Агенты на этом компьютере видят таблицы отмеченных подключений и могут выполнять запросы только на чтение; всё, что записывает данные, отклоняется. Прочитанное попадает в их чат, а значит, и в модель, которую они используют.',
@@ -234,6 +234,12 @@ export default {
   'Make a new schema': 'Создать новую схему',
   'Make a new database': 'Создать новую базу данных',
   Tables: 'Таблицы',
+  Keywords: 'Ключевые слова',
+  'The structure of this table could not be read completely': 'Не удалось полностью прочитать структуру этой таблицы',
+  'The structure of {0} tables could not be read completely, and what is missing is not compared':
+    'Не удалось полностью прочитать структуру таблиц ({0}); недостающее не сравнивается',
+  'The structure of {0} could not be read, so completion may lack columns: {1}':
+    'Не удалось прочитать структуру {0}, поэтому в автодополнении может не хватать столбцов: {1}',
   'All {0}': 'Все ({0})',
   Contents: 'Содержимое',
   'With the rows': 'Вместе со строками',
@@ -920,15 +926,15 @@ export default {
   '{0} row': '{0} строка',
   'The target data source is read-only': 'Целевой источник данных доступен только для чтения',
   '\nNothing was saved.': '\nНичего не сохранено.',
-  '\nThe connection was lost while saving. Check the data before doing it again.':
-    '\nПодключение потеряно во время сохранения. Проверьте данные, прежде чем повторять.',
+  '\nIt is not known whether this was saved. Check the data before doing it again.':
+    '\nНеизвестно, было ли это сохранено. Проверьте данные, прежде чем повторять.',
   '\nThe first $1 changes were saved.': '\nДо этого сохранено изменений: $1.',
   '\n$1 rows before this were saved.': '\nДо этого сохранено строк: $1.',
   Cancelled: 'Отменено',
   'The connection to the database was lost': 'Подключение к базе данных потеряно',
   'This session was closed': 'Это подключение закрыто',
-  'The query did not stop, so its connection was closed; an open transaction was not saved':
-    'Запрос не остановился, поэтому его подключение закрыто; открытая транзакция не сохранена',
+  'The query did not stop, so its connection was closed, and what was not committed is gone. If it was saving something, check the data before doing it again.':
+    'Запрос не остановился, поэтому его подключение закрыто, а всё незафиксированное потеряно. Если он что-то сохранял, проверьте данные, прежде чем повторять.',
   'To use an SSH tunnel, write the host and the port in the JDBC URL': 'Чтобы использовать SSH-туннель, укажите сервер и порт в URL JDBC',
   'An SSH tunnel cannot be used with the option connectString; fill in host, port and service':
     'SSH-туннель нельзя использовать с параметром connectString; заполните сервер, порт и service',
@@ -985,6 +991,8 @@ export default {
   'A filter cannot contain comments': 'Фильтр не может содержать комментарии',
   'Unclosed quote or comment in the filter': 'Незакрытая кавычка или комментарий в фильтре',
   'Unbalanced parentheses in the filter': 'Непарные скобки в фильтре',
+  'The server closed the connection before the sign-in was over. Check the port':
+    'Сервер закрыл подключение до завершения входа. Проверьте порт',
   'The server accepted the connection but does not answer': 'Сервер принял подключение, но не отвечает',
   'There is no consistency level $1; use one of $2': 'Уровня согласованности $1 нет; доступны: $2',
   'Cassandra cannot cancel a running statement': 'Cassandra не может отменить выполняющуюся инструкцию',
@@ -1062,6 +1070,7 @@ export default {
   '$1 cannot cancel a running statement': '$1 не может отменить выполняющуюся инструкцию',
   'Already in $1: $2. Nothing was copied.': 'Уже есть в $1: $2. Ничего не скопировано.',
   '\nThe $1 tables before it were copied and stay.': '\nСкопированные до этого таблицы останутся, их число: $1.',
+  '\nThe $1 statements before this were run.': '\nВыполнено инструкций до этого: $1.',
   'Line $1: $2 is a command of psql only': 'Строка $1: команда $2 есть только в psql',
   'Line $1: COPY … FROM stdin with options is not supported': 'Строка $1: COPY … FROM stdin с параметрами не поддерживается',
   'Line $1: the rows of COPY do not end; the file may be incomplete': 'Строка $1: у строк COPY нет конца; возможно, файл неполный',
@@ -1189,5 +1198,12 @@ export default {
   'Dump {0}': 'Дамп {0}',
   'Rename {0}': 'Переименовать {0}',
   'Modify table {0}': 'Изменить таблицу {0}',
-  'Could not read {0}': 'Не удалось прочитать {0}'
+  'Could not read {0}': 'Не удалось прочитать {0}',
+  'Saving the changes…': 'Сохранение изменений…',
+  'Committing…': 'Фиксация…',
+  'Rolling back…': 'Откат…',
+  'Importing…': 'Импорт…',
+  'Running…': 'Выполнение…',
+  'It has not stopped yet. Stop it again to end its connection.': 'Ещё не остановлено. Повторная остановка закроет подключение.',
+  'The other computer cannot be reached any more': 'Другой компьютер больше недоступен'
 } as Record<string, string>

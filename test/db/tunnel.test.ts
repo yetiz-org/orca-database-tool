@@ -1,17 +1,19 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { type AddressInfo, createServer } from 'node:net'
 import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import type { DataSource, DbKind } from '../../src/shared/types.ts'
 import { downloadJars, jarPath } from '../../src/worker/drivers/jdbc.ts'
 import { start } from '../host.ts'
-import { PW, at, connect } from './env.ts'
+import { bucket } from './couch.ts'
+import { PW, at, box, connect } from './env.ts'
 const s = at('ssh', 2222),
   base = {
     kind: 'postgres' as const,
-    host: 'odbt-postgres',
+    host: box('postgres'),
     port: 5432,
     user: 'postgres',
     ssh: { enabled: true, host: s.host, port: s.port, user: 'tunnel', auth: 'password' as const }
@@ -72,7 +74,8 @@ async function through(
     assert.ok((h.service.sessions.tunnels as any).map.size > 0, 'no tunnel')
     const rows = r.result ? (await h.m['result.page']({ id: r.result.id, offset: 0, limit: 5 })).rows : []
     await h.m['ds.disconnect']({ id: 'a' })
-    await new Promise((ok) => setTimeout(ok, 300))
+    // A Java driver says goodbye through it first.
+    for (let n = 0; n < 60 && (h.service.sessions.tunnels as any).map.size; n++) await new Promise((ok) => setTimeout(ok, 50))
     assert.equal((h.service.sessions.tunnels as any).map.size, 0, 'the tunnel closes with its last connection')
     return rows
   } finally {
@@ -81,20 +84,22 @@ async function through(
 }
 // Seen from the SSH host, which reaches the databases by name.
 const EACH: [Src, string, string?][] = [
-  [{ kind: 'postgres', host: 'odbt-postgres', port: 5432, user: 'postgres', ssl: { mode: 'prefer' } }, 'select 1', PW],
-  [{ kind: 'cockroachdb', host: 'odbt-cockroach', port: 26257, user: 'root' }, 'select 1'],
-  [{ kind: 'mysql', host: 'odbt-mysql', port: 3306, user: 'root', ssl: { mode: 'require' } }, 'select 1', PW],
-  [{ kind: 'mariadb', host: 'odbt-mariadb', port: 3306, user: 'root', ssl: { mode: 'prefer' } }, 'select 1', PW],
-  [{ kind: 'sqlserver', host: 'odbt-mssql', port: 1433, user: 'sa', ssl: { mode: 'require' } }, 'select 1', PW],
-  [{ kind: 'oracle', host: 'odbt-oracle', port: 1521, user: 'system', database: 'FREEPDB1' }, 'select 1 from dual', PW],
-  [{ kind: 'clickhouse', host: 'odbt-clickhouse', port: 8123, user: 'default' }, 'select 1', PW],
-  [{ kind: 'mongodb', host: 'odbt-mongo', port: 27017, user: 'root' }, 'show dbs', PW],
-  [{ kind: 'redis', host: 'odbt-redis', port: 6379 }, 'PING', PW],
-  [{ kind: 'cassandra', host: 'odbt-cassandra', port: 9042 }, 'select release_version from system.local'],
-  [{ kind: 'couchbase', host: 'odbt-couchbase', port: 8093, user: 'admin' }, 'select 1', PW]
+  [{ kind: 'postgres', host: box('postgres'), port: 5432, user: 'postgres', ssl: { mode: 'prefer' } }, 'select 1', PW],
+  [{ kind: 'cockroachdb', host: box('cockroach'), port: 26257, user: 'root' }, 'select 1'],
+  [{ kind: 'mysql', host: box('mysql'), port: 3306, user: 'root', ssl: { mode: 'require' } }, 'select 1', PW],
+  [{ kind: 'mariadb', host: box('mariadb'), port: 3306, user: 'root', ssl: { mode: 'prefer' } }, 'select 1', PW],
+  [{ kind: 'sqlserver', host: box('mssql'), port: 1433, user: 'sa', ssl: { mode: 'require' } }, 'select 1', PW],
+  [{ kind: 'oracle', host: box('oracle'), port: 1521, user: 'system', database: 'FREEPDB1' }, 'select 1 from dual', PW],
+  [{ kind: 'clickhouse', host: box('clickhouse'), port: 8123, user: 'default' }, 'select 1', PW],
+  [{ kind: 'mongodb', host: box('mongo'), port: 27017, user: 'root' }, 'show dbs', PW],
+  [{ kind: 'redis', host: box('redis'), port: 6379 }, 'PING', PW],
+  [{ kind: 'cassandra', host: box('cassandra'), port: 9042 }, 'select release_version from system.local'],
+  [{ kind: 'couchbase', host: box('couchbase'), port: 8093, user: 'admin' }, 'select 1', PW]
 ]
 for (const [source, sql, password] of EACH)
-  test(`${source.kind} through SSH`, async () => {
+  test(`${source.kind} through SSH`, { timeout: 160_000 }, async () => {
+    // A new one is not set up yet.
+    if (source.kind === 'couchbase') await (await bucket('odbt')).service.stop()
     assert.ok((await through({ ...source, ssh: ssh('password') }, sql, password)).length)
   })
 test('a JDBC database through SSH', async () => {
@@ -102,16 +107,27 @@ test('a JDBC database through SSH', async () => {
     dir = mkdtempSync(join(tmpdir(), 'odbt-h2-')),
     java = process.env['JAVA_HOME'] ? join(process.env['JAVA_HOME'], 'bin/java') : 'java'
   if (!existsSync(jar)) await downloadJars('h2', () => {})
+  // One that is free: a server that was left behind by another run would keep a fixed one.
+  const free = createServer()
+  await new Promise<void>((ok) => free.listen(0, ok))
+  const port = String((free.address() as AddressInfo).port)
+  await new Promise((ok) => free.close(ok))
   const h2 = spawn(
     java,
-    ['-cp', jar, 'org.h2.tools.Server', '-tcp', '-tcpAllowOthers', '-tcpPort', '19092', '-ifNotExists', '-baseDir', dir],
+    ['-cp', jar, 'org.h2.tools.Server', '-tcp', '-tcpAllowOthers', '-tcpPort', port, '-ifNotExists', '-baseDir', dir],
     { stdio: ['ignore', 'pipe', 'inherit'] }
   )
+  const gone = new Promise<never>((_, no) => h2.once('exit', (code, signal) => no(new Error(`H2 ended with ${code ?? signal}`))))
+  // At the end it is this test that ends it.
+  gone.catch(() => {})
   try {
-    await new Promise((ok) => h2.stdout.once('data', ok))
-    const url = `jdbc:h2:tcp://${process.env['ODBT_HERE'] ?? hostname()}:19092/./t`
+    await Promise.race([gone, new Promise((ok) => h2.stdout.once('data', ok))])
+    const url = `jdbc:h2:tcp://${process.env['ODBT_HERE'] ?? hostname()}:${port}/./t`
     assert.deepEqual(
-      await through({ kind: 'jdbc', user: 'sa', jdbc: { preset: 'h2', url }, ssh: ssh('password') }, 'select 1', undefined),
+      await Promise.race([
+        gone,
+        through({ kind: 'jdbc', user: 'sa', jdbc: { preset: 'h2', url }, ssh: ssh('password') }, 'select 1', undefined)
+      ]),
       [[1]]
     )
     await assert.rejects(
@@ -133,10 +149,10 @@ test('signing in with a key, a key with a passphrase, and an agent', async () =>
     locked = key('locked', 'open sesame'),
     rsa = key('rsa', '', 'rsa'),
     other = key('other', '')
-  execFileSync('docker', ['exec', '-i', 'odbt-ssh', 'sh', '-c', 'cat > /config/.ssh/authorized_keys'], {
+  execFileSync('docker', ['exec', '-i', box('ssh'), 'sh', '-c', 'cat > /config/.ssh/authorized_keys'], {
     input: [plain, locked, rsa].map((k) => readFileSync(`${k}.pub`, 'utf8')).join('')
   })
-  const pg: Src = { kind: 'postgres', host: 'odbt-postgres', port: 5432, user: 'postgres' },
+  const pg: Src = { kind: 'postgres', host: box('postgres'), port: 5432, user: 'postgres' },
     sock = join(dir, 'agent'),
     agent = spawn('ssh-agent', ['-D', '-a', sock], { stdio: 'ignore' }),
     before = process.env['SSH_AUTH_SOCK']
@@ -158,7 +174,7 @@ test('signing in with a key, a key with a passphrase, and an agent', async () =>
     if (before === undefined) delete process.env['SSH_AUTH_SOCK']
     else process.env['SSH_AUTH_SOCK'] = before
     agent.kill()
-    execFileSync('docker', ['exec', 'odbt-ssh', 'sh', '-c', ': > /config/.ssh/authorized_keys'])
+    execFileSync('docker', ['exec', box('ssh'), 'sh', '-c', ': > /config/.ssh/authorized_keys'])
     rmSync(dir, { recursive: true, force: true })
   }
 })
@@ -199,7 +215,7 @@ test('small questions through SSH are answered without waiting', async () => {
 })
 test('a database the SSH host cannot reach is named', async () => {
   for (const [port, host] of [
-    [5999, 'odbt-postgres'],
+    [5999, box('postgres')],
     [5432, 'no-such-host.invalid']
   ] as const) {
     const h = await connect({ ...base, host, port })

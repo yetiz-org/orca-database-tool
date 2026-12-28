@@ -663,6 +663,36 @@ export function toast(text: string, tone: Toast['tone'] = 'info'): void {
   toasts.update((l) => [...l.slice(-3), { id, text, tone }])
   setTimeout(() => toasts.update((l) => l.filter((x) => x.id !== id)), tone === 'info' ? 3500 : 9000)
 }
+/** What is being saved and takes its time. */
+interface Wait {
+  id: number
+  text: string
+  /** The first try to stop it did not help, or none would: the next ends its connection. */ last: boolean
+  stop: () => void
+}
+export const waits = new Cell_<Wait[]>([])
+/** Something that saves, which can be stopped by the name it gets, or as the job it says it is: it may wait for the lock of another for as long as that lasts. */
+export async function saving<T>(text: string, f: (run: string, as: (job: string) => string) => Promise<T>, last = false): Promise<T> {
+  const run = uuid(),
+    id = ++toastId
+  let job: string | undefined
+  const stop = () => {
+    ;(job ? call('job.cancel', { id: job }) : call('data.stop', { run })).catch(failed)
+    // Sooner, the worker would take it for the same try.
+    setTimeout(() => waits.update((l) => l.map((x) => (x.id === id ? { ...x, last: true } : x))), 3100)
+  }
+  const shown = setTimeout(() => waits.update((l) => [...l, { id, text, last, stop }]), 1500)
+  try {
+    return await f(run, (id) => (job = id))
+  } finally {
+    clearTimeout(shown)
+    waits.update((l) => l.filter((x) => x.id !== id))
+  }
+}
+export async function stopJob(id: string): Promise<void> {
+  if (!(await call('job.cancel', { id })))
+    toast(t('還沒有停下來。再停止一次會中斷它的連線。', 'It has not stopped yet. Stop it again to end its connection.'), 'warn')
+}
 export const failed = (e: unknown): void => {
   if ((e as ApiError)?.code === 'cancelled') return
   const text = (e as Error).message ?? String(e)

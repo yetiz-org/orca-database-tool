@@ -1,9 +1,11 @@
+import net from 'node:net'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { after, before, describe, test as nodeTest } from 'node:test'
 import type { Page } from 'playwright-core'
+import type { DataSource } from '../../src/shared/types.ts'
 import { PW, at, connect, ok } from '../db/env.ts'
 import { agent } from '../agent.ts'
 
@@ -151,6 +153,30 @@ describe('the built plugin in a browser', { concurrency: false }, () => {
     await p.getByRole('button', { name: '復原' }).click()
     assert.equal(await p.locator('.c.chg').count(), 0)
   })
+  test('grid: a save that waits for the lock of another says so, and can be stopped', async () => {
+    ok(await db.run("begin; update shop.customers set email = 'held' where id = 1"))
+    try {
+      await cell(0, 1).click()
+      await p.keyboard.press('Delete')
+      await cell(0, 1).dblclick()
+      await p.locator('.ed').fill('Late')
+      await p.keyboard.press('Enter')
+      await p.getByRole('button', { name: /送出 1 個變更/ }).click()
+      await p.locator('.dlg').getByRole('button', { name: '送出' }).click()
+      const wait = p.locator('.toast.wait', { hasText: '正在儲存變更…' })
+      await wait.waitFor()
+      await shot(p, '05-saving')
+      await wait.getByRole('button', { name: '停止' }).click()
+      await p.locator('.toast.error', { hasText: '沒有任何變更被儲存。' }).waitFor()
+      assert.equal(await wait.count(), 0)
+      assert.equal(await p.locator('.c.chg').count(), 1)
+      await p.locator('.toast.error').click()
+      while (await p.locator('.c.chg').count()) await p.getByRole('button', { name: '復原' }).click()
+    } finally {
+      ok(await db.run('rollback'))
+    }
+    assert.deepEqual(await db.rows('select name from shop.customers where id = 1'), [["O'Hara 😀"]])
+  })
   test('grid: filter, page, copy, long lists scroll', async () => {
     const where = p.locator('.filter input:visible').nth(1)
     await where.fill('vip')
@@ -281,6 +307,120 @@ describe('the built plugin in a browser', { concurrency: false }, () => {
     await p.keyboard.press('Enter')
     await cell(0, 0).filter({ hasText: /^7$/ }).waitFor()
     assert.equal(await p.locator('.cm-content:visible .cm-line').count(), 1, 'the press does not go on in the editor')
+  })
+  test('console: the columns of the tables at hand come first, as the database has them now', async () => {
+    const pane = p.locator('.col[role=tabpanel]:visible'),
+      list = p.locator('.cm-tooltip-autocomplete li'),
+      type = async (text: string) => {
+        await p.keyboard.press('Escape')
+        await sql('x')
+        await p.keyboard.press('Control+a')
+        await p.keyboard.press('Backspace')
+        await p.keyboard.type(text, { delay: 5 })
+      },
+      drop = 'drop table if exists shop.email_logs, shop.email_campaigns, shop.problem_emails'
+    try {
+      ok(await db.run(`${drop}; create table shop.email_logs(id int); create table shop.email_campaigns(id int); create table shop.problem_emails(id int)`))
+      await node('本機商店').click({ button: 'right' })
+      await menu('重新整理')
+      await node('shop').click({ button: 'right' })
+      await menu('新增主控台')
+      await sql('SELECT *\nFROM customers\nwhere ')
+      await p.keyboard.press('Control+End')
+      await p.keyboard.type('email', { delay: 5 })
+      await list.filter({ hasText: 'email_logs' }).waitFor()
+      await list.first().filter({ hasText: /email.*varchar\(120\)/ }).waitFor()
+      assert.deepEqual(
+        (await p.locator('.cm-tooltip-autocomplete completion-section').allInnerTexts()).map((x) => x.trim()),
+        ['欄位', '資料表']
+      )
+      await shot(p, '05d-columns')
+      await p.waitForTimeout(100)
+      await p.keyboard.press('Tab')
+      await p.keyboard.type(" = 'x' an", { delay: 5 })
+      // A condition that is whole goes on with a word.
+      await list.first().filter({ hasText: /^and/ }).waitFor()
+      await pane.locator('.cm-content', { hasText: "where email = 'x' an" }).waitFor()
+      // Tables where one is asked for.
+      await type('select * from email')
+      await list.first().filter({ hasText: 'email_' }).waitFor()
+      assert.equal(await list.filter({ hasText: 'varchar(120)' }).count(), 0)
+      // A name that two tables have says which one is meant.
+      await type('select * from orders o join customers c on true where i')
+      await list.first().filter({ hasText: /id.*o · integer/ }).waitFor()
+      await p.waitForTimeout(100)
+      await p.keyboard.press('Tab')
+      await pane.locator('.cm-content', { hasText: 'where o.id' }).waitFor()
+      // In quotes as well.
+      await type('select * from orders o join customers c on true where "i')
+      await list.first().filter({ hasText: /id.*o · integer/ }).waitFor()
+      await p.waitForTimeout(100)
+      await p.keyboard.press('Tab')
+      await pane.locator('.cm-content', { hasText: 'where o."id"' }).waitFor()
+      // Of the same name in another schema, which is only meant where that is written.
+      ok(await db.run('drop schema if exists odbt_twin cascade; create schema odbt_twin; create table odbt_twin.customers(emerald int)'))
+      await node('本機商店').click({ button: 'right' })
+      await menu('重新整理')
+      await type('select * from odbt_twin.customers where em')
+      await list.first().filter({ hasText: 'emerald' }).waitFor()
+      await type('select * from odbt_twin.customers t, customers where em')
+      for (const [name, of] of [
+        ['emerald', 't · integer'],
+        ['email', 'customers · varchar(120)']
+      ])
+        await list.filter({ hasText: name! }).filter({ hasText: of! }).waitFor()
+      // A change of a table in another schema counts as well.
+      await sql('alter table odbt_twin.customers add emporium int')
+      await p.keyboard.press('Control+Enter')
+      await p.locator('.dlg').getByRole('button', { name: '執行' }).click({ timeout: 2000 }).catch(() => {})
+      const other = async () => {
+        await type('select * from odbt_twin.customers where empo')
+        await p.waitForTimeout(250)
+        return (await list.allInnerTexts()).some((x) => x.includes('emporium'))
+      }
+      for (let n = 0; !(await other()); n++) assert.ok(n < 20, 'the new column of the other schema is offered')
+      // Where only quotes tell them apart.
+      ok(await db.run('drop schema if exists "Shop" cascade; create schema "Shop"; create table "Shop".customers(emblem int)'))
+      await node('本機商店').click({ button: 'right' })
+      await menu('重新整理')
+      const quoted = async () => {
+        await p.keyboard.press('Escape')
+        await sql('select * from "Shop".customers where ')
+        await p.keyboard.press('Control+End')
+        await p.keyboard.type('em', { delay: 5 })
+        await p.waitForTimeout(250)
+        return (await list.allInnerTexts()).join('|')
+      }
+      for (let n = 0; !(await quoted()).includes('emblem'); n++) assert.ok(n < 20, 'the columns of the other schema are offered')
+      assert.doesNotMatch(await quoted(), /varchar\(120\)/)
+      // It is dropped: nothing of it is offered any more, though its name is still written.
+      ok(await db.run('drop schema "Shop" cascade'))
+      await node('本機商店').click({ button: 'right' })
+      await menu('重新整理')
+      for (let n = 0; (await quoted()).includes('emblem'); n++) assert.ok(n < 20, 'the columns of the dropped schema are gone')
+      // Others gave the table a column: there once the connection was read again, in the console that is open.
+      ok(await db.run('alter table shop.customers add nickname text'))
+      await type('select nick from customers')
+      await node('本機商店').click({ button: 'right' })
+      await menu('重新整理')
+      const again = async () => {
+        await type('select * from customers where nick')
+        await p.waitForTimeout(200)
+        return (await list.filter({ hasText: 'nickname' }).count()) > 0
+      }
+      for (let n = 0; !(await again()); n++) assert.ok(n < 20, 'the new column is offered')
+      // What is changed here is known at once.
+      await sql('alter table customers drop column nickname')
+      await p.keyboard.press('Escape')
+      await p.keyboard.press('Control+Enter')
+      const okay = p.locator('.dlg').getByRole('button', { name: '執行' })
+      await okay.click({ timeout: 2000 }).catch(() => {})
+      for (let n = 0; await again(); n++) assert.ok(n < 20, 'the dropped column is not offered')
+    } finally {
+      ok(await db.run(`${drop}; drop schema if exists odbt_twin cascade; drop schema if exists "Shop" cascade; alter table shop.customers drop column if exists nickname`))
+    }
+    await p.keyboard.press('Escape')
+    await sql('')
   })
   test('console: joins, other schemas, time, results by themselves, more rows, and finding', async () => {
     const pane = p.locator('.col[role=tabpanel]:visible'),
@@ -1346,7 +1486,7 @@ describe('the built plugin in a browser', { concurrency: false }, () => {
     await cell(0, 1).filter({ hasText: 'LATE' }).waitFor()
     await pane.getByRole('button', { name: /送出 1 個變更/ }).click()
     await p.locator('.dlg').getByRole('button', { name: '送出' }).click()
-    await p.waitForTimeout(500)
+    await pane.getByRole('button', { name: /送出 1 個變更/ }).waitFor({ state: 'detached' })
     assert.deepEqual(await db.rows('select id, n from shop.held order by id'), [
       [1, 'LATE'],
       [2, 'b']
@@ -1873,8 +2013,8 @@ describe('the built plugin in a browser', { concurrency: false }, () => {
     try {
       assert.deepEqual(await names(), [])
       await row.click({ button: 'right' })
-      await menu('讓 agent 查詢…')
-      const dlg = p.getByRole('dialog', { name: '讓 agent 查詢' })
+      await menu('MCP 設定…')
+      const dlg = p.getByRole('dialog', { name: 'MCP 設定' })
       await dlg.locator('pre', { hasText: 'mcp.cjs' }).waitFor()
       assert.equal(await dlg.getByRole('checkbox', { name: /^本機商店/ }).isChecked(), true)
       assert.equal(await dlg.getByText('目前無法服務 agent').count(), 0)
@@ -2015,6 +2155,336 @@ describe('the built plugin in a browser', { concurrency: false }, () => {
     await theme(false)
     assert.deepEqual(await faint(), [], 'dialog, light')
     await p.keyboard.press('Escape')
+  })
+  test('a console that is open keeps nothing of another address', async () => {
+    const list = p.locator('.cm-tooltip-autocomplete li'),
+      type = async (text: string) => {
+        await p.keyboard.press('Escape')
+        await sql('x')
+        await p.keyboard.press('Control+a')
+        await p.keyboard.press('Backspace')
+        await p.keyboard.type(text, { delay: 5 })
+      }
+    await node('本機商店').click({ button: 'right' })
+    await menu('新增主控台')
+    await p.locator('.col[role=tabpanel]:visible').getByLabel('Schema').selectOption('shop')
+    // Another address is another database, though the console is open: nothing of the old one is left, and nobody connects for that.
+    const ask = <T>(m: string, x: unknown = {}) =>
+        p.evaluate(
+          async ([m, x]) => {
+            const r = await (window as any).orca.plugin.request('rpc', { m, p: x })
+            if (r.error) throw new Error(r.error.message)
+            return JSON.parse(r.s ?? 'null')
+          },
+          [m, JSON.stringify(x)] as const
+        ) as Promise<T>,
+      [src] = (await ask<{ sources: DataSource[] }>('hello')).sources.filter((x) => x.name === '本機商店'),
+      offered = async () => {
+        await type('select * from customers where em')
+        await p.waitForTimeout(300)
+        return (await list.allInnerTexts()).filter((x) => /varchar\(120\)/.test(x)).length
+      }
+    assert.equal(await offered(), 1)
+    // Another way to a machine that has nothing to do with it changes nothing.
+    await ask('route.set', { place: 'elsewhere', alias: '' })
+    await p.waitForTimeout(500)
+    assert.equal(await offered(), 1)
+    await ask('route.set', { place: 'elsewhere', alias: null })
+    await ask('ds.save', { source: { ...src!, port: 1 }, force: true })
+    await p.waitForTimeout(500)
+    assert.equal(await offered(), 0, 'the columns of the other server are not offered')
+    await ask('ds.save', { source: src!, force: true })
+    await node('本機商店').click({ button: 'right' })
+    await menu('重新整理')
+    for (let n = 0; !(await offered()); n++) assert.ok(n < 20, 'they are there again')
+  })
+  test('a schema that is chosen and dropped is offered no more, also when it was the last one', async () => {
+    const pane = p.locator('.col[role=tabpanel]:visible'),
+      list = p.locator('.cm-tooltip-autocomplete li'),
+      offered = async () => {
+        await p.keyboard.press('Escape')
+        await sql('select * from only_here where ')
+        await p.keyboard.press('Control+End')
+        await p.keyboard.type('sol', { delay: 5 })
+        await p.waitForTimeout(300)
+        return (await list.allInnerTexts()).some((x) => x.includes('solitary'))
+      }
+    ok(await db.run('create schema odbt_last; create table odbt_last.only_here(solitary int)'))
+    await node('本機商店').click({ button: 'right' })
+    await menu('重新整理')
+    await node('本機商店').click({ button: 'right' })
+    await menu('新增主控台')
+    await pane.getByLabel('Schema').selectOption('odbt_last')
+    for (let n = 0; !(await offered()); n++) assert.ok(n < 20, 'its column is offered')
+    ok(await db.run('drop schema odbt_last cascade'))
+    await node('本機商店').click({ button: 'right' })
+    await menu('重新整理')
+    for (let n = 0; await offered(); n++) assert.ok(n < 20, 'its column is offered no more')
+  })
+  test('the schemas come to a console that is open once there is a line, and again when another way leads there', async () => {
+    const pane = p.locator('.col[role=tabpanel]:visible'),
+      options = () => pane.getByLabel('Schema').locator('option').allInnerTexts(),
+      ask = (m: string, x: unknown) =>
+        p.evaluate(
+          async ([m, x]) => {
+            const r = await (window as any).orca.plugin.request('rpc', { m, p: x })
+            if (r.error) throw new Error(r.error.message)
+            return JSON.parse(r.s ?? 'null')
+          },
+          [m, JSON.stringify(x)] as const
+        ) as Promise<any>,
+      /** The first line is let in, and cut without a word after a while. */
+      slow = { first: false },
+      lines = { n: 0 },
+      late = net.createServer((a) => {
+        lines.n++
+        a.on('error', () => {})
+        if (slow.first) {
+          slow.first = false
+          setTimeout(() => a.destroy(), 1500)
+          return
+        }
+        const b = net.connect(pg.port, pg.host)
+        for (const [x, y] of [
+          [a, b],
+          [b, a]
+        ] as const) {
+          x.pipe(y)
+          x.on('error', () => y.destroy())
+          x.on('close', () => y.destroy())
+        }
+      }),
+      listen = (port: number) => new Promise<void>((ok) => late.listen(port, '127.0.0.1', ok))
+    await listen(0)
+    const { port } = late.address() as net.AddressInfo
+    await new Promise((ok) => late.close(ok))
+    const source = { id: 'late', name: '晚到的', kind: 'postgres', host: '127.0.0.1', port, user: 'postgres' }
+    try {
+      await ask('ds.save', { source, secrets: { password: PW } })
+      await node('晚到的').click({ button: 'right' })
+      await menu('新增主控台')
+      await pane.getByText('ECONNREFUSED').first().waitFor()
+      await listen(port)
+      await ask('tree.schemas', { ds: 'late' })
+      for (let n = 0; !(await options()).includes('shop'); n++) {
+        assert.ok(n < 30, 'they come with the connection')
+        await p.waitForTimeout(100)
+      }
+      ok(await db.run('create schema odbt_moved'))
+      const other = () => h.events.push({ n: h.events.length + 1, event: 'structure', payload: { ds: 'late', gone: true } }),
+        live = async () => (await ask('hello', {})).connected.includes('late')
+      other()
+      for (let n = 0; !(await options()).includes('odbt_moved'); n++) {
+        assert.ok(n < 30, 'they are those of the other way')
+        await p.waitForTimeout(100)
+      }
+      // One that was disconnected is not connected again for that, and shows nothing of before.
+      await ask('ds.disconnect', { id: 'late' })
+      await p.waitForTimeout(300)
+      other()
+      await p.waitForTimeout(700)
+      assert.equal(await live(), false)
+      assert.ok(!(await options()).includes('odbt_moved'), 'nothing of the way before')
+      // Nor by what was asked before that, and is answered after it.
+      await ask('tree.schemas', { ds: 'late' })
+      for (let n = 0; !(await options()).includes('odbt_moved'); n++) {
+        assert.ok(n < 30, 'they are back')
+        await p.waitForTimeout(100)
+      }
+      await p.evaluate(() => {
+        const w = window as any,
+          f = w.fetch
+        w.held = 0
+        w.go = []
+        w.fetch = async (u: string, o: any) => {
+          const r = await f(u, o)
+          if (w.held !== undefined && String(o?.body).includes('tree.kept')) {
+            w.held++
+            await new Promise<void>((ok) => w.go.push(ok))
+          }
+          return r
+        }
+        // The answer is there as soon as it is told, before anything is drawn again.
+        w.orca.plugin.on('structure', (x: any) => {
+          if (!x.gone || w.held === undefined) return
+          w.held = undefined
+          for (const g of w.go) g()
+        })
+      })
+      // What is kept is old by that, so the database would be asked.
+      await ask('tree.changed', { ds: 'late' })
+      await p.waitForFunction(() => (window as any).held > 0)
+      await ask('ds.disconnect', { id: 'late' })
+      const before = lines.n
+      other()
+      await p.waitForTimeout(700)
+      assert.deepEqual([await live(), lines.n], [false, before], 'what was asked before connects no more')
+      // What asks first is cut only after somebody else got there.
+      slow.first = true
+      await node('晚到的').click({ button: 'right' })
+      await menu('新增主控台')
+      await p.waitForTimeout(300)
+      await ask('exec.start', { ds: 'late', session: 'other', maxRows: 1, statements: [{ text: 'select 1' }] })
+      for (let n = 0; !(await options()).includes('odbt_moved'); n++) {
+        assert.ok(n < 40, 'it asks again by itself')
+        await p.waitForTimeout(100)
+      }
+    } finally {
+      await ask('ds.delete', { id: 'late', force: true }).catch(() => {})
+      late.close()
+      ok(await db.run('drop schema if exists odbt_moved'))
+    }
+  })
+  test('a console says why the structure of its schema could not be read, once', async () => {
+    const pane = p.locator('.col[role=tabpanel]:visible'),
+      ask = (m: string, x: unknown) =>
+        p.evaluate(
+          async ([m, x]) => {
+            const r = await (window as any).orca.plugin.request('rpc', { m, p: x })
+            if (r.error) throw new Error(r.error.message)
+          },
+          [m, JSON.stringify(x)] as const
+        )
+    // A database of its own, where nobody else waits for what is locked.
+    await db.run('drop database if exists odbt_dark with (force)')
+    ok(await db.run('create database odbt_dark'))
+    const held = await connect({ kind: 'postgres', ...pg, user: 'postgres', database: 'odbt_dark' })
+    try {
+      ok(await held.run('begin; lock table pg_catalog.pg_attrdef in access exclusive mode'))
+      await ask('ds.save', {
+        source: { id: 'dark', name: '暗的', kind: 'postgres', ...pg, user: 'postgres', database: 'odbt_dark', session: { startup: 'set lock_timeout = 200' } },
+        secrets: { password: PW }
+      })
+      await node('暗的').click({ button: 'right' })
+      await menu('新增主控台')
+      const said = pane.getByText('讀不到 public 的結構，補全可能缺少欄位')
+      await said.first().waitFor()
+      assert.match(await said.first().innerText(), /lock timeout/)
+      await ask('tree.changed', { ds: 'dark' })
+      await p.waitForTimeout(1200)
+      assert.equal(await said.count(), 1)
+    } finally {
+      await held.run('rollback')
+      await held.service.stop()
+      await ask('ds.delete', { id: 'dark', force: true }).catch(() => {})
+      ok(await db.run('drop database if exists odbt_dark with (force)'))
+    }
+  })
+  test('what may not be read any more goes from every console that shows it, with the reason', async () => {
+    const pane = p.locator('.col[role=tabpanel]:visible'),
+      list = p.locator('.cm-tooltip-autocomplete li'),
+      ask = (m: string, x: unknown) =>
+        p.evaluate(
+          async ([m, x]) => {
+            const r = await (window as any).orca.plugin.request('rpc', { m, p: x })
+            if (r.error) throw new Error(r.error.message)
+          },
+          [m, JSON.stringify(x)] as const
+        ),
+      offered = async () => {
+        await p.keyboard.press('Escape')
+        await sql('select * from only_here where ')
+        await p.keyboard.press('Control+End')
+        await p.keyboard.type('sol', { delay: 5 })
+        await p.waitForTimeout(300)
+        return (await list.allInnerTexts()).some((x) => x.includes('solitary'))
+      },
+      clear = async () => {
+        await db.run('drop database if exists odbt_shut with (force)')
+        await db.run('drop role if exists odbt_shut')
+      },
+      said = pane.getByText('讀不到 public 的結構，補全可能缺少欄位')
+    await clear()
+    ok(await db.run(`create role odbt_shut login password '${PW}'`))
+    ok(await db.run('create database odbt_shut'))
+    // Its own catalog, so that nobody else is refused.
+    const inside = await connect({ kind: 'postgres', ...pg, user: 'postgres', database: 'odbt_shut' })
+    try {
+      ok(await inside.run('create table only_here(solitary int)'))
+      await ask('ds.save', {
+        source: { id: 'shut', name: '關上的', kind: 'postgres', ...pg, user: 'odbt_shut', database: 'odbt_shut' },
+        secrets: { password: PW }
+      })
+      for (let i = 0; i < 2; i++) {
+        await node('關上的').click({ button: 'right' })
+        await menu('新增主控台')
+        for (let n = 0; !(await offered()); n++) assert.ok(n < 20, 'its column is offered')
+      }
+      ok(await inside.run('revoke select on pg_catalog.pg_attrdef from public'))
+      await node('關上的').click({ button: 'right' })
+      await menu('重新整理')
+      for (let n = 0; await offered(); n++) assert.ok(n < 20, 'its column is offered no more')
+      assert.equal(await said.count(), 1)
+      assert.match(await said.innerText(), /pg_attrdef/)
+      // The other one that is open had it as well.
+      await p.getByRole('tab', { name: /關上的/ }).first().click()
+      assert.equal(await offered(), false)
+      assert.equal(await said.count(), 1)
+    } finally {
+      await inside.service.stop()
+      await ask('ds.delete', { id: 'shut', force: true }).catch(() => {})
+      await clear()
+    }
+  })
+  test('a completion that is still on its way does not open over what was turned to meanwhile', async () => {
+    const list = p.locator('.cm-tooltip-autocomplete')
+    await node('本機商店').click({ button: 'right' })
+    await menu('新增主控台')
+    await sql('select 1 ')
+    await p.keyboard.type('fr')
+    await list.waitFor()
+    for (const wait of [0, 40, 80, 95, 100, 105, 120, 200]) {
+      await p.keyboard.press('Escape')
+      await sql('select 1 ')
+      await p.keyboard.type('fr')
+      await p.waitForTimeout(wait)
+      await p.evaluate(() => (document.querySelector('.side button') as HTMLElement).focus())
+      await p.waitForTimeout(500)
+      assert.equal(await list.count(), 0, `${wait} ms after it was typed`)
+    }
+    // It is there again for whoever goes on.
+    await p.locator('.cm-content:visible').click()
+    await p.keyboard.press('Control+End')
+    await p.keyboard.type('o')
+    await list.waitFor()
+    await p.keyboard.press('Escape')
+  })
+  test('Oracle offers the columns also in quotes', async () => {
+    const pane = p.locator('.col[role=tabpanel]:visible'),
+      list = p.locator('.cm-tooltip-autocomplete li'),
+      source = { id: 'ora', name: '甲骨文', kind: 'oracle' as const, user: 'system', database: 'FREEPDB1', ...at('oracle', 1521) },
+      ora = await connect(source)
+    try {
+      await ora.run('drop table ui_quoted purge')
+      ok(await ora.run('create table ui_quoted(id number primary key, solitary varchar2(9))'))
+      await p.evaluate(
+        async (x) => {
+          const r = await (window as any).orca.plugin.request('rpc', { m: 'ds.save', p: x })
+          if (r.error) throw new Error(r.error.message)
+        },
+        JSON.stringify({ source, secrets: { password: PW } })
+      )
+      await node('甲骨文').click({ button: 'right' })
+      await menu('新增主控台')
+      const first = async (typed: string) => {
+        await p.keyboard.press('Escape')
+        await sql('select * from ui_quoted where ')
+        await p.keyboard.press('Control+End')
+        await p.keyboard.type(typed, { delay: 5 })
+        await p.waitForTimeout(300)
+        return (await list.allInnerTexts())[0] ?? ''
+      }
+      for (let n = 0; !(await first('SOL')).includes('SOLITARY'); n++) assert.ok(n < 60, 'its column is offered')
+      assert.match(await first('"SOL'), /SOLITARY/)
+      await p.keyboard.press('Tab')
+      assert.match(await pane.locator('.cm-content').innerText(), /where "SOLITARY"/)
+      // A text is still one.
+      assert.equal(await first("'SOL"), '')
+    } finally {
+      await p.evaluate(() => (window as any).orca.plugin.request('rpc', { m: 'ds.delete', p: JSON.stringify({ id: 'ora', force: true }) }))
+      await ora.run('drop table ui_quoted purge')
+      await ora.service.stop()
+    }
   })
   test('nothing was logged as an error', () => {
     assert.deepEqual(h.problems, [])

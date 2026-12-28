@@ -7,19 +7,21 @@ export const SAID: [said: RegExp, chinese: string, english: string][] = [
   [/The target data source is read-only/, '目標資料來源是唯讀的', 'The target data source is read-only'],
   [/\nNothing was saved\./, '\n沒有任何變更被儲存。', '\nNothing was saved.'],
   [
-    /\nThe connection was lost while saving\. Check the data before doing it again\./,
-    '\n儲存時連線中斷，請先確認資料再重做。',
-    '\nThe connection was lost while saving. Check the data before doing it again.'
+    /\nIt is not known whether this was saved\. Check the data before doing it again\./,
+    '\n無法確定是否已經儲存，請先確認資料再重做。',
+    '\nIt is not known whether this was saved. Check the data before doing it again.'
   ],
   [/\nThe first (\d+) change\(s\) were saved\./, '\n前 $1 個變更已儲存。', '\nThe first $1 changes were saved.'],
   [/\n(\d+) rows before this were saved\./, '\n在此之前的 $1 列已儲存。', '\n$1 rows before this were saved.'],
-  [/^Cancelled$/, '已取消', 'Cancelled'],
+  [/The other computer cannot be reached any more/, '已經連不上對方的電腦', 'The other computer cannot be reached any more'],
+  [/(?<=^(?:.{1,200}: )?)Cancelled(?=\n|$)/, '已取消', 'Cancelled'],
+  [/\nThe (\d+) statements before this were run\./, '\n在此之前的 $1 個敘述已經執行。', '\nThe $1 statements before this were run.'],
   [/^The connection to the database was lost/, '資料庫連線中斷', 'The connection to the database was lost'],
   [/^This session was closed/, '這個連線已關閉', 'This session was closed'],
   [
-    /^The query did not stop, so its connection was closed; an open transaction was not saved/,
-    '查詢沒有停止，已關閉它的連線；未提交的交易沒有儲存',
-    'The query did not stop, so its connection was closed; an open transaction was not saved'
+    /^The query did not stop, so its connection was closed, and what was not committed is gone\. If it was saving something, check the data before doing it again\./,
+    '查詢沒有停止，因此已關閉它的連線，未提交的變更也已失效。如果它正在儲存，請先確認資料再重做。',
+    'The query did not stop, so its connection was closed, and what was not committed is gone. If it was saving something, check the data before doing it again.'
   ],
   [
     /^To use an SSH tunnel, write the host and the port in the JDBC URL/,
@@ -147,6 +149,11 @@ export const SAID: [said: RegExp, chinese: string, english: string][] = [
   [/^A filter cannot contain comments/, '篩選條件不能包含註解', 'A filter cannot contain comments'],
   [/^Unclosed quote or comment in the filter/, '篩選條件的引號或註解沒有結尾', 'Unclosed quote or comment in the filter'],
   [/^Unbalanced \) in the filter/, '篩選條件的括號不成對', 'Unbalanced parentheses in the filter'],
+  [
+    /^The server closed the connection before the sign-in was over/,
+    '伺服器在登入完成前就關閉了連線，請確認連接埠是否正確',
+    'The server closed the connection before the sign-in was over. Check the port'
+  ],
   [/^The server did not answer in time$/, '伺服器接受了連線，但一直沒有回應', 'The server accepted the connection but does not answer'],
   [
     /^(.+) is not a consistency level; use one of (.+)$/,

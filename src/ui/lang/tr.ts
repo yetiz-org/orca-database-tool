@@ -33,8 +33,8 @@ export default {
   Table: 'Tablo',
   '(whole schema)': '(tüm şema)',
   'Close to agents': 'Ajanlara kapat',
-  'Let agents query…': 'Ajanlara sorgu izni ver…',
-  'Let agents query': 'Ajanlara sorgu izni ver',
+  'MCP settings…': 'MCP ayarları…',
+  'MCP settings': 'MCP ayarları',
   Save: 'Kaydet',
   'Agents on this computer can see the tables of the ticked connections and run queries that only read; anything that writes is refused. What they read becomes part of their conversation, and so goes to the model they use.':
     'Bu bilgisayardaki ajanlar işaretli bağlantıların tablolarını görebilir ve yalnızca okuyan sorguları çalıştırabilir; yazan her şey reddedilir. Okudukları veriler sohbetlerinin parçası olur ve böylece kullandıkları modele gider.',
@@ -235,6 +235,12 @@ export default {
   'Make a new schema': 'Yeni şema oluştur',
   'Make a new database': 'Yeni veritabanı oluştur',
   Tables: 'Tablolar',
+  Keywords: 'Anahtar sözcükler',
+  'The structure of this table could not be read completely': 'Bu tablonun yapısı tam olarak okunamadı',
+  'The structure of {0} tables could not be read completely, and what is missing is not compared':
+    '{0} tablonun yapısı tam olarak okunamadı; eksik olanlar karşılaştırılmıyor',
+  'The structure of {0} could not be read, so completion may lack columns: {1}':
+    '{0} yapısı okunamadı; tamamlamada sütunlar eksik olabilir: {1}',
   'All {0}': 'Tümü ({0})',
   Contents: 'İçerik',
   'With the rows': 'Satırlarla birlikte',
@@ -919,15 +925,15 @@ export default {
   '{0} row': '{0} satır',
   'The target data source is read-only': 'Hedef veri kaynağı salt okunur',
   '\nNothing was saved.': '\nHiçbir şey kaydedilmedi.',
-  '\nThe connection was lost while saving. Check the data before doing it again.':
-    '\nKaydederken bağlantı koptu. Tekrarlamadan önce verileri kontrol edin.',
+  '\nIt is not known whether this was saved. Check the data before doing it again.':
+    '\nBunun kaydedilip kaydedilmediği bilinmiyor. Tekrarlamadan önce verileri kontrol edin.',
   '\nThe first $1 changes were saved.': '\nİlk $1 değişiklik kaydedildi.',
   '\n$1 rows before this were saved.': '\nBundan önceki $1 satır kaydedildi.',
   Cancelled: 'İptal edildi',
   'The connection to the database was lost': 'Veritabanı bağlantısı koptu',
   'This session was closed': 'Bu bağlantı kapatıldı',
-  'The query did not stop, so its connection was closed; an open transaction was not saved':
-    'Sorgu durmadığı için bağlantısı kapatıldı; açık transaction kaydedilmedi',
+  'The query did not stop, so its connection was closed, and what was not committed is gone. If it was saving something, check the data before doing it again.':
+    'Sorgu durmadığı için bağlantısı kapatıldı ve commit edilmemiş değişiklikler kayboldu. Bir şey kaydediyorduysa tekrarlamadan önce verileri kontrol edin.',
   'To use an SSH tunnel, write the host and the port in the JDBC URL': "SSH tüneli kullanmak için JDBC URL'sine sunucuyu ve portu yazın",
   'An SSH tunnel cannot be used with the option connectString; fill in host, port and service':
     'SSH tüneli connectString seçeneğiyle kullanılamaz; sunucu, port ve service alanlarını doldurun',
@@ -984,6 +990,8 @@ export default {
   'A filter cannot contain comments': 'Filtre yorum içeremez',
   'Unclosed quote or comment in the filter': 'Filtrede kapatılmamış tırnak veya yorum var',
   'Unbalanced parentheses in the filter': 'Filtredeki parantezler eşleşmiyor',
+  'The server closed the connection before the sign-in was over. Check the port':
+    'Sunucu, oturum açma tamamlanmadan bağlantıyı kapattı. Bağlantı noktasını kontrol edin',
   'The server accepted the connection but does not answer': 'Sunucu bağlantıyı kabul etti ama yanıt vermiyor',
   'There is no consistency level $1; use one of $2': '$1 diye bir tutarlılık düzeyi yok; şunlardan birini kullanın: $2',
   'Cassandra cannot cancel a running statement': 'Cassandra çalışan bir deyimi iptal edemiyor',
@@ -1061,6 +1069,7 @@ export default {
   '$1 cannot cancel a running statement': '$1 çalışan bir deyimi iptal edemiyor',
   'Already in $1: $2. Nothing was copied.': '$1 içinde zaten var: $2. Hiçbir şey kopyalanmadı.',
   '\nThe $1 tables before it were copied and stay.': '\nBundan önceki $1 tablo kopyalandı ve kalacak.',
+  '\nThe $1 statements before this were run.': '\nBundan önceki $1 deyim çalıştırıldı.',
   'Line $1: $2 is a command of psql only': "Satır $1: $2 yalnızca psql'de bulunan bir komuttur",
   'Line $1: COPY … FROM stdin with options is not supported': 'Satır $1: seçenek içeren COPY … FROM stdin desteklenmiyor',
   'Line $1: the rows of COPY do not end; the file may be incomplete': 'Satır $1: COPY satırlarının sonu yok; dosya eksik olabilir',
@@ -1188,5 +1197,12 @@ export default {
   'Dump {0}': 'Döküm: {0}',
   'Rename {0}': 'Yeniden adlandır: {0}',
   'Modify table {0}': '{0} tablosunu değiştir',
-  'Could not read {0}': '{0} okunamadı'
+  'Could not read {0}': '{0} okunamadı',
+  'Saving the changes…': 'Değişiklikler kaydediliyor…',
+  'Committing…': 'Commit ediliyor…',
+  'Rolling back…': 'Geri alınıyor…',
+  'Importing…': 'İçe aktarılıyor…',
+  'Running…': 'Çalıştırılıyor…',
+  'It has not stopped yet. Stop it again to end its connection.': 'Henüz durmadı. Yeniden durdurursanız bağlantısı kapatılır.',
+  'The other computer cannot be reached any more': 'Diğer bilgisayara artık ulaşılamıyor'
 } as Record<string, string>

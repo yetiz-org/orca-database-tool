@@ -59,6 +59,7 @@ export async function call<K extends keyof Methods>(m: K, ...args: Params<K>): P
     for (const [i, s] of parts.entries()) await send({ put: { id, i, s } })
     r = await send({ m, pc: id })
   }
+  while (r.wait) r = await send({ wait: r.wait })
   if (r.error) {
     const e = new ApiError(said(r.error.message, r.error.theirs))
     if (r.error.code) e.code = r.error.code

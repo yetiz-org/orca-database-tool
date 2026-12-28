@@ -1,7 +1,7 @@
 import { isMy, isPg, literal, quoteId } from '../shared/dialects.ts'
-import { familyOf, skipToken, splitStatements, stripLeading } from '../shared/split.ts'
+import { familyOf, holds, skipToken, splitStatements, stripLeading } from '../shared/split.ts'
 import type { DbKind } from '../shared/types.ts'
-import { type Connection, DbError, theirsOf } from './drivers/base.ts'
+import { type Connection, DbError, commit, doubtful, theirsOf, unsure } from './drivers/base.ts'
 import { quiet } from './transfer.ts'
 
 const PIECE = 1 << 18
@@ -72,17 +72,34 @@ export class Script {
     this.wait = Math.max(PIECE, this.rest.length * 2)
   }
   private async one(text: string, line: number): Promise<void> {
-    this.o.step?.()
-    let sql = text
-    try {
-      sql = this.o.edit?.(text) ?? text
-      await this.conn.run(sql, quiet)
-      this.statements++
-    } catch (e: any) {
-      const why = `Line ${line}: ${e.message}\n${sql.length > 200 ? sql.slice(0, 200) + '…' : sql}`
-      if (!this.o.optional?.test(sql)) throw new DbError(why, { code: e.code, theirs: theirsOf(e) })
-      this.failed.push(why)
+    for (let n = 0; ; n++) {
+      // It may stop here, which is no failure of the statement.
+      this.o.step?.()
+      // Asked before: a COMMIT that is refused ends the transaction, and by itself it would not do it again.
+      const alone = this.kind === 'cockroachdb' && !this.conn.inTx?.()
+      let sql = text
+      try {
+        sql = this.o.edit?.(text) ?? text
+        await this.conn.run(sql, quiet)
+        this.statements++
+        return
+      } catch (e: any) {
+        // It did nothing, and asks to be told again, as somebody else changed something at the same time.
+        if (!alone || e.code !== '40001' || n > 8) return this.fail(e, sql, line)
+      }
+      await new Promise((ok) => setTimeout(ok, 50 * (n + 1)))
     }
+  }
+  private fail(e: any, sql: string, line: number): void {
+    const said = `Line ${line}: ${e.message}\n`,
+      why = said + (sql.length > 200 ? sql.slice(0, 200) + '…' : sql),
+      // From what the database said on, or only the statement: neither is ours to translate.
+      theirs = why.slice(theirsOf(e) ? why.indexOf(theirsOf(e)!) : said.length),
+      x = new DbError(why, { code: e.code, theirs })
+    // What is in a transaction goes with the connection.
+    if (doubtful(e, this.conn) && !(this.conn.open && this.conn.inTx?.() && holds(sql, this.kind))) throw unsure(x)
+    if (!this.o.optional?.test(sql)) throw x
+    this.failed.push(why)
   }
   /** Commands of psql are lines of their own; pg_dump puts a pair around its file. */
   private psql(text: string, line: number): string {
@@ -116,7 +133,7 @@ export class Script {
       at = e + 1
       if (line === '\\.') {
         await flush()
-        if (copy.own) await (this.failed.length === copy.bad ? this.conn.commit! : this.conn.rollback!).call(this.conn)
+        if (copy.own) await (this.failed.length === copy.bad ? commit(this.conn) : this.conn.rollback!())
         this.copy = undefined
         return true
       }

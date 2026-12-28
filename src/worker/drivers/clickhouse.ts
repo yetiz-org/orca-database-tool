@@ -13,7 +13,8 @@ import {
   TableSet,
   exactNumber,
   planFromText,
-  query
+  query,
+  lacks
 } from './base.ts'
 
 class ChConnection implements Connection {
@@ -137,7 +138,7 @@ class ChConnection implements Connection {
       const written = Number(JSON.parse(String(summary)).written_rows ?? 0)
       return written ? { affected: written } : {}
     } catch (e: any) {
-      if (abort.signal.aborted) throw new DbError('Cancelled')
+      if (abort.signal.aborted) throw new DbError('Cancelled', { lost: e.lost })
       throw e
     } finally {
       this.running = undefined
@@ -167,7 +168,9 @@ function chError(text: string): DbError {
   return new DbError(theirs || 'The answer ended early', {
     code: m?.[1] ?? '',
     pos: Number(/failed at position (\d+)/.exec(text)?.[1] ?? 0),
-    theirs
+    theirs,
+    // Something in between answered for it.
+    lost: !m
   })
 }
 function cell(v: unknown, c: Column): Cell {
@@ -180,6 +183,7 @@ const lit = (s: string) => literal('clickhouse', s)
 
 export const clickhouse: Driver = {
   params: 'inline',
+  denied: /^497$/,
   async connect(cfg) {
     const c = new ChConnection(cfg)
     c.version = `ClickHouse ${(await query(c, 'SELECT version() AS v'))[0]!['v']}`
@@ -242,7 +246,12 @@ export const clickhouse: Driver = {
     for (const r of await query(
       c,
       `SELECT table, name, expr, type_full AS ty, granularity AS g FROM system.data_skipping_indices WHERE database = ${lit(schema)}${and('table')} ORDER BY table, name`
-    ))
+    ).catch((e) => {
+      // Few accounts may see these, and the tables are of use without them.
+      if (e.code !== '497') throw e
+      lacks(set.all(), ['indexes'])
+      return []
+    }))
       set
         .find(r['table'])
         ?.indexes.push({
@@ -250,7 +259,7 @@ export const clickhouse: Driver = {
           columns: String(r['expr']).split(/,\s*/),
           unique: false,
           type: r['ty'],
-          def: `ALTER TABLE ${quoteId('clickhouse', schema)}.${quoteId('clickhouse', r['table'])} ADD INDEX ${quoteId('clickhouse', r['name'])} ${r['expr']} TYPE ${r['ty']} GRANULARITY ${r['g']}`
+          def: `ALTER TABLE ${quoteId('clickhouse', schema)}.${quoteId('clickhouse', r['table'])} ADD INDEX ${quoteId('clickhouse', r['name'])} (${r['expr']}) TYPE ${r['ty']} GRANULARITY ${r['g']}`
         })
     return set.all()
   },

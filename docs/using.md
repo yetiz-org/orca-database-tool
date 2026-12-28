@@ -62,7 +62,8 @@ To look for a text in the rows of a whole schema, use **Search data…** in the 
 
 **Write**
 
-- Completion comes from the actual schema and from others you name, with the conditions of a join taken from its foreign keys. `Tab` or `Enter` accepts.
+- Completion comes from the actual schema and from others you name, with the conditions of a join taken from its foreign keys. After `SELECT`, `WHERE`, `ON`, `SET` and `ORDER BY` the columns of the tables in the statement come first, after `FROM` and `JOIN` the tables. `Tab` or `Enter` accepts.
+- The structure of a database (names, types and keys of tables and columns; no rows) is read when you first connect and list its schemas, and kept on this computer, so completion is there at once the next time. **Refresh** on a connection reads it again, and so does a change you make in the console. At most 50 schemas of a connection wait to be read at a time, without those of the system unless it is the one at hand, and on another machine only one, the one at hand if there is such. The others, and all with JDBC, DynamoDB, Couchbase and a connection whose windows share one session, are read when a console first needs them.
 - Checks before running: missing tables or columns, updates or deletes without a condition, and more.
 - SQL snippets: type `sel`, `upd`, `cte` and so on, then pick one.
 - `F12` or `Ctrl+click` goes to a definition. The structure of a table or column shows on hover.

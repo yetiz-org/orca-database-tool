@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { aliasOf, joinConditions, lint, nameAt, plainSelect } from '../../src/shared/lint.ts'
+import { aliasOf, joinConditions, lint, nameAt, plainSelect, scopeAt } from '../../src/shared/lint.ts'
 import type { DbKind, TableInfo } from '../../src/shared/types.ts'
 
 const T = (name: string, ...cols: string[]): TableInfo => ({
@@ -149,4 +149,120 @@ test('whose rows a query shows', () => {
     "select * from t where a = 'x"
   ])
     assert.equal(f(no), undefined, no)
+})
+test('knows what can be named where the cursor is', () => {
+  /** `|` is where the word begins. */
+  const at = (sql: string, kind: DbKind = 'postgres') => {
+    const s = scopeAt(sql.replace('|', ''), sql.indexOf('|'), kind)
+    return s && [s.want, ...s.tables.map((t) => `${t.schema ? `${t.schema}.` : ''}${t.name}${t.as ? ` ${t.as}` : ''}`)].join(', ')
+  }
+  for (const [sql, want] of [
+    ['SELECT *\nFROM users\nwhere |email', 'value, users'],
+    ['select * from users where |', 'value, users'],
+    ['select |em from users u', 'value, users u'],
+    ['select id, |em from shop.users as u', 'value, shop.users u'],
+    ['select * from users where id = 1 and |em', 'value, users'],
+    ['select * from users where lower(|em', 'value, users'],
+    ['select * from users where lower(|em) = 1', 'value, users'],
+    ['select * from users where id in (1, |em', 'value, users'],
+    ['select * from users where email |li', 'word, users'],
+    ['select * from users where id = 1 |an', 'word, users'],
+    ['select * |fr', 'word'],
+    ['select a * |b from t', 'value, t'],
+    ['select * from |us', 'table'],
+    ['select * from users u join |or', 'table, users u'],
+    ['select * from users |wh', 'word, users'],
+    ['select * from users u join orders o on |u', 'value, users u, orders o'],
+    ['select * from users, |or', 'table, users'],
+    ['select * from users order |b', 'word, users'],
+    ['select * from users order by |em', 'value, users'],
+    ['select * from users group by id, |em', 'value, users'],
+    ['update users set |em', 'value, users'],
+    ['update users set a = 1, |em = 2 where id = 1', 'value, users'],
+    ['update users set a = 1 where |em', 'value, users'],
+    ['delete from users where |em', 'value, users'],
+    ['insert into users (id, |em', 'value, users'],
+    ['insert into users (id, |em) values (1, 2)', 'value, users'],
+    ['insert into users (id) select |a from b', 'value, b'],
+    ['insert into users (id) values (1) on conflict (|id', 'value, users'],
+    ['insert into users (id) select a from b returning |id', 'value, users, b'],
+    // The closest first, and what is around it as well.
+    ['select * from users u where exists (select 1 from orders o where |x)', 'value, orders o, users u'],
+    ['select * from users u where id in (select user_id from orders) and |x', 'value, users u'],
+    ['select a from users union select |b from orders', 'value, orders'],
+    ['select |a from users union select b from orders', 'value, users'],
+    ['with r as (select |a from users) select * from r', 'value, users'],
+    // Not those that are joined later, nor what a query is beside of.
+    ['select * from a join b on |x join c on true', 'value, a, b'],
+    ['select * from a join b on true join c on |x', 'value, a, b, c'],
+    ['with r as (select * from a where |x) select * from b', 'value, a'],
+    ['with r as (select * from a where |x) select * from b where exists (select 1 from c)', 'value, a'],
+    ['select * from b join (select * from a where |x) d on true', 'value, a'],
+    ['select * from b, lateral (select * from a where |x) d', 'value, a, b'],
+    ['select * from b join lateral (select * from a where |x) d on true join c on true', 'value, a, b'],
+    ['select (select |x from a) from b', 'value, a, b'],
+    ['select * from a join b on exists (select 1 from d where |x) join c on true', 'value, d, a, b'],
+    // An inner name hides the outer one.
+    ['select * from users t where exists (select 1 from orders t where |x)', 'value, orders t'],
+    ['select * from users t where exists (select 1 from (select 1 as id) t where |x)', 'value'],
+    ['select * from users t where exists (select 1 from (select 1 as id) o where |x)', 'value, users t'],
+    ['with t as (select 1 as id) select * from users u where exists (select 1 from t u where |x)', 'value'],
+    ['select * from users t where exists (select 1 from unnest(array[1]) as t where |x)', 'value'],
+    ['select * from other.shop.t where |x', 'value'],
+    ['select * from "Shop".Customers where |x', 'value, Shop.customers'],
+    // Where only the case tells them apart.
+    ['select * from users "T" where exists (select 1 from (select 1 as id) t where |x)', 'value, users T'],
+    ['select * from users T where exists (select 1 from (select 1 as id) t where |x)', 'value'],
+    ['with "Users" as (select 1 as id) select * from users where |x', 'value, users'],
+    ['with Users as (select 1 as id) select * from users where |x', 'value'],
+    // Its columns are not known.
+    ['with r as (select a from users) select |b from r', 'value'],
+    ['select |b from (select 1 as b) x', 'value'],
+    ['select u.|em from users u', undefined],
+    ['select id as |em from users', undefined],
+    ["select * from users where a = '|em'", undefined],
+    ['select * from users limit |1', undefined],
+    ['create table |x', undefined]
+  ] as [string, string | undefined][])
+    assert.equal(at(sql), want, sql)
+  assert.equal(at('select * from [dbo].[Odd ]] Name] where |x', 'sqlserver'), 'value, dbo.Odd ] Name')
+  assert.equal(at('merge into t using s on |x', 'sqlserver'), 'value, t, s')
+  assert.equal(at('select * from users T where exists (select 1 from (select 1 as id) t where |x)', 'mysql'), 'value')
+  assert.equal(at('select * from default.t where |x', 'clickhouse'), 'value, default.t')
+  assert.equal(at('select * from t default |x', 'clickhouse'), 'word, t')
+  for (const [sql, want] of [
+    ['select top 10 |x from t', 'value, t'],
+    ['select top (10) |x from t', 'value, t'],
+    ['select distinct top (10) percent |x from t', 'value, t'],
+    ['select top 10 percent with ties |x from t', 'value, t'],
+    ['select top 10 x |y from t', 'word, t'],
+    ['select 10 |x from t', 'word, t'],
+    ['merge t using s on |x', 'value, t, s'],
+    ['merge |t', 'table'],
+    ['merge t as a using s on a.id = s.id when matched then update set |x', 'value, t a, s'],
+    ['merge into t using s on |x', 'value, t, s'],
+    ['with q as (select 1 as id) merge into t using s as src on |x', 'value, t, s src'],
+    ['with q as (select 1 as id), r(a) as (select 2) merge t using s on |x', 'value, t, s'],
+    ['with q as (select 1 as id) merge into t using |s', 'table, t'],
+    ['with q as (select 1 as id) merge into t using q on |x', 'value, t'],
+    ['with q as (select |x from s) merge into t using q on 1 = 1', 'value, s'],
+    ['with q as (select 1 as id) delete from t where |x', 'value, t']
+  ] as [string, string][])
+    assert.equal(at(sql, 'sqlserver'), want, sql)
+  for (const [sql, want] of [
+    ['select distinct on (|x) y from t', 'value, t'],
+    ['select distinct on (x) |y from t', 'value, t'],
+    ['select a from t where x in (1) |an', 'word, t'],
+    ['select * from t a join u b on (a.x = b.x) |wh', 'word, t a, u b']
+  ] as [string, string][])
+    assert.equal(at(sql), want, sql)
+  for (const [sql, want] of [
+    ['insert into t (a) values (1) on duplicate key update |x', 'value, t'],
+    ['insert into t (a) values (1) on duplicate key update a = 1, |x', 'value, t'],
+    ['select * from t straight_join u on |x', 'value, t, u'],
+    ['select * from t straight_join |u', 'table, t'],
+    ['select straight_join |x from t join u', 'value, t, u'],
+    ['update t set |x', 'value, t']
+  ] as [string, string][])
+    assert.equal(at(sql, 'mysql'), want, sql)
 })

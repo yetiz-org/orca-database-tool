@@ -2,7 +2,8 @@ import { networkInterfaces } from 'node:os'
 import { isLoopback } from '../shared/places.ts'
 import type { Seat } from './far.ts'
 import { orca } from './orca.ts'
-import { type SshHost, sshHost, sshHosts } from './ssh-config.ts'
+import { type SshHost, sshHosts } from './ssh-config.ts'
+import { hostsOf, wayOver } from './tunnel.ts'
 
 /** The machine a workspace is on, as Orca knows it. */
 export interface Machine {
@@ -83,10 +84,8 @@ export async function seatOf(m: Machine, place: string): Promise<Seat> {
 }
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
 /** What an SSH host leads to now, and that it was found to be the machine. */
-export const proofOf = async (m: Machine, alias: string): Promise<string> => {
-  const h = await sshHost(alias)
-  return [m.id, h.user, h.host, h.port, ...h.jump].join(' ')
-}
+export const proofOf = async (m: Machine, alias: string): Promise<string> =>
+  `${m.id} ${await hostsOf(alias).then(wayOver, (e: Error) => `${alias}: ${e.message}`)}`
 /** What may lead there: hosts of the config with its name or address, and the address itself. None of them is proof: names are given twice, and machines can share an address, each on a port of its own. */
 export async function waysTo(m: Machine): Promise<string[]> {
   const hosts = (await sshHosts()).filter((h) => !h.proxyCommand),

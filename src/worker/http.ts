@@ -1,11 +1,16 @@
 import http from 'node:http'
 import https from 'node:https'
 import type { ConnectConfig } from './drivers/base.ts'
+import { Line } from './line.ts'
 
 interface HttpReply {
   status: number
   headers: http.IncomingHttpHeaders
   stream: http.IncomingMessage
+}
+/** An error after the request went out: the server may have done what it asked for. */
+const lost = (e: any) => {
+  e.lost = true
 }
 
 /** One request over the data source's own TLS settings, which global fetch cannot take. */
@@ -14,35 +19,42 @@ export function httpRequest(
   path: string,
   o: { method?: string; headers?: Record<string, string>; body?: string | Buffer; signal?: AbortSignal }
 ): Promise<HttpReply> {
-  return new Promise((ok, fail) => {
-    const req = (cfg.tls ? https : http).request(
-      {
-        host: cfg.host,
-        port: cfg.port,
-        path,
-        method: o.method ?? 'POST',
-        headers: { ...o.headers, ...(o.body !== undefined ? { 'content-length': String(Buffer.byteLength(o.body)) } : {}) },
-        ...(cfg.tls ?? {}),
-        ...(o.signal ? { signal: o.signal } : {}),
-        agent: false
-      },
-      (res) => {
+  const line = cfg.line ?? new Line()
+  return new Promise((ok, fail) =>
+    line.open(() => {
+      const req = (cfg.tls ? https : http).request(
+        {
+          host: cfg.host,
+          port: cfg.port,
+          path,
+          method: o.method ?? 'POST',
+          headers: { ...o.headers, ...(o.body !== undefined ? { 'content-length': String(Buffer.byteLength(o.body)) } : {}) },
+          ...(cfg.tls ?? {}),
+          ...(o.signal ? { signal: o.signal } : {}),
+          agent: false
+        },
+        (res) => {
+          clearTimeout(timer)
+          res.on('error', lost)
+          ok({ status: res.statusCode ?? 0, headers: res.headers, stream: res })
+        }
+      )
+      // Only connecting has a limit; a query may take as long as it takes.
+      const timer = setTimeout(() => req.destroy(new Error(`Connection to ${cfg.host}:${cfg.port} timed out`)), cfg.timeoutMs)
+      req.on('socket', (s) => {
+        // Always a new one, as there is no agent.
+        s.once(cfg.tls ? 'secureConnect' : 'connect', () => {
+          clearTimeout(timer)
+          req.prependListener('error', lost)
+        })
+      })
+      req.on('error', (e) => {
         clearTimeout(timer)
-        ok({ status: res.statusCode ?? 0, headers: res.headers, stream: res })
-      }
-    )
-    // Only connecting has a limit; a query may take as long as it takes.
-    const timer = setTimeout(() => req.destroy(new Error(`Connection to ${cfg.host}:${cfg.port} timed out`)), cfg.timeoutMs)
-    req.on('socket', (s) => {
-      const ev = cfg.tls ? 'secureConnect' : 'connect'
-      s.connecting ? s.once(ev, () => clearTimeout(timer)) : clearTimeout(timer)
+        fail(e)
+      })
+      req.end(o.body)
     })
-    req.on('error', (e) => {
-      clearTimeout(timer)
-      fail(e)
-    })
-    req.end(o.body)
-  })
+  )
 }
 export async function readAll(stream: http.IncomingMessage): Promise<string> {
   const parts: Buffer[] = []

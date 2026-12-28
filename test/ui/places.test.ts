@@ -105,7 +105,12 @@ describe('a project on several machines', { concurrency: false }, () => {
     await press('儲存')
     await node('Shop_LOC').click()
     await p.locator('.side .bar .btn[title=連線]').click()
-    await node('Shop_LOC').locator('.live').waitFor()
+    await node('Shop_LOC')
+      .locator('.live')
+      .waitFor()
+      .catch(async (e) => {
+        throw new Error(`${e.message}\n${await p.locator('.side').innerText()}\n${JSON.stringify(ssh.forwards)}`)
+      })
     assert.equal(ssh.forwards.at(-1), 'localhost:5432')
     assert.equal(await h.host.secrets.get('loc.password'), 'of this computer')
     assert.equal((await stored('loc')).id, 'loc')

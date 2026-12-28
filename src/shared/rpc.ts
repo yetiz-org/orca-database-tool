@@ -8,10 +8,12 @@ export interface RpcRequest {
   /** Parameters sent ahead in parts. */ pc?: string
   put?: { id: string; i: number; s: string }
   get?: { id: string; i: number }
+  /** Goes on waiting for an answer that was not there in time. */ wait?: string
 }
 export interface RpcReply {
   s?: string
   more?: { id: string; n: number }
+  /** It takes longer: to be asked for again by this name. */ wait?: string
   error?: { message: string; code?: string; pos?: number; /** What the database said in it. */ theirs?: string }
 }
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { describe, test, before, after } from 'node:test'
-import { DIALECTS, isPg, qualify, quoteId } from '../../src/shared/dialects.ts'
+import { DIALECTS, isPg, qualify, quoteId, spoken } from '../../src/shared/dialects.ts'
 import { diffSchemas } from '../../src/shared/diff.ts'
 import { alterTable, createTable, dropObject, addForeignKeys } from '../../src/shared/sqlgen.ts'
 import type { Cell, DataSource, DbKind, ObjRef, TableInfo } from '../../src/shared/types.ts'
@@ -28,7 +28,7 @@ export interface Case {
 }
 
 export function relational(c: Case): void {
-  const kind = c.source.kind,
+  const kind = spoken(c.source as DataSource).kind,
     S = c.schema,
     up = (s: string) => (kind === 'oracle' || kind === 'jdbc' ? s.toUpperCase() : s)
   const ref = (name: string): ObjRef => ({ schema: S, name: up(name), kind: 'table' })
@@ -250,6 +250,8 @@ export function relational(c: Case): void {
       })
     if (c.slow)
       test('cancel', async () => {
+        // Else it would be stopped while it still connects.
+        ok(await h.run(kind === 'oracle' ? 'SELECT 1 FROM dual' : 'SELECT 1', { session: 'slow' }))
         const id = await h.m['exec.start']({ ds: h.ds, session: 'slow', maxRows: 10, statements: [{ text: c.slow! }] }),
           t0 = Date.now()
         await new Promise((r) => setTimeout(r, 800))

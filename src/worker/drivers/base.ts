@@ -1,5 +1,5 @@
 import type { Duplex } from 'node:stream'
-import type { Cell, Column, DataSource, ObjInfo, ObjRef, PlanNode, TableInfo, ValueKind } from '../../shared/types.ts'
+import type { Cell, Column, DataSource, ObjInfo, ObjRef, PlanNode, TableInfo, Unread, ValueKind } from '../../shared/types.ts'
 import type { Bound, ParamStyle } from '../../shared/sqlgen.ts'
 
 export interface ConnectConfig {
@@ -16,6 +16,7 @@ export interface ConnectConfig {
   tunneled: boolean
   /** It goes out from another machine, so nothing may be reached from this one. */ away?: boolean
   timeoutMs: number
+  /** What later requests belong to, where each has a socket of its own. */ line?: import('../line.ts').Line
   /** Opens files on the machine it goes out from, which has this name. */ far?: { name: string; lite: () => Promise<Duplex> }
 }
 
@@ -42,6 +43,8 @@ export interface Connection {
   inTx?(): boolean | undefined
   readonly version: string
   readonly open: boolean
+  /** What it was told that only the driver keeps, to be told to the connection that takes its place. */
+  readonly again?: string | undefined
   run(sql: string, sink: Sink, options?: RunOptions): Promise<RunInfo>
   cancel(): Promise<void>
   close(): Promise<void>
@@ -55,6 +58,7 @@ export interface Connection {
 export interface Driver {
   /** How bound values are written. */
   params: ParamStyle
+  /** The codes by which it says that something may not be read, and nothing else. */ denied?: RegExp
   connect(config: ConnectConfig): Promise<Connection>
   catalogs?(c: Connection): Promise<{ name: string; current: boolean }[]>
   schemas(c: Connection): Promise<{ name: string; current: boolean }[]>
@@ -94,13 +98,27 @@ export class DbError extends Error {
   saved?: number
   /** The part of the message that the database itself said: it is never translated. */
   theirs?: string
-  constructor(message: string, o: { code?: string; pos?: number; saved?: number; theirs?: string | undefined } = {}) {
+  /** The server gave no answer to what it was sent, or says itself that it does not know: it may have done it. */
+  lost?: true
+  /** The message says already that nobody knows whether it was saved. */
+  unsure?: true
+  constructor(
+    message: string,
+    o: {
+      code?: string
+      pos?: number
+      saved?: number
+      theirs?: string | undefined
+      lost?: boolean | undefined
+    } = {}
+  ) {
     super(message)
     this.name = 'DbError'
     if (o.code) this.code = o.code
     if (o.pos) this.pos = o.pos
     if (o.saved !== undefined) this.saved = o.saved
     if (o.theirs) this.theirs = o.theirs
+    if (o.lost) this.lost = true
   }
 }
 /** What the database said in an error that a driver caught; `text` is how it is shown. One of our own stays ours. */
@@ -116,6 +134,58 @@ export const theirsOf = (e: any): string | undefined =>
     ? e.theirs
     : (e?.sqlMessage ??
       (e?.severity || e?.errorNum || e?.number || e?.errcode || /^(Mongo|ResponseError)/.test(e?.name) ? e.message : undefined))
+
+/** A stop that did not help ends the connection; `FORCED` is its code, and nothing may hide it. */
+export const FORCED =
+  'The query did not stop, so its connection was closed, and what was not committed is gone. If it was saving something, check the data before doing it again.'
+export const UNSURE = '\nIt is not known whether this was saved. Check the data before doing it again.'
+/** The server itself does not know how it ended: SQL has two states for that. */
+export const UNKNOWN = /^(40003|08007)$/
+/** Whether what was sent may have been done although an error came. Where every request has a line of its own, only the driver knows; and where a line broke, that may be heard only after the error. */
+export const doubtful = (e: any, c: Connection): boolean =>
+  !!e.lost || !c.open || /^(ECONNRESET|ECONNABORTED|EPIPE|ETIMEDOUT)$/.test(e.code)
+/** After such an error of something that saves. */
+export function unsure(e: any): DbError {
+  const x = around(e, e.message + UNSURE)
+  x.unsure = true
+  return x
+}
+/** The same error with more said around it. */
+export function around(e: any, text: string): DbError {
+  const x = new DbError(text, { code: e.code, theirs: theirsOf(e), lost: e.lost })
+  if (e.unsure) x.unsure = true
+  return x
+}
+/** What may commit on its way: when it is stopped, a part of it may be saved. */
+export const partly = (sql: string): boolean =>
+  /^(?:\s|--[^\n]*(?:\n|$)|#[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*(?:call\b|(?:begin|declare|do)\b[\s\S]*\b(?:commit|call)\b)/i.test(sql)
+/** The text of a statement as Oracle takes it: only PL/SQL keeps its last semicolon. */
+export const oracleText = (sql: string): string =>
+  /^(?:\s|--[^\n]*\n|\/\*[\s\S]*?\*\/)*(?:begin|declare|call|create)\b/i.test(sql) && /\bend\b[^;]*;?\s*$/i.test(sql)
+    ? sql.replace(/;?\s*$/, ';')
+    : sql.replace(/;\s*$/, '')
+/** What ends the levels of BEGIN TRAN in SQL Server, of which only the last saves anything. `left`: how many stay. */
+export const commitLevels = (left: number): string => `DECLARE @n int = @@TRANCOUNT WHILE @n > ${left} BEGIN COMMIT SET @n -= 1 END`
+/** The server named in a JDBC URL: every driver has its own way to write it, but nearly all have host:port. */
+export const JDBC_HOST = /(\/\/|@|:)([A-Za-z0-9_.-]+|\[[0-9A-Fa-f:]+\]):(\d{2,5})(?=[/;?:,&]|$)/
+
+/** Gets a connection ready that has signed in. One that this fails for is not left open: nobody else would close it. */
+export async function ready<T extends Connection>(c: T, f: () => Promise<unknown>): Promise<T> {
+  try {
+    await f()
+    return c
+  } catch (e) {
+    await within(c.close(), 1000)
+    throw e
+  }
+}
+export async function commit(c: Connection): Promise<void> {
+  try {
+    await c.commit!()
+  } catch (e) {
+    throw doubtful(e, c) ? unsure(e) : e
+  }
+}
 
 /** Runs a query and returns rows as objects with lower-case keys. */
 export async function query(c: Connection, sql: string, params: Cell[] = []): Promise<Record<string, any>[]> {
@@ -139,8 +209,51 @@ export async function query(c: Connection, sql: string, params: Cell[] = []): Pr
 export async function tryQuery(c: Connection, sql: string, params: Cell[] = []): Promise<Record<string, any>[]> {
   try {
     return await query(c, sql, params)
-  } catch {
+  } catch (e) {
+    // Without a line there is no answer, which is not the same as none.
+    if (!c.open) throw e
     return []
+  }
+}
+
+/** MySQL forgets a stop that comes between two steps of a procedure, or before the statement is there. So it is told again as long as that goes on. */
+export function insist(stop: () => Promise<unknown>, on: () => boolean): void {
+  let n = 0
+  const again = () => {
+    if (on())
+      void stop()
+        .catch(() => {})
+        .then(() => ++n < 20 && wait())
+  }
+  const wait = () => setTimeout(again, 250).unref?.()
+  wait()
+}
+/** What may be otherwise a moment later: somebody changed the same tables, and one had to give way. */
+const PASSES = /^(1205|3960|40001|40P01|XX000|ER_LOCK_DEADLOCK)$/
+/** Asks for something about the structure, and once more where that fails, as it does when something is dropped just then. */
+export async function twice<T>(ask: () => Promise<T>, on: () => boolean): Promise<T> {
+  for (let n = 0; ; n++)
+    try {
+      return await ask()
+    } catch (e: any) {
+      const passes = PASSES.test(e.code) || /deadlock/i.test(e.message)
+      // Within a transaction that has failed there comes no answer either.
+      if (!on() || e.code === '25P02' || n >= (passes ? 4 : 1)) throw e
+      if (passes) await new Promise((ok) => setTimeout(ok, 50 * 3 ** n))
+    }
+}
+/** That it could not be read is not the same as there being none. */
+export function lacks(tables: TableInfo[], what: Unread[]): void {
+  for (const t of tables) if (t.kind === 'table') t.unknown = [...new Set([...(t.unknown ?? []), ...what])]
+}
+/** Reads a part of the structure of all tables. */
+export async function part(c: Connection, set: TableSet, what: Unread[], read: () => Promise<void>): Promise<void> {
+  try {
+    await twice(read, () => c.open)
+  } catch (e: any) {
+    // Without a line there is no answer.
+    if (!c.open || e.code === '25P02') throw e
+    lacks(set.all(), what)
   }
 }
 
@@ -188,6 +301,14 @@ export function exactNumber(s: string): Cell {
 export const list = <T>(v: unknown): T[] => (typeof v === 'string' ? (JSON.parse(v) as T[]) : Array.isArray(v) ? (v as T[]) : [])
 
 /** Groups flat catalog rows into tables, in first-seen order. */
+/** SQL Server takes no MERGE without a semicolon at its end, which was cut off with the others. */
+export const mergeEnds = (sql: string): string => (/\bmerge\b/i.test(sql) ? `${sql}\n;` : sql)
+/** Adds a column to the primary key. */
+export function keyed(t: TableInfo, column: string, down: boolean, name?: string): void {
+  const key = (t.primaryKey ??= { ...(name ? { name } : {}), columns: [] })
+  key.columns.push(column)
+  if (down) (key.desc ??= []).push(column)
+}
 export class TableSet {
   private readonly map = new Map<string, TableInfo>()
   constructor(private readonly schema?: string) {}

@@ -416,3 +416,44 @@ test('a kept password goes to the server it was entered for, and to no other one
     await h.service.stop()
   }
 })
+
+test('a connection closed to agents stays closed, whatever becomes of writing it down', async () => {
+  const h = await connect(pg),
+    on = (ids: string[], on: boolean) => h.m['agents.set']({ ids, on }),
+    kept = async () => {
+      const next = new Service(h.host)
+      await next.start()
+      try {
+        return (await next.methods['agents.get']()).on
+      } finally {
+        await next.stop()
+      }
+    },
+    { storage } = h.host,
+    { set } = storage
+  try {
+    for (const id of ['a', 'b']) await h.m['ds.save']({ source: { id, name: id, ...pg } })
+    await on(['a', 'b'], true)
+    assert.deepEqual(await kept(), ['a', 'b'])
+    storage.set = async (k, v) => (k === 'agents' ? Promise.reject(new Error('no room')) : set(k, v))
+    await assert.rejects(on(['a'], false), /no room/)
+    assert.deepEqual((await h.m['agents.get']()).on, ['b'])
+    storage.set = set
+    await on(['a'], false)
+    assert.deepEqual(await kept(), ['b'])
+    // The older of two is the slower one.
+    await on(['a'], true)
+    let slow = 50
+    storage.set = async (k, v) => {
+      const l = structuredClone(v)
+      await new Promise((ok) => setTimeout(ok, (slow -= 40)))
+      return set(k, l)
+    }
+    await Promise.all([on(['a'], false), on(['b'], false)])
+    storage.set = set
+    assert.deepEqual(await kept(), [])
+  } finally {
+    storage.set = set
+    await h.service.stop()
+  }
+})

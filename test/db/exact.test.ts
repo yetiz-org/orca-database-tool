@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { after, test } from 'node:test'
 import { Double, Long, MongoClient, ObjectId } from 'mongodb'
+import { alterTable } from '../../src/shared/sqlgen.ts'
 import type { DataSource, ExportFormat, ObjRef } from '../../src/shared/types.ts'
 import { PW, at, connect, ok } from './env.ts'
 
@@ -370,3 +371,75 @@ test('one session for everything, or one for each console', async () => {
     await h.service.stop()
   }
 })
+for (const src of [
+  { kind: 'postgres', user: 'postgres', ...at('postgres', 5432) },
+  { kind: 'cockroachdb', user: 'root', database: 'defaultdb', ...at('cockroach', 26257) },
+  { kind: 'mysql', user: 'root', database: 'mysql', ...at('mysql', 3306) },
+  { kind: 'sqlserver', user: 'sa', database: 'tempdb', ssl: { mode: 'require' }, ...at('mssql', 1433) },
+  { kind: 'oracle', user: 'system', database: 'FREEPDB1', ...at('oracle', 1521) }
+] as const)
+  test(`${src.kind}: a value that is too long for its column is refused, and not cut`, async () => {
+    const h = await connect(src as Partial<DataSource> & { kind: DataSource['kind'] }),
+      name = src.kind === 'oracle' ? 'ZZ_LONG' : 'zz_long',
+      up = (s: string) => (src.kind === 'oracle' ? s.toUpperCase() : s),
+      schema = { postgres: 'public', cockroachdb: 'public', mysql: 'mysql', sqlserver: 'dbo', oracle: 'SYSTEM' }[src.kind],
+      ref: ObjRef = { schema, name, kind: 'table' },
+      drop = () => h.run(`drop table ${name}`, { keepGoing: true }),
+      bits: Record<string, string> = /^(postgres|cockroachdb)$/.test(src.kind) ? { b: 'bit(3)', o: 'bit(1)' } : {},
+      types: Record<string, string> = { v: 'varchar(5)', c: 'char(3)', ...bits }
+    try {
+      await drop()
+      ok(
+        await h.run(
+          `create table ${name}(id int primary key, ${Object.entries(types)
+            .map(([n, t]) => `${n} ${t}`)
+            .join(', ')})`
+        )
+      )
+      const save = (change: object) => h.m['data.changes']({ ds: h.ds, ref, changes: [change as never] })
+      await save({
+        type: 'insert',
+        values: { [up('id')]: 1, [up('v')]: '12345', [up('c')]: 'ab', ...(types['b'] ? { b: '101', o: '1' } : {}) }
+      })
+      for (const [n, v] of [
+        ['v', '123456'],
+        ['c', 'abcd'],
+        ...(types['b']
+          ? [
+              ['b', '10111'],
+              ['o', '10']
+            ]
+          : [])
+      ] as [string, string][]) {
+        await assert.rejects(save({ type: 'insert', values: { [up('id')]: 2, [up(n)]: v } }), /Nothing was saved/, `${n}, inserted`)
+        await assert.rejects(save({ type: 'update', key: { [up('id')]: 1 }, values: { [up(n)]: v } }), /Nothing was saved/, `${n}, updated`)
+      }
+      const l = await h.rows(`select v, c from ${name}`)
+      assert.deepEqual(
+        l.map((r) => r.map((x) => String(x).trim())),
+        [['12345', 'ab']]
+      )
+      // One bit is a digit, which nobody can choose as yes or no.
+      if (types['o']) {
+        const r = (await h.run(`select o from ${name}`)).statements[0]!.result!
+        assert.deepEqual([r.columns[0]!.kind, (await h.m['result.page']({ id: r.id, offset: 0, limit: 5 })).rows], ['text', [['1']]])
+        for (const o of ['0', null]) {
+          await save({ type: 'update', key: { id: 1 }, values: { o } })
+          assert.deepEqual(await h.rows(`select o from ${name}`), [[o]])
+        }
+      }
+      // Nor when the column gets shorter than what is in it.
+      if (src.kind === 'postgres') {
+        const t = (await h.m['tree.table']({ ds: h.ds, ref }))!,
+          to = (type: string) => ({ ...t, columns: t.columns.map((x) => ({ ...x, was: x.name, ...(x.name === 'v' ? { type } : {}) })) })
+        for (const type of ['character varying(2)', 'varchar( 2 )', 'varchar (2)']) {
+          const s = await h.run(alterTable('postgres', t, to(type)).join(';\n'))
+          assert.match(s.statements[0]!.error!, /too long/, type)
+        }
+        assert.deepEqual(await h.rows(`select v from ${name}`), [['12345']])
+      }
+    } finally {
+      await drop().catch(() => {})
+      await h.service.stop()
+    }
+  })

@@ -13,11 +13,15 @@ import {
   TableSet,
   exactNumber,
   hex,
+  insist,
+  lacks,
+  keyed,
   planFromJson,
   planFromText,
   query,
-  tryQuery,
-  unhex
+  part,
+  unhex, ready,
+  partly
 } from './base.ts'
 
 const T = (mysql as any).Types as Record<string, number>
@@ -85,11 +89,13 @@ function convert(v: Buffer | null, c: Column): Cell {
   return c.kind === 'number' ? (c.type === 'float' || c.type === 'double' ? Number(s) : exactNumber(s)) : s
 }
 
+/** Generated SQL escapes backslashes, so they have to be escapes, whichever way it goes. */
+export const ESCAPES = "SET SESSION sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', '')"
 class MyConnection implements Connection {
   version = ''
   open = true
   private limit = 0
-  /** Ends the running query when the connection goes: the driver then reports to nobody. */
+  /** Ends what runs when the connection goes: the library then reports to nobody. */
   private lost: (() => void) | undefined
   private constructor(
     readonly conn: any,
@@ -126,23 +132,54 @@ class MyConnection implements Connection {
       c.lost?.()
     })
     await new Promise<void>((ok, fail) => conn.connect((e) => (e ? fail(e) : ok())))
-    // Generated SQL escapes backslashes, so they have to be escapes.
-    await c.plain("SET SESSION sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', '')")
-    if (cfg.source.readOnly) await c.plain('SET SESSION TRANSACTION READ ONLY')
-    c.version = String(Object.values((await query(c, 'SELECT VERSION() AS v'))[0]!)[0])
-    return c
+    return ready(c, async () => {
+      await c.plain(ESCAPES)
+      if (cfg.source.readOnly) await c.plain('SET SESSION TRANSACTION READ ONLY')
+      c.version = String(Object.values((await query(c, 'SELECT VERSION() AS v'))[0]!)[0])
+    })
+  }
+  /** The library also takes what is asked on a closed line, and never answers. */
+  private async ask<T>(f: (ok: (x: T) => void, fail: (e: unknown) => void) => void): Promise<T> {
+    // A stop that is still on its way was meant for the one before.
+    this.spare?.()
+    while (this.killing) await this.killing
+    if (!this.open) return Promise.reject(new DbError(LOST, { code: 'LOST' }))
+    return new Promise<T>((ok, fail) => {
+      this.lost = () => fail(new DbError(LOST, { code: 'LOST' }))
+      f(ok, (e: any) => {
+        // The line broke, which the library says before the line itself does.
+        if (e?.fatal) this.open = false
+        fail(e)
+      })
+    }).finally(() => {
+      this.lost = undefined
+    })
   }
   private plain(sql: string): Promise<void> {
-    return new Promise((ok, fail) => this.conn.query(sql, (e: any) => (e ? fail(e) : ok())))
+    return this.ask((ok, fail) => this.conn.query(sql, (e: any) => (e ? fail(e) : ok())))
   }
   async run(sql: string, sink: Sink, o: RunOptions = {}): Promise<RunInfo> {
+    // The driver would take it and never answer.
+    if (!this.open) throw new DbError(LOST, { code: 'LOST' })
+    this.going = ++this.count
+    return this.go(sql, sink, o).finally(() => {
+      this.going = 0
+      // Where only the line is gone, the server still has it.
+      if (this.open) this.spare?.()
+    })
+  }
+  /** What runs now, and how many did. */
+  private going = 0
+  private count = 0
+  private killing: Promise<void> | undefined
+  private async go(sql: string, sink: Sink, o: RunOptions): Promise<RunInfo> {
     // The server stops by itself, instead of sending rows nobody keeps.
     const limit = o.maxRows && Number.isFinite(o.maxRows) && /^[\s(]*(select|with|table|values)\b/i.test(sql) ? o.maxRows : 0
     if (limit !== this.limit) {
       await this.plain(`SET SESSION SQL_SELECT_LIMIT = ${limit || 'DEFAULT'}`)
       this.limit = limit
     }
-    return new Promise<RunInfo>((ok, fail) => {
+    return this.ask<RunInfo>((ok, fail) => {
       let cols: Column[] = [],
         batch: Cell[][] = [],
         left = o.maxRows ?? Infinity,
@@ -188,7 +225,13 @@ class MyConnection implements Connection {
         if (batch.length >= 500) flush()
       })
       q.on('error', (e: any) => {
-        failed ??= new DbError(e.sqlMessage ?? e.message, { code: e.code, pos: position(sql, e.sqlMessage), theirs: e.sqlMessage })
+        if (e.fatal) this.open = false
+        failed ??= new DbError(e.sqlMessage ?? e.message, {
+          code: e.code,
+          pos: position(sql, e.sqlMessage),
+          theirs: e.sqlMessage,
+          lost: e.code === 'ER_QUERY_INTERRUPTED' && partly(sql)
+        })
       })
       const settle = () => busy.then(() => (failed ? fail(failed) : ok(affected !== undefined && !cols.length ? { affected } : {})), fail)
       q.on('end', () => {
@@ -199,16 +242,52 @@ class MyConnection implements Connection {
         failed ??= new DbError(LOST, { code: 'LOST' })
         fail(failed)
       }
-    }).finally(() => {
-      this.lost = undefined
     })
   }
   async cancel(): Promise<void> {
+    const mine = this.going
+    if (mine) insist(() => this.kill(), () => this.open && this.going === mine)
+    await this.kill()
+  }
+  /** One after the other, so that whoever waits for the last has waited for all. */
+  private kill(): Promise<void> {
+    const mine = this.going,
+      // Not for one that has ended meanwhile.
+      all = (this.killing ?? Promise.resolve()).then(() => (mine && this.going !== mine ? undefined : this.end()))
+    const quiet = all
+      .catch(() => {})
+      .then(() => {
+        if (this.killing === quiet) this.killing = undefined
+      })
+    this.killing = quiet
+    return all
+  }
+  /** Gives up a stop that was not sent yet. */
+  private spare: (() => void) | undefined
+  private async end(): Promise<void> {
     const c = mysql.createConnection(this.config as any)
     c.on('error', () => {})
+    let t: NodeJS.Timeout | undefined
     try {
-      await new Promise<void>((ok, fail) => c.query(`KILL QUERY ${Number(this.conn.threadId)}`, (e: any) => (e ? fail(e) : ok())))
+      await new Promise<void>((ok, fail) => {
+        // What comes next waits for it, and not for ever.
+        t = setTimeout(() => {
+          fail(new DbError('The server does not answer'))
+          c.destroy()
+        }, 5000)
+        this.spare = () => {
+          ok()
+          c.destroy()
+        }
+        c.connect((e) => {
+          if (e) return fail(e)
+          this.spare = undefined
+          c.query(`KILL QUERY ${Number(this.conn.threadId)}`, (e: any) => (e ? fail(e) : ok()))
+        })
+      })
     } finally {
+      this.spare = undefined
+      clearTimeout(t)
       c.end()
     }
   }
@@ -266,7 +345,10 @@ function placed(sql: string, schema: string): string {
     (_, a: string, n: string) => a + at(n)
   )
 }
+/** Releases in which a check is read and forgotten. */
+const NO_CHECKS = /^((MySQL|MariaDB) )?(5\.5\.5-(?=1\d\.))?(?!5\.5\.5-1\d\.)(5\.\d+\.|8\.0\.(\d|1[0-5])\b|10\.[01]\.)/
 export const mysqlDriver: Driver = {
+  denied: /^ER_(DB|TABLE|COLUMN|SPECIFIC_)ACCESS_DENIED_ERROR$/,
   params: 'question',
   connect: (cfg) => MyConnection.connect(cfg),
   async schemas(c) {
@@ -364,7 +446,7 @@ export const mysqlDriver: Driver = {
       : await query(c, stats('expression'), p).catch(() => query(c, stats('NULL'), p))) {
       const t = set.find(r['t'])
       if (!t) continue
-      if (r['name'] === 'PRIMARY') (t.primaryKey ??= { columns: [] }).columns.push(r['col'])
+      if (r['name'] === 'PRIMARY') keyed(t, r['col'], r['dir'] === 'D')
       else {
         const ex = r['ex'] === null ? undefined : `(${plain(String(r['ex']))})`,
           id = `${r['t']}\0${r['name']}`,
@@ -382,10 +464,10 @@ export const mysqlDriver: Driver = {
     for (const r of await query(
       c,
       `SELECT k.table_name AS t, k.constraint_name AS name, k.column_name AS col, k.referenced_table_schema AS rs, k.referenced_table_name AS rt, k.referenced_column_name AS rc, r.delete_rule AS del, r.update_rule AS upd
-      FROM information_schema.key_column_usage k JOIN information_schema.referential_constraints r ON r.constraint_schema = k.constraint_schema AND r.constraint_name = k.constraint_name AND r.table_name = k.table_name
+      FROM information_schema.key_column_usage k LEFT JOIN information_schema.referential_constraints r ON r.constraint_schema = k.constraint_schema AND r.constraint_name = k.constraint_name AND r.table_name = k.table_name
       WHERE k.table_schema = ?${and('k.table_name')} AND k.referenced_table_name IS NOT NULL ORDER BY k.table_name, k.constraint_name, k.ordinal_position`,
       p
-    ))
+    )) {
       set.foreignKey(r['t'], r['name'], {
         column: r['col'],
         refSchema: r['rs'],
@@ -394,16 +476,35 @@ export const mysqlDriver: Driver = {
         onDelete: r['del'],
         onUpdate: r['upd']
       })
-    // MySQL 5.7 has no such table. MariaDB's own checks on JSON columns come back with the column.
-    for (const r of await tryQuery(
-      c,
-      `SELECT t.table_name AS t, k.constraint_name AS name, k.check_clause AS def FROM information_schema.table_constraints t JOIN information_schema.check_constraints k ON k.constraint_schema = t.constraint_schema AND k.constraint_name = t.constraint_name${maria ? " AND k.table_name = t.table_name AND k.level = 'Table'" : ''}
-      WHERE t.table_schema = ?${and('t.table_name')} AND t.constraint_type = 'CHECK' ORDER BY 1, 2`,
-      p
-    )) {
-      const t = set.find(r['t'])
-      if (t) (t.checks ??= []).push({ name: r['name'], expression: maria ? r['def'] : plain(String(r['def'])) })
+      // MariaDB tells who may only read of the key, but not of what it does.
+      if (r['del'] === null) lacks(set.all().filter((t) => t.name === r['t']), ['foreign keys'])
     }
+    // MariaDB's own checks on JSON columns come back with the column.
+    await part(c, set, ['checks'], async () => {
+      const ask = (level: boolean) =>
+        query(
+          c,
+          maria
+            ? // Its table_constraints tells nothing to who may only read, and this one names the table itself.
+              `SELECT k.table_name AS t, k.constraint_name AS name, k.check_clause AS def FROM information_schema.check_constraints k WHERE k.constraint_schema = ?${and('k.table_name')}${level ? " AND k.level = 'Table'" : ''} ORDER BY 1, 2`
+            : `SELECT t.table_name AS t, k.constraint_name AS name, k.check_clause AS def FROM information_schema.table_constraints t JOIN information_schema.check_constraints k ON k.constraint_schema = t.constraint_schema AND k.constraint_name = t.constraint_name
+      WHERE t.table_schema = ?${and('t.table_name')} AND t.constraint_type = 'CHECK' ORDER BY 1, 2`,
+          p
+        )
+      const rows = await ask(true).catch(async (e) => {
+        // Before version 10.5.10 it does not say which belong to a column. Those have its name.
+        if (maria && /^(ER_BAD_FIELD_ERROR|42S22)$/.test(e.code))
+          return (await ask(false)).filter((r) => !set.find(r['t'])?.columns.some((x) => x.name === r['name']))
+        if (!/^(ER_UNKNOWN_TABLE|42S02)$/.test(e.code)) throw e
+        // There are some that nobody is told of.
+        if (!NO_CHECKS.test(c.version)) lacks(set.all(), ['checks'])
+        return []
+      })
+      for (const r of rows) {
+        const t = set.find(r['t'])
+        if (t) (t.checks ??= []).push({ name: r['name'], expression: maria ? r['def'] : plain(String(r['def'])) })
+      }
+    })
     // InnoDB makes an index of the same name for every foreign key; DDL brings it back by itself.
     for (const t of set.all())
       t.indexes = t.indexes.filter((i) => !t.foreignKeys.some((f) => f.name === i.name && f.columns.join() === i.columns.join()))

@@ -1,5 +1,5 @@
 import type { Cell, Column, DbKind, ExportFormat, ObjRef, TableInfo } from './types.ts'
-import { isCql, isHex, literal, prettyId, qualify, quoteId, without } from './dialects.ts'
+import { isCql, isHex, literal, prettyId, qualify, quoteId, without, written } from './dialects.ts'
 import { changeSql } from './sqlgen.ts'
 
 interface FormatOptions {
@@ -250,7 +250,7 @@ export function createFormatter(o: FormatOptions): RowFormatter {
       name = (i: number) => quoteId(s.kind, cols[i]!.name)
     const update = (r: Cell[], v: string[]) =>
       `UPDATE ${qualify(s.kind, s.ref)} SET ${set.map((i) => `${name(i)} = ${v[i]}`).join(', ')} WHERE ${cols.flatMap((c, i) => (key.includes(c.name) ? [r[i] === null ? `${name(i)} IS NULL` : `${name(i)} = ${v[i]}`] : [])).join(' AND ')}`
-    if (s.kind === 'oracle')
+    if (written(s.kind) === 'oracle')
       return { start: () => '', end: () => '', row: (r) => (set.length ? oracleRow(cols, r, (v) => update(r, v)) : '') }
     if (s.kind === 'sqlserver' || s.kind === 'sqlite')
       return { start: () => '', end: () => '', row: (r) => (set.length ? update(r, r.map(value)) + ';\n' : '') }
@@ -284,7 +284,7 @@ export function createFormatter(o: FormatOptions): RowFormatter {
         changeSql(s.kind, s.ref, { type: 'insert', values: Object.fromEntries(r.map((c, i) => [cols[i]!.name, c])) }, types, 'inline').sql +
         ';\n'
     }
-  if (s.kind === 'oracle')
+  if (written(s.kind) === 'oracle')
     return {
       start: () => '',
       end: () => '',
@@ -723,13 +723,17 @@ export function typeFor(kind: DbKind, cls: ReturnType<typeof guessTypes>[number]
       json: 'VARCHAR(4000)'
     }
   }
-  const family = /^(postgres|cockroachdb|redshift|greenplum)$/.test(kind)
-    ? 'pg'
-    : kind === 'mysql' || kind === 'mariadb'
-      ? 'my'
-      : isCql(kind)
-        ? 'cassandra'
-        : kind
+  kind = written(kind)
+  const family =
+    kind === 'jdbcticks'
+      ? 'jdbc'
+      : /^(postgres|cockroachdb|redshift|greenplum)$/.test(kind)
+        ? 'pg'
+        : kind === 'mysql' || kind === 'mariadb'
+          ? 'my'
+          : isCql(kind)
+            ? 'cassandra'
+            : kind
   if (cls === 'timestamptz') {
     const zoned: Record<string, string> = { pg: 'timestamptz', sqlserver: 'datetimeoffset', oracle: 'TIMESTAMP(9) WITH TIME ZONE' }
     return zoned[family] ?? m[family]?.['timestamp'] ?? 'text'

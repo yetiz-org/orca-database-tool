@@ -10,6 +10,8 @@ What was tested with each database, and what is special about it.
 |---|---|
 | PostgreSQL 17, MySQL 8.4, MariaDB 10.11, SQL Server 2022, Oracle 23, SQLite, CockroachDB 24.3 | Everything: structure, table editing, transactions, cancel, import and export, compare structure, read-only |
 | ClickHouse 24.8, H2 (JDBC; needs JDK 11 or later, a JRE is not enough) | Most features, except what the database itself lacks |
+| MySQL and MariaDB through their own JDBC drivers (custom JDBC) | As with the built-in driver |
+| SQL Server, Oracle and PostgreSQL through their own JDBC drivers (custom JDBC) | Console with blocks and batches, SQL files, transactions, stop, filters, table editing, structure changes, copies, SQL dump of tables. Of the structure you see what the driver tells: no checks, triggers or source of views. The built-in driver knows more |
 | Apache Cassandra 3.11, 4.1, 5.0 | Most features: structure (with user-defined types, views and functions), editing of all types, import and export, SQL dump, roles and permissions, read-only. No full-text search or data comparison |
 | Amazon Keyspaces (for Apache Cassandra) | As above, except what the service lacks. **Not tested on real AWS tables** |
 | MongoDB 7 | Console, table editing, import and export, search, read-only |
@@ -28,13 +30,27 @@ The plugin was also used in the **Orca desktop app 1.4.319 for Linux**: sidebar,
 - ClickHouse tables only accept new rows, as do tables without a primary key or a non-null unique index (SQLite uses the rowid).
 - MongoDB, Cassandra, Keyspaces, ClickHouse, DynamoDB and Couchbase are used without transactions: if a batch fails partway, the earlier changes stay, and the message says so.
 
+## When the line breaks
+
+- If the answer to a save is lost, nobody knows whether it was done. The message then asks you to check the data before you do it again; only what the database itself refused is called not saved.
+- While something is being saved for longer than a moment, a notice shows **Stop**. If the server does not react to it, or a commit is on its way, **Disconnect** ends the connection.
+- A server that can no longer be reached is noticed after about 20 to 60 seconds. One that is there and stays silent may only be busy, so you decide how long to wait. With JDBC the Java driver has the line: if the network was gone before the first 20 seconds of a request were over, only stopping ends it.
+
 ## SQL Server, Oracle and SQLite
 
 - SQLite and Cassandra cannot change a column's type in place. In the SQL Server console, decimals with more than 15 significant digits lose precision; the table view and exports are exact.
 - Oracle time zones stored as region names are shown in UTC: the instant is the same, but the region name is lost.
-- SQLite runs in its own process, and stopping a query ends that process: the file is released at once, and unfinished writes and manual transactions are rolled back. If Orca's runtime does not allow another process, a thread is used instead. A stopped statement then finishes in the background before the file is released (writes may get `database is locked` meanwhile), and a query that never ends needs a restart of the plugin.
+- SQL Server does not tell whether a statement that was stopped had just finished. You are therefore asked to check the data after stopping one that writes; in an open transaction you can also roll back. After stopping a procedure or a block that may commit on its way you are asked on every database, and there a rollback need not take everything back.
+- SQLite runs in its own process, and stopping a query ends that process: the file is released at once, and unfinished writes and manual transactions are rolled back. A write that was just done at that moment stays, so check the data. If Orca's runtime does not allow another process, a thread is used instead. A stopped statement then finishes in the background before the file is released (writes may get `database is locked` meanwhile), and a query that never ends needs a restart of the plugin.
+
+## MariaDB, and PostgreSQL over JDBC
+
+- MariaDB: a check that is written on a column itself (`b int check (b > 5)`) is not listed in the structure, nor compared, nor copied to another table. The definition of the table, as the server gives it, has it. Before 10.5.10 this also holds for a check of the table that has the name of a column.
+- PostgreSQL over JDBC: the driver does not tell which tables are partitions of others, or inherit from them (`INHERITS`). When such tables are exported together, as with the rows of a whole schema, their rows can be in the file more than once. Use the built-in driver for those.
 
 ## ClickHouse
+
+An account that may not read `system.data_skipping_indices` sees tables without their skipping indexes. When [structures are compared](moving-data.md#compare-structure), their indexes are then left out on both sides, and the window says so.
 
 If a ClickHouse statement sets `http_write_exception_in_output_format=1` itself, an error during execution ends up in the result instead of being reported.
 

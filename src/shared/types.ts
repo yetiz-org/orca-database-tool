@@ -18,6 +18,14 @@ export type DbKind =
   | 'dynamodb'
   | 'couchbase'
   | 'jdbc'
+  /** One of those over JDBC that write names in backticks, like Hive and BigQuery. Never chosen nor stored: see `spoken`. */
+  | 'jdbcticks'
+  /** SQL Server and Sybase over JDBC: T-SQL, which needs nothing between two statements. */
+  | 'jdbcms'
+  /** PostgreSQL and those made from it, over JDBC: bodies in $$ … $$. */
+  | 'jdbcpg'
+  /** Oracle over JDBC: blocks of PL/SQL, which have semicolons of their own. */
+  | 'jdbcora'
 
 /** Stands in the saved options for a value kept with the passwords. */
 export const MASK = '••••••'
@@ -69,6 +77,8 @@ export interface DataSource {
   options?: Record<string, string>
   /** Amazon Keyspaces: an access key (the default), a user name and password made for this service alone, or whatever the AWS settings of this computer say. */
   aws?: { auth: 'key' | 'password' | 'profile'; profile?: string }
+  /** It speaks as its kind, but is reached over JDBC. Never stored. */
+  over?: 'jdbc'
   jdbc?: { preset?: string; url: string; driverClass?: string; jars?: string; java?: string }
   session?: {
     /** One connection for all consoles, tables and the explorer; without it each console has its own. */
@@ -186,20 +196,25 @@ export interface CheckInfo {
   name: string
   expression: string
 }
+/** `direction`: which columns of the primary key run downwards. */
+export type Unread = 'indexes' | 'primary key' | 'direction' | 'foreign keys' | 'checks' | 'partitions'
 export interface TableInfo {
   schema?: string
   name: string
   kind: 'table' | 'view' | 'matview' | 'collection'
   comment?: string
   columns: ColumnInfo[]
-  primaryKey?: { name?: string; columns: string[] }
+  primaryKey?: { name?: string; columns: string[]; /** Those that run downwards. */ desc?: string[] }
   indexes: IndexInfo[]
+  /** What could not be read, so that nobody knows how it is. */ unknown?: Unread[]
+  /** Only as its JDBC driver has no word for that. */ spare?: boolean
   foreignKeys: ForeignKeyInfo[]
   checks?: CheckInfo[]
   /** ClickHouse engine clause, Cassandra table options … appended to CREATE TABLE. */
   suffix?: string
   /** A PostgreSQL partition: made from its parent, which brings all but its `own` indexes and constraints. */
   childOf?: { schema: string; name: string; bound: string; own: string[] }
+  /** Its rows are in the partitions. */ parted?: boolean
   /** Lives somewhere else, as a foreign table does. */
   external?: boolean
   /** Cassandra: how many primary key columns form the partition key. */

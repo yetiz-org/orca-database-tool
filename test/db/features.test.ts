@@ -4,7 +4,7 @@ import { type Account, createAccount, dropAccount, grant, recompile, setPassword
 import { qualify } from '../../src/shared/dialects.ts'
 import { parseGeo } from '../../src/shared/geo.ts'
 import type { DataSource, DbKind, ObjRef } from '../../src/shared/types.ts'
-import { PW, at, connect, ok } from './env.ts'
+import { PW, at, connect, ok, each } from './env.ts'
 
 type Src = Partial<DataSource> & { kind: DbKind }
 const S: Record<string, [Src, string?]> = {
@@ -19,9 +19,7 @@ const S: Record<string, [Src, string?]> = {
 }
 type H = Awaited<ReturnType<typeof connect>>
 const open = (k: string) => connect(S[k]![0], S[k]![1]),
-  all = async (h: H, sql: string[]) => {
-    for (const x of sql) ok(await h.run(x))
-  },
+  all = each,
   up = (k: string, s: string) => (k === 'oracle' ? s.toUpperCase() : s)
 const SCHEMA: Record<string, string> = {
   postgres: 'public',

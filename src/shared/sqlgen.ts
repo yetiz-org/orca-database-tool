@@ -1,5 +1,19 @@
 import type { Cell, CheckInfo, ColumnInfo, DbKind, ForeignKeyInfo, IndexInfo, ObjRef, RowChange, TableInfo, ValueKind } from './types.ts'
-import { baseType, DIALECTS, isCql, isMy, isPg, kindOfType, literal, paginate, qualify, quoteId, prettyRef } from './dialects.ts'
+import {
+  baseType,
+  DIALECTS,
+  isCql,
+  isJdbc,
+  isMy,
+  isPg,
+  kindOfType,
+  literal,
+  paginate,
+  qualify,
+  quoteId,
+  prettyRef,
+  written
+} from './dialects.ts'
 
 export interface Bound {
   sql: string
@@ -20,7 +34,7 @@ class Writer {
     return this
   }
   value(value: Cell, type?: string): this {
-    const kind = type ? kindOfType(type) : undefined
+    const kind = type ? kindOfType(type, this.kind) : undefined
     if (this.style === 'inline' || value === null) return this.add(literal(this.kind, value, type, kind))
     this.params.push({ value, ...(type ? { type } : {}), ...(kind ? { kind } : {}) })
     const n = this.params.length
@@ -36,6 +50,7 @@ export function changeSql(
   style: ParamStyle,
   /** Identity columns of PostgreSQL, whose numbers it may insist on giving itself. */ identity: string[] = []
 ): Bound {
+  kind = written(kind)
   const w = new Writer(kind, style)
   const q = (s: string) => quoteId(kind, s)
   const table = qualify(kind, ref)
@@ -93,8 +108,20 @@ const done = (w: Writer): Bound => ({ sql: w.sql, params: w.params })
 const keyName = (kind: DbKind, n: string) =>
   (kind === 'sqlite' && n === 'rowid') || (kind === 'oracle' && n === 'ROWID') ? n : quoteId(kind, n)
 
+/** A type of PostgreSQL without its length: a cast to one that has a length cuts what is too long without a word, where saving it is refused. */
+function unsized(kind: DbKind, type: string): string {
+  // What is in quotes is a name.
+  const bare = type.replace(/("(?:[^"]|"")*")|\s*\([^()]*\)/g, (_, name?: string) => name ?? '').trim(),
+    [, word, rest] = /^(?:pg_catalog\s*\.\s*)?([a-z][a-z ]*?)\s*(\[.*)?$/i.exec(bare.replace(/\s+/g, ' ')) ?? [],
+    w = word?.toLowerCase() ?? ''
+  // Without one, Redshift takes 256.
+  if (kind === 'redshift' && /^((national )?(char|character)( varying)?|n?varchar|nchar|bpchar)$/.test(w)) return 'varchar(65535)'
+  // By themselves these are one long.
+  if (/^((national )?char(acter)?|nchar)$/.test(w)) return `bpchar${rest ?? ''}`
+  return w === 'bit' ? `varbit${rest ?? ''}` : bare
+}
 function castValue(w: Writer, kind: DbKind, v: Cell, type?: string): void {
-  const vk = type ? kindOfType(type) : undefined
+  const vk = type ? kindOfType(type, kind) : undefined
   if (kind === 'sqlserver' && vk === 'binary' && w.style !== 'inline' && v !== null) {
     w.add('CONVERT(varbinary(max), ').value(v, type).add(', 1)')
     return
@@ -108,7 +135,7 @@ function castValue(w: Writer, kind: DbKind, v: Cell, type?: string): void {
   }
   // Bound as text, so name the column type where the database will not infer it.
   if (isPg(kind) && type && v !== null && w.style !== 'inline') {
-    w.value(v, type).add(`::${type}`)
+    w.value(v, type).add(`::${unsized(kind, type)}`)
     return
   }
   w.value(v, type)
@@ -194,12 +221,16 @@ function columnDdl(kind: DbKind, c: ColumnInfo): string {
 /** What happens to referring rows; doing nothing has several names. */
 export const action = (v?: string): string => (!v || /^(NO ACTION|RESTRICT)$/i.test(v) ? '' : v.toUpperCase())
 const cols = (kind: DbKind, names: string[]) => names.map((n) => quoteId(kind, n)).join(', ')
+/** Elsewhere a key has no direction, or its index tells. */
+const keyCols = (kind: DbKind, { columns, desc }: NonNullable<TableInfo['primaryKey']>) =>
+  columns.map((n) => quoteId(kind, n) + (desc?.includes(n) && (kind === 'sqlserver' || isMy(kind)) ? ' DESC' : '')).join(', ')
 
 function fkDdl(kind: DbKind, f: ForeignKeyInfo): string {
   const on = (w: string, v?: string) => (action(v) && !(kind === 'oracle' && w === 'UPDATE') ? ` ON ${w} ${action(v)}` : '')
   return `${f.name ? `CONSTRAINT ${quoteId(kind, f.name)} ` : ''}FOREIGN KEY (${cols(kind, f.columns)}) REFERENCES ${qualify(kind, { ...(f.refSchema && kind !== 'sqlite' ? { schema: f.refSchema } : {}), name: f.refTable })} (${cols(kind, f.refColumns)})${on('DELETE', f.onDelete)}${on('UPDATE', f.onUpdate)}`
 }
 export function indexDdl(kind: DbKind, t: { schema?: string; name: string }, i: IndexInfo): string {
+  kind = written(kind)
   if (kind === 'keyspaces') throw new Error('Amazon Keyspaces has no secondary indexes')
   if (i.def) return i.def
   // SQLite puts the schema on the index, not the table.
@@ -237,6 +268,7 @@ function commentDdl(kind: DbKind, t: TableInfo): string[] {
 
 /** CREATE TABLE and everything that belongs to it. Foreign keys can be left for later, for cyclic schemas. */
 export function createTable(kind: DbKind, t: TableInfo, o: { foreignKeys?: boolean } = {}): string[] {
+  kind = written(kind)
   const q = (s: string) => quoteId(kind, s)
   if (t.childOf) {
     const { bound, own, ...parent } = t.childOf,
@@ -259,7 +291,7 @@ export function createTable(kind: DbKind, t: TableInfo, o: { foreignKeys?: boole
   if (inlinePk) lines[t.columns.findIndex((c) => c.name === pk[0])] = `  ${q(pk[0]!)} INTEGER PRIMARY KEY AUTOINCREMENT`
   else if (pk.length && kind !== 'clickhouse')
     lines.push(
-      `  ${t.primaryKey!.name && !isMy(kind) && kind !== 'sqlite' && !isCql(kind) ? `CONSTRAINT ${q(t.primaryKey!.name)} ` : ''}PRIMARY KEY ${kind === 'sqlserver' && t.indexes.some((i) => /^CLUSTERED/.test(i.type ?? '')) ? 'NONCLUSTERED ' : ''}(${(t.partition ?? 1) > 1 ? [`(${cols(kind, pk.slice(0, t.partition))})`, ...pk.slice(t.partition).map(q)].join(', ') : cols(kind, pk)})`
+      `  ${t.primaryKey!.name && !isMy(kind) && kind !== 'sqlite' && !isCql(kind) ? `CONSTRAINT ${q(t.primaryKey!.name)} ` : ''}PRIMARY KEY ${kind === 'sqlserver' && t.indexes.some((i) => /^CLUSTERED/.test(i.type ?? '')) ? 'NONCLUSTERED ' : ''}(${(t.partition ?? 1) > 1 ? [`(${cols(kind, pk.slice(0, t.partition))})`, ...pk.slice(t.partition).map(q)].join(', ') : keyCols(kind, t.primaryKey!)})`
     )
   for (const i of t.indexes) if (i.constraint && !i.def) lines.push(`  ${uniqueDdl(kind, i)}`)
   for (const c of t.checks ?? []) lines.push(`  ${c.name ? `CONSTRAINT ${q(c.name)} ` : ''}CHECK (${c.expression})`)
@@ -283,7 +315,7 @@ export const addForeignKeys = (kind: DbKind, t: TableInfo): string[] =>
     ? []
     : t.foreignKeys
         .filter((f) => !t.childOf || t.childOf.own.includes(f.name))
-        .map((f) => `ALTER TABLE ${qualify(kind, t)} ADD ${fkDdl(kind, f)}`)
+        .map((f) => `ALTER TABLE ${qualify(kind, t)} ADD ${fkDdl(written(kind), f)}`)
 
 /** A table edited in the UI: `was` names the column each new column came from. */
 export interface TableEdit extends TableInfo {
@@ -295,6 +327,7 @@ const normDefault = (d?: string | null) => (d ?? '').trim()
 
 /** Statements that turn `from` into `to`. Throws when the database has no way to make a change in place. */
 export function alterTable(kind: DbKind, from: TableInfo, to: TableEdit): string[] {
+  kind = written(kind)
   const out: string[] = []
   const q = (s: string) => quoteId(kind, s)
   let at = qualify(kind, from)
@@ -343,7 +376,7 @@ export function alterTable(kind: DbKind, from: TableInfo, to: TableEdit): string
   }
   const oldPk = from.primaryKey?.columns.map(now) ?? [],
     newPk = to.primaryKey?.columns ?? []
-  const pkChanged = !same(oldPk, newPk)
+  const pkChanged = !same([oldPk, (from.primaryKey?.desc ?? []).map(now)], [newPk, to.primaryKey?.desc ?? []])
   if (pkChanged && (kind === 'sqlite' || kind === 'clickhouse' || isCql(kind)))
     throw new Error(`${DIALECTS[kind].label} cannot change a primary key in place`)
   if (pkChanged && oldPk.length)
@@ -386,7 +419,9 @@ export function alterTable(kind: DbKind, from: TableInfo, to: TableEdit): string
     }
   }
   if (pkChanged && newPk.length)
-    alter(`ADD ${to.primaryKey?.name && !isMy(kind) ? `CONSTRAINT ${q(to.primaryKey.name)} ` : ''}PRIMARY KEY (${cols(kind, newPk)})`)
+    alter(
+      `ADD ${to.primaryKey?.name && !isMy(kind) ? `CONSTRAINT ${q(to.primaryKey.name)} ` : ''}PRIMARY KEY (${keyCols(kind, to.primaryKey!)})`
+    )
   if ((to.comment ?? '') !== (from.comment ?? '')) {
     if (isPg(kind) || kind === 'oracle')
       out.push(`COMMENT ON TABLE ${at} IS ${literal(kind, to.comment || (kind === 'oracle' ? '' : null))}`)
@@ -456,7 +491,7 @@ function alterColumn(
     throw new Error(`${DIALECTS[kind].label} cannot change a column's type, default or NOT NULL in place`)
   if (ch.type)
     out.push(
-      `${a}ALTER COLUMN ${q} ${kind === 'jdbc' ? 'SET DATA TYPE' : 'TYPE'} ${c.type}${isPg(kind) && kind !== 'cockroachdb' && kind !== 'redshift' ? ` USING ${q}::${c.type}` : ''}`
+      `${a}ALTER COLUMN ${q} ${isJdbc(kind) ? 'SET DATA TYPE' : 'TYPE'} ${c.type}${isPg(kind) && kind !== 'cockroachdb' && kind !== 'redshift' ? ` USING ${q}::${unsized(kind, c.type)}` : ''}`
     )
   if (ch.def) out.push(`${a}ALTER COLUMN ${q} ${def ? `SET DEFAULT ${def}` : 'DROP DEFAULT'}`)
   if (ch.nullable) out.push(`${a}ALTER COLUMN ${q} ${c.nullable ? 'DROP' : 'SET'} NOT NULL`)
@@ -501,16 +536,17 @@ export type Part = (typeof PARTS)[number]
 export function copyParts(a: DbKind, b: DbKind): Part[] {
   if (!DIALECTS[a].foreignKeys || !DIALECTS[b].foreignKeys) return []
   const alike = a === b || (isPg(a) && isPg(b)) || (isMy(a) && isMy(b))
-  return PARTS.filter((p) => (p === 'indexes' || p === 'foreignKeys' ? true : p === 'checks' ? alike : a === b && a !== 'jdbc'))
+  return PARTS.filter((p) => (p === 'indexes' || p === 'foreignKeys' ? true : p === 'checks' ? alike : a === b && !isJdbc(a)))
 }
 /** Undefined where that takes more than a name. */
 export const createSchema = (kind: DbKind, name: string): string | undefined =>
   isMy(kind) || kind === 'clickhouse'
     ? `CREATE DATABASE ${quoteId(kind, name)}`
-    : isPg(kind) || kind === 'sqlserver'
+    : isPg(written(kind)) || written(kind) === 'sqlserver'
       ? `CREATE SCHEMA ${quoteId(kind, name)}`
       : undefined
 export function dropObject(kind: DbKind, ref: ObjRef, cascade = false): string {
+  kind = written(kind)
   if (kind === 'mongodb') return `${mongoColl(ref.name)}.drop()`
   if (kind === 'redis') return `DEL ${JSON.stringify(ref.name)}`
   const word = WORD[ref.kind]
@@ -539,6 +575,7 @@ export const refreshView = (kind: DbKind, ref: ObjRef): string =>
     ? `BEGIN DBMS_MVIEW.REFRESH(${literal(kind, qualify(kind, ref))}); END;`
     : `REFRESH MATERIALIZED VIEW ${prettyRef(kind, ref)}`
 export function renameObject(kind: DbKind, ref: ObjRef, name: string): string {
+  kind = written(kind)
   if (kind === 'mongodb') return `${mongoColl(ref.name)}.renameCollection(${JSON.stringify(name)})`
   if (kind === 'sqlserver') return `EXEC sp_rename ${literal(kind, qualify(kind, ref))}, ${literal(kind, name)}`
   if (kind === 'clickhouse')

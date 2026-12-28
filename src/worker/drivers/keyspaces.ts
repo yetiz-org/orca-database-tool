@@ -141,6 +141,7 @@ function custom(m: unknown): string {
 
 export const keyspaces: Driver = {
   params: 'inline',
+  denied: /^8448$/,
   async connect(cfg: ConnectConfig) {
     if (!cfg.tls) throw new DbError('Amazon Keyspaces only accepts encrypted connections; choose one under SSL / SSH')
     const how = cfg.source.aws?.auth ?? 'key',

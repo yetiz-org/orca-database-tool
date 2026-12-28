@@ -5,6 +5,7 @@ import { format as formatSql } from 'sql-formatter'
 import { DIALECTS, isPg } from '../shared/dialects.ts'
 import { classify, codeOnly, familyOf, findParams, splitStatements, stripLeading } from '../shared/split.ts'
 import { aliasOf, plainSelect } from '../shared/lint.ts'
+import { baseId } from '../shared/places.ts'
 import type { Cell, DataSource, EditableResult, JobState, PlanNode, ResultSet, StatementResult, TableInfo } from '../shared/types.ts'
 import { ApiError, call, copyText, follow, host } from './api.ts'
 import { type EditorHandle, SqlEditor } from './editor.tsx'
@@ -12,12 +13,12 @@ import { FindBox, Grid, type GridHandle, type Hits, type Range, summarize } from
 import { nRows, num, t, tag } from './i18n.ts'
 import { Btn, Dlg, Elapsed, Icon, Spin, byName, confirmBox, drag, mac, mod, openDialog, openMenu, promptBox } from './kit.tsx'
 import {
-  type Tab,
   connected,
   dirty,
   failed,
   headerSource,
   keep,
+  mode,
   narrow,
   openDdl,
   outside,
@@ -25,12 +26,14 @@ import {
   readOnlyDoc,
   resolveDs,
   saveSql,
+  saving,
   setDirty,
   sources,
   sqlFile,
+  stopJob,
+  type Tab,
   toast,
-  useCell,
-  mode
+  useCell
 } from './store.ts'
 import { chartDialog } from './chart.tsx'
 import { FormatPick } from './formats.tsx'
@@ -89,18 +92,87 @@ const MOVES =
 type Model = { ns: Record<string, SQLNamespace>; tables: TableInfo[] }
 const models = new Map<string, { at: number; m: Model }>()
 
-/** Tables and columns of a schema, read once in a while. */
-async function modelOf(ds: DataSource, catalog: string | undefined, schema: string | undefined): Promise<Model> {
+/** Tables and columns of a schema: at once as they were read last, and then as they are, where that was long ago. `ready`: whether the database may be asked; `missing`: it does not list the schema, so what was read before says nothing. */
+async function modelOf(
+  ds: DataSource,
+  catalog: string | undefined,
+  schema: string | undefined,
+  show: (m: Model | undefined) => void,
+  ready = true,
+  missing = false,
+  /** Whether it is still wanted. */ live: () => boolean = () => true,
+  /** Told why it could not be read. */ failed?: (e: Error) => void
+): Promise<void> {
   const id = JSON.stringify([ds.id, catalog, schema]),
-    have = models.get(id)
-  if (have && Date.now() - have.at < 5 * 60_000) return have.m
-  const tables = await call('tree.model', { ds: ds.id, ...(catalog ? { catalog } : {}), schema: schema ?? '' }),
-    m: Model = {
+    have = models.get(id),
+    at = { ds: ds.id, ...(catalog ? { catalog } : {}), schema: schema ?? '' },
+    made = (tables: TableInfo[]): Model => ({
       tables,
       ns: Object.fromEntries(tables.map((x) => [x.name, x.columns.map((c) => ({ label: c.name, type: 'property', detail: c.type }))]))
+    }),
+    look = () => call('tree.kept', { ...at, ...(have ? { have: have.at } : {}) }).catch(() => null),
+    kept = missing ? null : await look(),
+    m = kept && (kept.tables ? made(kept.tables) : have?.m)
+  if (!live()) return
+  if (kept && m) {
+    models.set(id, { at: kept.at, m })
+    show(m)
+  } else {
+    models.delete(id)
+    show(undefined)
+  }
+  if (ready && (!kept || kept.old))
+    try {
+      const l = await call('tree.model', at)
+      if (live()) show(made(l))
+    } catch (e: any) {
+      // Whoever disconnects knows.
+      if (live() && e.code !== 'CLOSED') failed?.(e)
+      // It was refused, and is forgotten then. Without a connection what was there stays.
+      if (kept && live() && !(await look()) && live()) {
+        models.delete(id)
+        show(undefined)
+      }
     }
-  models.set(id, { at: Date.now(), m })
-  return m
+}
+interface Told {
+  ds?: string
+  /** '' for the one it connects to by itself. */ catalog?: string
+  schema?: string
+  /** All there are, after they were read again. */ schemas?: { name: string; current: boolean }[]
+  /** It leads elsewhere, or nowhere; also when only the way there is another. */ gone?: boolean
+}
+const isFor = (p: Told, ds: string) => p.ds === ds || p.ds === baseId(ds),
+  /** Without one it is about all of them. */
+  isGone = (p: Told, catalog = '') => !!p.gone && (p.catalog === undefined || p.catalog === catalog)
+/** Goes up when the structure of the connection was read again, or has to be; `gone` when it is that of another one. `schemas`: those that are shown. */
+function useStructure(
+  ds: string | undefined,
+  catalog: string | undefined,
+  schemas: (string | undefined)[]
+): { turn: number; gone: number; era: { current: number } } {
+  const [n, set] = useState({ turn: 0, gone: 0 }),
+    /** Goes up at once, before anything is drawn again. */ era = useRef(0),
+    shown = useRef(schemas)
+  shown.current = schemas
+  useEffect(() => {
+    if (!ds) return
+    const on = host.plugin.on('structure', (p: Told) => {
+      if (!isFor(p, ds)) return
+      if (p.schemas) {
+        // One that is shown was dropped.
+        if (p.catalog === catalog && shown.current.some((x) => x && !p.schemas!.some((y) => y.name === x)))
+          set((x) => ({ ...x, turn: x.turn + 1 }))
+      } else if (p.gone) {
+        if (!isGone(p, catalog)) return
+        era.current++
+        set((x) => ({ turn: x.turn + 1, gone: x.gone + 1 }))
+      } else if (p.schema === undefined || (p.catalog === catalog && shown.current.some((x) => (x ?? '') === p.schema)))
+        set((x) => ({ ...x, turn: x.turn + 1 }))
+    })
+    return () => on.dispose()
+  }, [ds, catalog])
+  return { ...n, era }
 }
 /** What the text can name. `tables` are those of the schema at hand, `all` also those of others that the text mentions. */
 function useCompletion(
@@ -108,10 +180,12 @@ function useCompletion(
   catalog: string | undefined,
   schema: string | undefined,
   schemas: string[],
-  sql: string
+  sql: string,
+  ready: boolean,
+  missing: boolean,
+  failed: (schema: string | undefined, e: Error) => void
 ): { ns: SQLNamespace; tables: TableInfo[]; all: TableInfo[] } | undefined {
-  const ready = schemas.length > 0,
-    [own, set] = useState<Model>(),
+  const [own, set] = useState<Model>(),
     [others, setOthers] = useState<Record<string, Model>>({}),
     names = schemas.filter((s) => s && s !== schema),
     // Read only once it is written, with its dot.
@@ -123,44 +197,60 @@ function useCompletion(
               .slice(0, 5)
           : [],
       [sql, schema, names.join('\0')]
-    )
+    ),
+    { turn, gone, era } = useStructure(ds?.id, catalog, [schema, ...wanted])
+  useEffect(() => set(undefined), [ds?.id, catalog, schema, gone])
   useEffect(() => {
-    set(undefined)
-    if (!ds || !ready || !DIALECTS[ds.kind].sql || (!schema && DIALECTS[ds.kind].schemas)) return
+    if (!ds || !DIALECTS[ds.kind].sql || (!schema && (!ready || DIALECTS[ds.kind].schemas))) return
+    const now = era.current
     let live = true
-    modelOf(ds, catalog, schema).then(
-      (m) => live && set(m),
-      () => {}
-    )
+    void modelOf(
+      ds,
+      catalog,
+      schema,
+      set,
+      ready,
+      missing,
+      () => live && era.current === now,
+      (e) => failed(schema, e)
+    ).catch(() => {})
     return () => {
       live = false
     }
-  }, [ds?.id, catalog, schema, ready])
-  useEffect(() => setOthers({}), [ds?.id, catalog])
+  }, [ds?.id, catalog, schema, ready, missing, turn])
+  useEffect(() => setOthers({}), [ds?.id, catalog, gone])
   useEffect(() => {
     if (!ds || !DIALECTS[ds.kind].sql) return
+    const now = era.current
     let live = true
     for (const s of wanted)
-      if (!others[s])
-        modelOf(ds, catalog, s).then(
-          (m) => live && setOthers((o) => ({ ...o, [s]: m })),
-          () => {}
-        )
+      void modelOf(
+        ds,
+        catalog,
+        s,
+        (m) => setOthers((o) => (o[s] === m ? o : { ...o, [s]: m ?? { ns: {}, tables: [] } })),
+        true,
+        false,
+        () => live && era.current === now,
+        (e) => failed(s, e)
+      ).catch(() => {})
     return () => {
       live = false
     }
-  }, [ds?.id, catalog, wanted.join('\0')])
+  }, [ds?.id, catalog, wanted.join('\0'), turn])
   return useMemo(
     () =>
       own && {
         ns: schema ? { ...Object.fromEntries(names.map((s) => [s, others[s]?.ns ?? {}])), [schema]: own.ns } : own.ns,
         tables: own.tables,
-        all: [...own.tables, ...Object.values(others).flatMap((m) => m.tables)]
+        // Not those of a schema that is gone.
+        all: [...own.tables, ...names.flatMap((s) => others[s]?.tables ?? [])]
       },
     [own, others, schema, names.join('\0')]
   )
 }
 
+const NONE: { name: string; current: boolean }[] = []
 const LIMITS = [100, 500, 1000, 5000, 10000, 100000]
 export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, any> }) {
   useCell(sources)
@@ -169,7 +259,9 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
     editor = useRef<EditorHandle>(null),
     locked = useCell(readOnlyDoc),
     rev = useCell(outside)
-  const [schemas, setSchemas] = useState<{ name: string; current: boolean }[]>([]),
+  const [list, setSchemas] = useState<{ name: string; current: boolean }[]>(),
+    listed = !!list,
+    schemas = list ?? NONE,
     [catalogs, setCatalogs] = useState<{ name: string; current: boolean }[]>([])
   const [outs, setOuts] = useState<Out[]>(kept['outs'] ?? []),
     [active, setActive] = useState<string>(kept['active'] ?? 'log'),
@@ -183,6 +275,8 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
     [limit, setLimit] = useState<number>(kept['limit'] ?? 500),
     [top, setTop] = useState(narrow.value ? 38 : 45)
   const box = useRef<HTMLDivElement>(null),
+    unread = useRef(''),
+    /** The list went with the connection, or there was none to ask for it. */ lost = useRef(false),
     counter = useRef<number>(kept['counter'] ?? 0),
     live = useRef<string[]>((kept['outs'] ?? []).flatMap((o: Out) => (o.type === 'result' ? [o.id] : [])))
   const schema = tab.schema ?? schemas.find((s) => s.current)?.name ?? d?.defaultSchema,
@@ -192,35 +286,102 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
       tab.catalog,
       schema,
       visible.map((s) => s.name),
-      tab.sql
+      tab.sql,
+      listed,
+      listed && !!schema && !schemas.some((s) => s.name === schema),
+      (s, e) => {
+        const text = t(
+          '讀不到 {0} 的結構，補全可能缺少欄位：{1}',
+          'The structure of {0} could not be read, so completion may lack columns: {1}',
+          s || ds!.name,
+          e.message
+        )
+        // It is asked for again and again, and says the same.
+        if (text !== unread.current) note((unread.current = text))
+      }
     )
   const at = ds ? { ds: ds.id, session: tab.id, ...(tab.catalog ? { catalog: tab.catalog } : {}) } : undefined
   const note = (text: string) => setLog((l) => [...l.slice(-400), { id: ++counter.current, at: new Date(), note: text }])
 
-  useEffect(() => {
-    let on = true
-    setSchemas([])
+  /** Goes up with what the lists are about: an answer about what was before is too late. */
+  const era = useRef(0),
+    /** The era whose list is asked for just now. */ asking = useRef(0),
+    on = () => !!ds && connected.value.includes(ds.id)
+  const drop = () => {
+    era.current++
+    asking.current = 0
+    lost.current = true
+    setSchemas(undefined)
     setCatalogs([])
+  }
+  const load = () => {
     if (!ds) return
+    const n = (asking.current = ++era.current),
+      was = on()
+    lost.current = false
     call('tree.schemas', { ds: ds.id, ...(tab.catalog ? { catalog: tab.catalog } : {}) }).then(
-      (l) => on && setSchemas(l),
-      (e) => on && note(e.message)
+      (l) => {
+        if (n !== era.current) return
+        asking.current = 0
+        setSchemas(l)
+      },
+      (e) => {
+        if (n !== era.current) return
+        asking.current = 0
+        // Somebody else got there meanwhile.
+        if (!was && on()) return load()
+        // With a line it is no use to ask again with every other one.
+        lost.current = !was
+        note(e.message)
+      }
     )
     if (d?.catalogs)
       call('tree.catalogs', { ds: ds.id }).then(
-        (l) => on && setCatalogs(l),
+        (l) => n === era.current && setCatalogs(l),
         () => {}
       )
+  }
+  useEffect(() => {
+    let on = true
+    drop()
+    if (!ds) return
+    load()
     call('session.state', at!).then(
       (s) => on && setTx((x) => ({ ...x, mode: s.mode, open: s.inTx })),
       () => {}
     )
     return () => {
       on = false
+      era.current++
     }
   }, [ds?.id, ds?.databases?.join('\0'), tab.catalog])
   const pulse = useCell(connected),
-    shared = !!ds?.session?.shared
+    there = !!ds && pulse.includes(ds.id)
+  useEffect(() => {
+    if (!ds) return
+    const told = host.plugin.on('structure', (p: Told) => {
+      if (!isFor(p, ds.id)) return
+      if (p.schemas && p.catalog === tab.catalog) setSchemas(p.schemas)
+      else if (isGone(p, tab.catalog)) {
+        drop()
+        // Nobody connects for it: without a line the lists come back with the next one.
+        if (on()) load()
+      }
+    })
+    return () => told.dispose()
+  }, [ds?.id, tab.catalog])
+  useEffect(() => {
+    if (!there && !list && !asking.current) lost.current = true
+    else if (there && lost.current) load()
+  }, [pulse])
+  // Nobody else sees what was changed before it is committed.
+  const altered = useRef(false)
+  useEffect(() => {
+    if (!altered.current || run || tx.open || !ds) return
+    altered.current = false
+    void call('tree.changed', { ds: ds.id }).catch(() => {})
+  }, [run, tx.open])
+  const shared = !!ds?.session?.shared
   useEffect(() => {
     if (!shared || !at || run) return
     call('session.state', at).then(
@@ -404,7 +565,7 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
       })
       going(job, undefined, began)
       await watch(job, seen, began, from, list.some((y) => y.repeat) ? undefined : list.map((y) => base + y.start))
-      if (list.some((x) => /^\s*(create|alter|drop|rename)\b/i.test(x.text))) models.clear()
+      if (list.some((x) => /^\s*(create|alter|drop|rename)\b/i.test(stripLeading(x.text, familyOf(ds.kind))))) altered.current = true
     } catch (e) {
       note((e as Error).message)
       setActive('log')
@@ -498,14 +659,20 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
       failed((e as ApiError).code === 'IN_TX' ? new Error(t('請先提交或回復目前的交易', 'Commit or roll back first')) : e)
     }
   }
-  const ending = useRef(false)
+  const ending = useRef(false),
+    [ends, setEnds] = useState(false)
   const finish = async (how: 'commit' | 'rollback') => {
     // A second press would find nothing to end, and say that it was committed.
     if (!at || ending.current) return
     ending.current = true
+    setEnds(true)
     let open = false
     try {
-      await call('tx.finish', { ...at, how })
+      await saving(
+        how === 'commit' ? t('正在提交…', 'Committing…') : t('正在回復…', 'Rolling back…'),
+        (run) => call('tx.finish', { ...at, how, run }),
+        true
+      )
       note(how === 'commit' ? t('已提交', 'Committed') : t('已回復', 'Rolled back'))
     } catch (e) {
       note((e as Error).message)
@@ -517,6 +684,7 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
       )
     }
     ending.current = false
+    setEnds(false)
     setTx((x) => ({ ...x, open }))
   }
   const pickSource = async (id: string) => {
@@ -652,7 +820,7 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
             kind="warn"
             label={t('停止', 'Stop')}
             title={t('停止', 'Stop')}
-            onClick={() => run.job && call('job.cancel', { id: run.job }).catch(failed)}
+            onClick={() => run.job && stopJob(run.job).catch(failed)}
           />
         ) : (
           <Btn
@@ -835,10 +1003,10 @@ export function Console({ tab, kept }: { tab: ConsoleTab; kept: Record<string, a
                   icon="check"
                   kind={tx.open ? 'line' : ''}
                   label={t('提交', 'Commit')}
-                  disabled={!tx.open || !!run}
+                  disabled={!tx.open || !!run || ends}
                   onClick={() => finish('commit')}
                 />
-                <Btn icon="undo" label={t('回復', 'Roll back')} disabled={!tx.open || !!run} onClick={() => finish('rollback')} />
+                <Btn icon="undo" label={t('回復', 'Roll back')} disabled={!tx.open || !!run || ends} onClick={() => finish('rollback')} />
               </>
             )}
           </>
@@ -1234,7 +1402,7 @@ function ResultView({
           sql = await call('data.changes', { ...p, dryRun: true })
         if (!(await askToSubmit(ds, table.ref.name, changes, sql))) return
         setSending(true)
-        await call('data.changes', p)
+        await saving(t('正在儲存變更…', 'Saving the changes…'), (run) => call('data.changes', { ...p, run }))
         take(none())
         undo.current = []
         redo.current = []

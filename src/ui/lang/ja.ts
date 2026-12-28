@@ -33,8 +33,8 @@ export default {
   Table: 'テーブル',
   '(whole schema)': '（スキーマ全体）',
   'Close to agents': 'Agent のクエリを許可しない',
-  'Let agents query…': 'Agent にクエリを許可…',
-  'Let agents query': 'Agent にクエリを許可',
+  'MCP settings…': 'MCP 設定…',
+  'MCP settings': 'MCP 設定',
   Save: '保存',
   'Agents on this computer can see the tables of the ticked connections and run queries that only read; anything that writes is refused. What they read becomes part of their conversation, and so goes to the model they use.':
     'このコンピュータの Agent は、チェックを入れた接続のテーブルを参照し、読み取りだけのクエリを実行できます。書き込みはすべて拒否されます。読み取った内容は Agent の会話に含まれるため、使用しているモデルにも送信されます。',
@@ -234,6 +234,12 @@ export default {
   'Make a new schema': '新しいスキーマを作成',
   'Make a new database': '新しいデータベースを作成',
   Tables: 'テーブル',
+  Keywords: 'キーワード',
+  'The structure of this table could not be read completely': 'このテーブルの構造の一部を読み取れませんでした',
+  'The structure of {0} tables could not be read completely, and what is missing is not compared':
+    '{0} 個のテーブルの構造の一部を読み取れないため、その部分は比較していません',
+  'The structure of {0} could not be read, so completion may lack columns: {1}':
+    '{0} の構造を読み取れないため、補完に列が不足する可能性があります: {1}',
   'All {0}': 'すべて（{0} 個）',
   Contents: '内容',
   'With the rows': '行を含める',
@@ -919,15 +925,15 @@ export default {
   '{0} row': '{0} 行',
   'The target data source is read-only': '対象のデータソースは読み取り専用です',
   '\nNothing was saved.': '\n何も保存されていません。',
-  '\nThe connection was lost while saving. Check the data before doing it again.':
-    '\n保存中に接続が切れました。やり直す前にデータを確認してください。',
+  '\nIt is not known whether this was saved. Check the data before doing it again.':
+    '\n保存されたかどうか分かりません。やり直す前にデータを確認してください。',
   '\nThe first $1 changes were saved.': '\n最初の $1 件の変更は保存されました。',
   '\n$1 rows before this were saved.': '\nこれより前の $1 行は保存されました。',
   Cancelled: 'キャンセルしました',
   'The connection to the database was lost': 'データベースへの接続が切れました',
   'This session was closed': 'このセッションは閉じられました',
-  'The query did not stop, so its connection was closed; an open transaction was not saved':
-    'クエリが停止しなかったため、接続を閉じました。未コミットのトランザクションは保存されていません',
+  'The query did not stop, so its connection was closed, and what was not committed is gone. If it was saving something, check the data before doing it again.':
+    'クエリが停止しなかったため接続を閉じました。コミットされていない変更は失われました。保存中だった場合は、やり直す前にデータを確認してください。',
   'To use an SSH tunnel, write the host and the port in the JDBC URL':
     'SSH トンネルを使用するには、JDBC URL にホストとポートを記入してください',
   'An SSH tunnel cannot be used with the option connectString; fill in host, port and service':
@@ -985,6 +991,8 @@ export default {
   'A filter cannot contain comments': 'フィルターにコメントは使えません',
   'Unclosed quote or comment in the filter': 'フィルターの引用符またはコメントが閉じられていません',
   'Unbalanced parentheses in the filter': 'フィルターの括弧の対応が取れていません',
+  'The server closed the connection before the sign-in was over. Check the port':
+    'サインインが終わる前にサーバーが接続を閉じました。ポートを確認してください',
   'The server accepted the connection but does not answer': 'サーバーは接続を受け付けましたが、応答がありません',
   'There is no consistency level $1; use one of $2': '整合性レベル $1 はありません。次のいずれかを使用してください: $2',
   'Cassandra cannot cancel a running statement': 'Cassandra では実行中のステートメントをキャンセルできません',
@@ -1061,6 +1069,7 @@ export default {
   '$1 cannot cancel a running statement': '$1 では実行中のステートメントをキャンセルできません',
   'Already in $1: $2. Nothing was copied.': '$1 にすでに存在します: $2。何もコピーされませんでした。',
   '\nThe $1 tables before it were copied and stay.': '\nこれより前の $1 個のテーブルはコピー済みで、そのまま残ります。',
+  '\nThe $1 statements before this were run.': '\nこれより前の $1 個の文は実行済みです。',
   'Line $1: $2 is a command of psql only': '$1 行目: $2 は psql 専用のコマンドです',
   'Line $1: COPY … FROM stdin with options is not supported': '$1 行目: オプション付きの COPY … FROM stdin には対応していません',
   'Line $1: the rows of COPY do not end; the file may be incomplete':
@@ -1188,5 +1197,12 @@ export default {
   'Dump {0}': '{0} をダンプ',
   'Rename {0}': '{0} の名前を変更',
   'Modify table {0}': 'テーブル {0} を変更',
-  'Could not read {0}': '{0} を読み取れませんでした'
+  'Could not read {0}': '{0} を読み取れませんでした',
+  'Saving the changes…': '変更を保存しています…',
+  'Committing…': 'コミットしています…',
+  'Rolling back…': 'ロールバックしています…',
+  'Importing…': 'インポートしています…',
+  'Running…': '実行しています…',
+  'It has not stopped yet. Stop it again to end its connection.': 'まだ停止していません。もう一度停止すると接続を切ります。',
+  'The other computer cannot be reached any more': '相手のコンピューターに接続できなくなりました'
 } as Record<string, string>

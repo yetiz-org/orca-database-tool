@@ -64,7 +64,8 @@ class RedisConnection implements Connection {
     try {
       r = await (this.redis as any).callBuffer(args[0]!, ...args.slice(1))
     } catch (e: any) {
-      if (/Connection is closed/.test(e.message)) this.open = false
+      // Anything else than an answer means that the line is gone, though the event that says so may still come.
+      if (e.name !== 'ReplyError') this.open = false
       throw new DbError(e.message, quoted(e))
     }
     if (Array.isArray(r)) {

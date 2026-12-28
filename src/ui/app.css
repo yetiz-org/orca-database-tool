@@ -1079,6 +1079,14 @@ textarea.in {
   max-height: 190px;
   overflow: auto;
 }
+.toast.wait {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.toast.wait .btn {
+  margin-left: auto;
+}
 .toast.error {
   border-left-color: var(--bad);
 }
@@ -1153,6 +1161,14 @@ textarea.in {
 .cm-tooltip-autocomplete > ul > li[aria-selected] {
   background: var(--accent) !important;
   color: var(--accent-fg) !important;
+}
+.cm-tooltip-autocomplete > ul > completion-section {
+  border-bottom: 1px solid var(--line) !important;
+  padding: 3px 8px 2px;
+  font-family: var(--sans);
+  font-size: 11px;
+  color: var(--dim);
+  opacity: 1 !important;
 }
 .cm-panels {
   background: var(--card) !important;

@@ -7,7 +7,21 @@ import { DataCompare } from './datadiff.tsx'
 import { Grid } from './grid.tsx'
 import { nRows, t, tag } from './i18n.ts'
 import { Btn, Dlg, Icon, Spin, confirmBox, openDialog, openMenu } from './kit.tsx'
-import { type Tab, failed, here, openConsole, openData, openDdl, resolveDs, sourceOf, sources, toast, useCell, exit } from './store.ts'
+import {
+  exit,
+  failed,
+  here,
+  openConsole,
+  openData,
+  openDdl,
+  resolveDs,
+  sourceOf,
+  sources,
+  stopJob,
+  type Tab,
+  toast,
+  useCell
+} from './store.ts'
 import { runSql } from './structure.tsx'
 import { idAt, placeIn } from '../shared/places.ts'
 
@@ -162,7 +176,8 @@ function CompareTables() {
       const [x, y] = await Promise.all([read(a), read(b)])
       const d = diffSchemas(sb!.kind, x, y, b.schema)
       setDiff(d)
-      setOn(new Set(d.filter((z) => z.status === 'added' || (z.status === 'changed' && !z.error)).map((z) => z.name)))
+      // One that may lack something is made only by whoever chooses it.
+      setOn(new Set(d.filter((z) => (z.status === 'added' && !z.unknown) || (z.status === 'changed' && !z.error)).map((z) => z.name)))
       setCur(d.find((z) => z.status !== 'same')?.name ?? '')
     } catch (e) {
       failed(e)
@@ -218,6 +233,15 @@ function CompareTables() {
                 {t('顯示相同的資料表', 'Show identical tables')}
               </label>
             </p>
+            {diff.some((d) => d.unknown) && (
+              <p class="warn-t">
+                {t(
+                  '{0} 張資料表的結構讀不完整，讀不到的部分沒有比較',
+                  'The structure of {0} tables could not be read completely, and what is missing is not compared',
+                  diff.filter((d) => d.unknown).length
+                )}
+              </p>
+            )}
             <div class="list">
               <table class="t">
                 <tbody>
@@ -337,7 +361,7 @@ export function Search({ tab }: { tab: Extract<Tab, { kind: 'search' }> }) {
           }}
         />
         {job ? (
-          <Btn icon="stop" label={t('停止', 'Stop')} onClick={() => call('job.cancel', { id: job }).catch(failed)} />
+          <Btn icon="stop" label={t('停止', 'Stop')} onClick={() => stopJob(job).catch(failed)} />
         ) : (
           <Btn icon="search" kind="go" label={t('搜尋', 'Search')} disabled={!q.trim() || !ds} onClick={go} />
         )}

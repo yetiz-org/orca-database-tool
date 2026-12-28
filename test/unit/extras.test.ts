@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, readdir, rm, symlink, utimes, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { existsSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { Files, sweep } from '../../src/worker/transfer.ts'
 import { inOrder, mentions } from '../../src/worker/dump.ts'
 import { test } from 'node:test'
+import { noSuch } from '../../src/worker/drivers/jdbc.ts'
 import { createAccount, dropAccount, grant, recompile, setPassword, toggles, toggleTrigger } from '../../src/shared/admin.ts'
 import { formatRows } from '../../src/shared/formats.ts'
 import { dots, ticks } from '../../src/shared/chart.ts'
@@ -249,4 +255,79 @@ test('values of many megabytes can be written out, and odd characters survive a 
       .every((l) => l.length < 1100)
   )
   assert.ok(!/^\/$|&|^$/m.test(o.split('DECLARE')[0]!.trim()))
+})
+test('folders of exports that nobody comes for any more are cleared, and nothing else', async () => {
+  const at = await mkdtemp(join(tmpdir(), 'odbt-sweep-')),
+    id = '3f2504e0-4f89-41d3-9a0c-0305e82c3301',
+    old = new Date(Date.now() - 25 * 60 * 60_000)
+  try {
+    for (const [dir, file, age] of [
+      ['orca-db-aaaaaa', undefined, old],
+      ['orca-db-bbbbbb', id, old],
+      ['orca-db-cccccc', undefined, new Date()],
+      ['orca-db-dddddd', 'notes.txt', old],
+      ['orca-db-other-x', undefined, old],
+      // One that is still written: only its file is new.
+      ['orca-db-eeeeee', id, new Date()]
+    ] as const) {
+      await mkdir(join(at, dir))
+      if (file) {
+        await writeFile(join(at, dir, file), 'x')
+        await utimes(join(at, dir, file), age, age)
+      }
+      const its = dir === 'orca-db-eeeeee' ? old : age
+      await utimes(join(at, dir), its, its)
+    }
+    // A folder in it, of whatever name and age, is nothing of ours; nor is what a link leads to.
+    const inner = join(at, 'orca-db-ffffff', id)
+    await mkdir(inner, { recursive: true })
+    await writeFile(join(inner, 'new'), 'x')
+    await utimes(inner, old, old)
+    await symlink(join(at, 'orca-db-dddddd'), join(at, 'orca-db-gggggg'))
+    await mkdir(join(at, 'orca-db-hhhhhh'))
+    await symlink(join(at, 'orca-db-dddddd', 'notes.txt'), join(at, 'orca-db-hhhhhh', id))
+    for (const dir of ['orca-db-ffffff', 'orca-db-hhhhhh']) await utimes(join(at, dir), old, old)
+    await sweep(at)
+    assert.deepEqual((await readdir(at)).sort(), [
+      'orca-db-cccccc',
+      'orca-db-dddddd',
+      'orca-db-eeeeee',
+      'orca-db-ffffff',
+      'orca-db-gggggg',
+      'orca-db-hhhhhh',
+      'orca-db-other-x'
+    ])
+  } finally {
+    await rm(at, { recursive: true, force: true })
+  }
+})
+test('the folder of the exports goes with the last of them, and comes again', async () => {
+  const files = new Files()
+  const [a, b] = await Promise.all([files.create('a'), files.create('b')]),
+    dir = dirname(a.path)
+  assert.equal(dirname(b.path), dir)
+  await files.append(a.id, Buffer.from('x'))
+  await files.drop(a.id)
+  await files.append(b.id, Buffer.from('y'))
+  // One that begins while the last one goes finds a folder all the same.
+  const [, c] = await Promise.all([files.drop(b.id), files.create('c')])
+  await files.append(c.id, Buffer.from('z'))
+  assert.equal(Buffer.from((await files.read(c.id, 0, 9)).data, 'base64').toString(), 'z')
+  await files.drop(c.id)
+  assert.ok(!existsSync(dir) && !existsSync(dirname(c.path)))
+})
+test('a driver that has no word for keys is told from one that could not read them', () => {
+  for (const [code, message] of [
+    ['0A000', 'whatever it says'],
+    ['', 'Method not supported'],
+    ['', 'Not implemented.'],
+    ['', 'This operation is not yet supported']
+  ])
+    assert.equal(noSuch({ code: code!, message: message! }), true, message)
+  for (const message of [
+    "SELECT command denied for table 'unsupported_items'",
+    'Not supported while the server starts',
+    'The line was cut'
+  ])
+    assert.equal(noSuch({ code: '42000', message }), false, message)
 })

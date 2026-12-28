@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { Line } from '../../src/worker/line.ts'
 import { test } from 'node:test'
 import type { DataSource, DbKind } from '../../src/shared/types.ts'
 import { Agents, like } from '../../src/worker/mcp/server.ts'
@@ -431,7 +432,9 @@ test('a connection that could not take back what it began is given to nobody', a
               }
             },
             driver: {} as never,
-            release: () => {}
+            release: () => {},
+            cut: () => {},
+            line: new Line()
           }
         },
         remember: () => {},
@@ -448,6 +451,175 @@ test('a connection that could not take back what it began is given to nobody', a
       [['select 1'], ['select 2', 'select 3']]
     )
     assert.ok(made[0]!.closed > 0)
+  } finally {
+    await agents.stop()
+  }
+})
+
+test('a connection for agents that does not come about is given up with those who wait for it', async () => {
+  let made: Line[] = [],
+    ready = Promise.withResolvers<void>(),
+    slow: PromiseWithResolvers<void> | undefined,
+    deaf = false,
+    ran = 0,
+    closed = 0,
+    released = 0,
+    open = true,
+    looks: Promise<void> | undefined
+  const agents = new Agents(
+      {
+        sources: async () => {
+          const l = open ? [{ id: 'x', name: 'x', kind: 'sqlserver' } as DataSource] : []
+          await looks
+          return l
+        },
+        connect: async (_s: DataSource, _c?: string, line = new Line()) => {
+          made.push(line)
+          await Promise.race([ready.promise, new Promise((_, no) => line.also(() => deaf || no(new Error('cut'))))])
+          const conn = {
+            version: '',
+            open: true,
+            run: async () => {
+              ran++
+              await slow?.promise
+              return {}
+            },
+            cancel: async () => {},
+            begin: async () => {},
+            rollback: async () => {},
+            close: async () => {
+              conn.open = false
+              closed++
+            }
+          }
+          return {
+            conn,
+            driver: {} as never,
+            release: () => {
+              released++
+            },
+            cut: () => {},
+            line
+          }
+        },
+        remember: () => {},
+        log: () => {}
+      },
+      '0'
+    ),
+    { pool } = agents as any,
+    ask = () => {
+      const x = { stop: () => {}, end: undefined as unknown as Promise<string> }
+      x.end = (agents as any)
+        .call({ cwd: '/' }, 'execute_query', { connection: 'x', query: 'select 1' }, (f: () => void) => (x.stop = f))
+        .then(
+          () => 'done',
+          (e: Error) => e.message
+        )
+      return x
+    },
+    /** Two that wait for the same one. */
+    two = async () => {
+      made = []
+      ready = Promise.withResolvers()
+      const l = [ask(), ask()]
+      await new Promise((ok) => setTimeout(ok, 20))
+      assert.equal(made.length, 1)
+      return l as [ReturnType<typeof ask>, ReturnType<typeof ask>]
+    }
+  try {
+    let [a, b] = await two()
+    a.stop()
+    b.stop()
+    assert.deepEqual(await Promise.all([a.end, b.end]), ['Stopped', 'Stopped'])
+    await new Promise((ok) => setTimeout(ok, 50))
+    assert.deepEqual([made.length, made[0]!.ended, pool.size], [1, true, 0])
+    // Agents may not use it any more: that does not wait, nor does anybody open it again.
+    ;[a, b] = await two()
+    await agents.shut(() => true)
+    assert.deepEqual(await Promise.all([a.end, b.end]), ['Stopped', 'Stopped'])
+    assert.deepEqual([made.length, pool.size], [1, 0])
+    // Not even when it comes about after all, as one may that needs no line.
+    deaf = true
+    ;[a, b] = await two()
+    await agents.shut(() => true)
+    assert.deepEqual(await Promise.all([a.end, b.end]), ['Stopped', 'Stopped'])
+    ready.resolve()
+    await new Promise((ok) => setTimeout(ok, 50))
+    assert.deepEqual([made.length, pool.size, ran, closed, released], [1, 0, 0, 1, 1])
+    deaf = false
+    // One goes, and the other gets it.
+    ;[a, b] = await two()
+    a.stop()
+    assert.equal(await a.end, 'Stopped')
+    ready.resolve()
+    assert.equal(await b.end, 'done')
+    assert.deepEqual([made.length, made[0]!.ended, pool.size], [1, false, 1])
+    // It is taken away between asking for one that is open and getting it.
+    const [x] = pool.values(),
+      { opening } = x,
+      late = Promise.withResolvers(),
+      had = ran
+    x.opening = late.promise
+    a = ask()
+    await new Promise((ok) => setTimeout(ok, 20))
+    await agents.shut(() => true)
+    late.resolve(opening)
+    assert.equal(await a.end, 'Stopped')
+    assert.deepEqual([made.length, pool.size, ran], [1, 0, had])
+    ;[a, b] = await two()
+    ready.resolve()
+    assert.deepEqual(await Promise.all([a.end, b.end]), ['done', 'done'])
+    // One that is open is taken away under two requests: what runs ends, and what waits for it does not go on elsewhere.
+    slow = Promise.withResolvers()
+    ;[a, b] = [ask(), ask()]
+    await new Promise((ok) => setTimeout(ok, 20))
+    let before = ran,
+      off = agents.shut(() => true)
+    assert.deepEqual(await Promise.all([a.end, b.end]), ['Stopped', 'Stopped'])
+    slow.reject(new Error('gone'))
+    await off
+    assert.deepEqual([made.length, pool.size, ran], [1, 0, before])
+    // The first is stopped by itself: the other goes on with a new connection.
+    const queued = async () => {
+      slow = undefined
+      ;[a, b] = await two()
+      ready.resolve()
+      await Promise.all([a.end, b.end])
+      slow = Promise.withResolvers()
+      ;[a, b] = [ask(), ask()]
+      await new Promise((ok) => setTimeout(ok, 20))
+      before = ran
+      a.stop()
+      assert.equal(await a.end, 'Stopped')
+      assert.equal(pool.size, 0)
+      return slow
+    }
+    let first = await queued()
+    slow = undefined
+    first.reject(new Error('gone'))
+    assert.equal(await b.end, 'done')
+    assert.deepEqual([made.length, ran], [2, before + 1])
+    await agents.shut(() => true)
+    // Unless it is taken away before the first has ended.
+    first = await queued()
+    off = agents.shut(() => true)
+    first.reject(new Error('gone'))
+    assert.equal(await b.end, 'Stopped')
+    await off
+    await new Promise((ok) => setTimeout(ok, 50))
+    assert.deepEqual([made.length, pool.size, ran], [1, 0, before])
+    // Or while a request still finds out what is open to it.
+    const look = Promise.withResolvers<void>()
+    looks = look.promise
+    made = []
+    a = ask()
+    await new Promise((ok) => setTimeout(ok, 20))
+    open = false
+    await agents.shut(() => true)
+    look.resolve()
+    assert.match(await a.end, /^No connection called x is open to agents/)
+    assert.equal(made.length, 0)
   } finally {
     await agents.stop()
   }

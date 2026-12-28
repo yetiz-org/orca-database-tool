@@ -20,6 +20,7 @@ import {
   tryQuery,
   within
 } from './base.ts'
+import { Line } from '../line.ts'
 import type { FromLite, ToLite } from './sqlite-process.ts'
 
 /** Where SQLite runs: never in the worker itself, as a long query would hold up every other database. */
@@ -157,6 +158,10 @@ class LiteConnection implements Connection {
         gone: (e) => c.gone(e)
       }
     c.side = cfg.far ? await far(cfg.far.lite, hear) : ((canFork() ? await inProcess(hear) : undefined) ?? inThread(hear))
+    Line.here?.also(() => {
+      c.side.kill()
+      c.gone(new DbError('The connection is closed'))
+    })
     try {
       await c.ask({
         do: 'open',
@@ -219,6 +224,7 @@ class LiteConnection implements Connection {
     for (let n = 0; n < (this.side.patience ?? 400) / 20 && this.waiting; n++) await new Promise((ok) => setTimeout(ok, 20))
     if (this.waiting) {
       this.side.kill()
+      // What it was writing is taken back with the journal, unless it had just been done.
       this.gone(new DbError('Cancelled'))
     }
   }

@@ -7,6 +7,8 @@ import type { DataSource, JobState } from '../../src/shared/types.ts'
 import type { Machine } from '../../src/worker/machine.ts'
 import { type Harness, start } from '../host.ts'
 import { ORCA } from '../../src/shared/places.ts'
+import { Service } from '../../src/worker/service.ts'
+import { sqlite } from '../../src/worker/drivers/sqlite.ts'
 import { terminals } from '../orca-terminal.ts'
 import { PW, at } from './env.ts'
 import { config, home, key, server } from './ssh-server.ts'
@@ -154,8 +156,8 @@ test('without SSH a terminal of Orca carries files and servers, sealed', async (
   for (const x of ['Not_To_Be_Seen', Buffer.from('Not_To_Be_Seen').toString('base64').slice(2, 14), PW, 'create table'])
     assert.ok(!shown.includes(x), x)
   assert.equal((host.data.get('routes') as any).keys.A, `${ORCA}A`)
-  // Quiet when nothing goes on.
-  await new Promise((ok) => setTimeout(ok, 2500))
+  // Quiet when nothing goes on, once the structure was read.
+  await new Promise((ok) => setTimeout(ok, 5000))
   const before = t.calls.length
   await new Promise((ok) => setTimeout(ok, 2000))
   assert.ok(t.calls.length - before < 7, `${t.calls.length - before} calls in two seconds`)
@@ -208,6 +210,228 @@ test('Orca stands in when the SSH host that was found cannot be reached', async 
   assert.deepEqual(await rows('a@A', 'select 3'), [[3]])
   t.state.down = true
   await assert.rejects(m['route.test']({ place: 'A', alias: ORCA }), /runtime_unavailable/)
+})
+/** A machine that has the name of ours, and is another one. */
+async function namesakes(n: number) {
+  const k = key(`namesake${Math.random()}`.replace('.', '')),
+    file = k.comment as string,
+    homes: string[] = [],
+    list = []
+  for (let i = 0; i < n; i++) {
+    homes.push(mkdtempSync(join(tmpdir(), 'odbt-other-')))
+    list.push(await server({ key: k, name: 'faraway.local', shell: homes[i]! }))
+  }
+  return {
+    list,
+    entry: (name: string, port: number, more = '') =>
+      `Host ${name}\n  HostName 127.0.0.1\n  Port ${port}\n  User u\n  IdentityFile ~/.ssh/${file}\n${more}`,
+    /** One to go over, from where 127.0.0.1:2222 is one of those. */
+    jump: (port: number) => server({ key: k, map: { '127.0.0.1:2222': { host: '127.0.0.1', port } } }),
+    again: () => server({ key: k, name: 'faraway.local', shell: homes[0]! }),
+    clean: () => homes.forEach((x) => rmSync(x, { recursive: true, force: true }))
+  }
+}
+/** What is known of the tables of a file in the home over there, and what was said of it. */
+function tablesOf({ m, host }: Awaited<ReturnType<typeof orca>>, ds: string) {
+  const at = { ds, schema: 'main' },
+    names = (l?: { name: string }[]) => l?.map((t) => t.name)
+  return {
+    kept: async () => names((await m['tree.kept'](at))?.tables),
+    model: async () => names(await m['tree.model'](at)),
+    told: () => host.posts.splice(0).flatMap((x) => (x.event === 'structure' && (x.payload as any).gone ? [x.payload] : []))
+  }
+}
+const making = { options: { create: 'true' }, file: '~/names.db' }
+test('what is found by its name only may be another machine, whose tables are not taken for those over Orca', async () => {
+  const { list, entry, again, clean } = await namesakes(1),
+    [s] = list,
+    { now } = Date
+  try {
+    await terminals(there)
+    config(entry('box', s!.port))
+    const h = await orca(machine),
+      { m, rows, see } = h,
+      { kept, model, told } = tablesOf(h, 'n@A'),
+      cut = async (x: { stop: () => void }) => {
+        x.stop()
+        await until(async () => !(await m.hello()).connected.length)
+      }
+    await m['ds.save']({ source: lite('n', making) })
+    await rows('n@A', 'create table of_other(only_other int)')
+    assert.deepEqual([(await see()).at.by, await model(), await kept()], ['box', ['of_other'], ['of_other']])
+    // One that goes out from here has nothing to do with it.
+    await m['ds.save']({ source: lite('here', { ...making, direct: true }) })
+    assert.deepEqual(await m['tree.model']({ ds: 'here@A', schema: 'main' }), [])
+    assert.ok(await m['tree.kept']({ ds: 'here@A', schema: 'main' }))
+    await m['ds.disconnect']({ id: 'here@A' })
+    told()
+    await cut(s!)
+    // Another connection than the one the structure was read on comes first.
+    await rows('n@A', 'create table of_orca(only_orca int)')
+    assert.equal((await see()).at.by, ORCA)
+    assert.deepEqual(told(), [{ ds: 'n@A', catalog: '', gone: true }])
+    assert.equal(await kept(), undefined)
+    assert.deepEqual([await model(), await kept()], [['of_orca'], ['of_orca']])
+    // SSH is back, but what is open stays, and so does what is shown of it.
+    const back = await again()
+    config(entry('box', back.port))
+    Date.now = () => now() + 301_000
+    await m['ds.test']({ source: lite('n@A', { file: '~/names.db' }) })
+    await until(async () => (await m.hello()).at.by === 'box')
+    Date.now = now
+    assert.deepEqual([await model(), await kept()], [['of_orca'], ['of_orca']])
+    assert.deepEqual(told(), [])
+    await m['ds.disconnect']({ id: 'n@A' })
+    assert.deepEqual([await model(), await kept()], [['of_other'], ['of_other']])
+    assert.deepEqual(told(), [{ ds: 'n@A', catalog: '', gone: true }])
+    // Over the way it came, it is there at once.
+    await cut(back)
+    await rows('n@A', 'select 1')
+    assert.deepEqual(await kept(), ['of_orca'])
+  } finally {
+    Date.now = now
+    clean()
+  }
+})
+test('when the line is cut after the config was changed, all that went over it are told', async () => {
+  const { list, entry, clean } = await namesakes(1)
+  try {
+    await terminals(there)
+    config(entry('box', list[0]!.port))
+    const h = await orca(machine),
+      { m, rows } = h,
+      { told } = tablesOf(h, 'a@A')
+    for (const id of ['a', 'b']) {
+      await m['ds.save']({ source: lite(id, making) })
+      await m['tree.model']({ ds: `${id}@A`, schema: 'main' })
+    }
+    config(entry('box', 1))
+    list[0]!.stop()
+    await until(async () => !(await m.hello()).connected.length)
+    told()
+    await rows('a@A', 'select 1')
+    assert.deepEqual(
+      told().sort((x: any, y: any) => (x.ds < y.ds ? -1 : 1)),
+      [
+        { ds: 'a@A', catalog: '', gone: true },
+        { ds: 'b@A', catalog: '', gone: true }
+      ]
+    )
+  } finally {
+    clean()
+  }
+})
+test('a terminal of Orca that was chosen before the machine was known is the same one after a start', async () => {
+  await terminals(there)
+  config('')
+  const { m, host } = await orca({ ...machine, id: 'srv' }),
+    of = { ds: 'o@A', schema: 'main' }
+  await m['route.set']({ place: 'A', alias: ORCA })
+  await m['ds.save']({ source: lite('o', { ...making, file: '~/known.db' }) })
+  const l = await m['tree.model'](of)
+  const again = new Service(host)
+  try {
+    await again.start()
+    assert.deepEqual((await again.methods['tree.kept'](of))?.tables, l)
+    host.posts.length = 0
+    await again.methods['tree.model'](of)
+    assert.ok(!host.posts.some((x) => x.event === 'structure' && (x.payload as any).gone))
+  } finally {
+    await again.stop()
+  }
+})
+test('a host that is led to another machine of the same name takes along neither a line nor a structure', async () => {
+  const { list, entry, clean, jump } = await namesakes(2),
+    [a, b] = list,
+    [ja, jb] = [await jump(a!.port), await jump(b!.port)]
+  try {
+    await terminals(there)
+    for (const [first, second] of [
+      [entry('box', a!.port), entry('box', b!.port)],
+      // Only what it jumps over is another one.
+      [entry('box', 2222, '  ProxyJump hop\n') + entry('hop', ja.port), entry('box', 2222, '  ProxyJump hop\n') + entry('hop', jb.port)]
+    ] as const) {
+      config(first)
+      const h = await orca(machine),
+        { m, rows } = h,
+        { kept, model } = tablesOf(h, 'n@A')
+      await m['ds.save']({ source: lite('n', making) })
+      // This one stays connected, and with it the line to the first.
+      await m['ds.save']({ source: lite('stays', making) })
+      await rows('stays@A', 'create table if not exists of_a(i int)')
+      assert.deepEqual([await model(), await kept()], [['of_a'], ['of_a']])
+      await m['ds.disconnect']({ id: 'n@A' })
+      config(second)
+      assert.equal(await kept(), undefined, 'before anything connects')
+      // It has another key, and is not gone over before somebody says that this is right.
+      await m['ds.forgetHost']({ host: '127.0.0.1:2222' })
+      await rows('n@A', 'create table if not exists of_b(i int)')
+      assert.deepEqual([await model(), await kept()], [['of_b'], ['of_b']])
+      assert.deepEqual(await rows('stays@A', "select name from sqlite_master where type = 'table'"), [['of_a']])
+      config(first)
+      await m['ds.disconnect']({ id: 'n@A' })
+      assert.deepEqual([await model(), await kept()], [['of_a'], ['of_a']])
+    }
+  } finally {
+    clean()
+  }
+})
+test('one that is read while the way changes is neither shared nor kept for the other way', async () => {
+  const { list, entry, clean } = await namesakes(2),
+    [a, b] = list,
+    { describe, connect } = sqlite
+  let go = () => {}
+  try {
+    await terminals(there)
+    config(entry('box', a!.port))
+    const h = await orca(machine),
+      { m, rows } = h,
+      { kept, model } = tablesOf(h, 'n@A')
+    await m['ds.save']({ source: lite('n', making) })
+    await rows('n@A', 'create table of_a(i int)')
+    let reads = 0,
+      wait: Promise<void> | undefined = new Promise((ok) => (go = ok))
+    sqlite.describe = async (c, s, t) => {
+      reads++
+      const l = await describe(c, s, t)
+      await wait
+      return l
+    }
+    const early = model().catch((e) => e.code)
+    await until(() => reads === 1)
+    config(entry('box', b!.port))
+    await m['ds.disconnect']({ id: 'n@A' })
+    wait = undefined
+    await rows('n@A', 'create table of_b(i int)')
+    assert.deepEqual([await model(), reads], [['of_b'], 2])
+    go()
+    assert.equal(await early, 'CLOSED')
+    assert.deepEqual(await kept(), ['of_b'])
+    // Led elsewhere before the line is there: what is read is of where that line goes, and kept as that.
+    await m['ds.disconnect']({ id: 'n@A' })
+    config(entry('box', a!.port))
+    let opening = false
+    const open = new Promise<void>((ok) => (go = ok))
+    sqlite.connect = async (cfg) => {
+      opening = true
+      await open
+      return connect.call(sqlite, cfg)
+    }
+    const waits = model()
+    await until(() => opening)
+    config(entry('box', b!.port))
+    const other = model()
+    go()
+    assert.deepEqual([await waits, await other, await kept()], [['of_a'], ['of_a'], ['of_a']])
+    await m['ds.disconnect']({ id: 'n@A' })
+    // The host has to be found again before anything is known of it.
+    assert.equal(await kept(), undefined)
+    assert.deepEqual([await model(), await kept()], [['of_b'], ['of_b']])
+  } finally {
+    go()
+    Object.assign(sqlite, { describe, connect })
+    clean()
+  }
 })
 /** A project on the other machine, and the workbench files in it. */
 function shop(name: string) {

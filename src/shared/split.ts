@@ -7,7 +7,7 @@ interface Statement {
   /** 'batch' keeps GO batches whole. */ repeat?: number
 }
 
-type Family = 'pg' | 'mysql' | 'mssql' | 'oracle' | 'sqlite' | 'clickhouse' | 'cql' | 'mongo' | 'redis' | 'generic'
+type Family = 'pg' | 'mysql' | 'mssql' | 'oracle' | 'sqlite' | 'clickhouse' | 'cql' | 'mongo' | 'redis' | 'generic' | 'ticks'
 
 export function familyOf(kind: DbKind): Family {
   switch (kind) {
@@ -15,13 +15,16 @@ export function familyOf(kind: DbKind): Family {
     case 'cockroachdb':
     case 'redshift':
     case 'greenplum':
+    case 'jdbcpg':
       return 'pg'
     case 'mysql':
     case 'mariadb':
       return 'mysql'
     case 'sqlserver':
+    case 'jdbcms':
       return 'mssql'
     case 'oracle':
+    case 'jdbcora':
       return 'oracle'
     case 'sqlite':
       return 'sqlite'
@@ -34,6 +37,8 @@ export function familyOf(kind: DbKind): Family {
       return 'mongo'
     case 'redis':
       return 'redis'
+    case 'jdbcticks':
+      return 'ticks'
     default:
       return 'generic'
   }
@@ -66,11 +71,19 @@ export function skipToken(sql: string, i: number, family: Family): number {
     return j
   }
   if (c === "'" || c === '"' || c === '`') {
-    if (c === '`' && family !== 'mysql' && family !== 'clickhouse' && family !== 'sqlite' && family !== 'mongo' && family !== 'generic')
+    if (
+      c === '`' &&
+      family !== 'mysql' &&
+      family !== 'clickhouse' &&
+      family !== 'sqlite' &&
+      family !== 'mongo' &&
+      family !== 'generic' &&
+      family !== 'ticks'
+    )
       return i
     const backslash =
-      family === 'mysql' || family === 'clickhouse' || family === 'mongo'
-        ? c !== '`' || family !== 'mysql'
+      family === 'mysql' || family === 'clickhouse' || family === 'mongo' || family === 'ticks'
+        ? c !== '`' || (family !== 'mysql' && family !== 'ticks')
         : family === 'pg' && c === "'" && /[eE]/.test(sql[i - 1] ?? '') && !/[\w$]/.test(sql[i - 2] ?? '')
     let j = i + 1
     while (j < sql.length) {
@@ -103,7 +116,8 @@ export function skipToken(sql: string, i: number, family: Family): number {
     }
     return sql.length
   }
-  if (c === '$' && (family === 'pg' || family === 'cql') && !/[\w$]/.test(sql[i - 1] ?? '')) {
+  // Others behind JDBC write bodies so, too, like H2, Snowflake and Redshift.
+  if (c === '$' && (family === 'pg' || family === 'cql' || family === 'generic' || family === 'ticks') && !/[\w$]/.test(sql[i - 1] ?? '')) {
     const tag = /^\$(?:[A-Za-z_\u0080-\uffff][\w\u0080-\uffff]*)?\$/.exec(sql.slice(i, i + 70))?.[0]
     if (tag) {
       const e = sql.indexOf(tag, i + tag.length)
@@ -475,6 +489,43 @@ function changesDocs(sql: string, code: string): 'write' | 'delete' | undefined 
     : undefined
 }
 
+/** The word a statement begins with; `up` is its code in capitals. In T-SQL a procedure is called by its name alone, and that may be Select_orders. */
+const firstWord = (up: string, family: Family): string =>
+  /^[\s(;]*([A-Z]+)(?![\w\u0080-\uffff])/.exec(family === 'mssql' ? up.replace(/[@#$]/g, '_') : up)?.[1] ?? ''
+const WRITES = /\b(INSERT|UPDATE|DELETE|MERGE|UPSERT|DROP|TRUNCATE|ALTER|CREATE|GRANT|REVOKE|EXEC|EXECUTE)\b/
+/** Whether anything in a batch of T-SQL changes something; `up` is its code in capitals. */
+const changesTsql = (sql: string, up: string): boolean =>
+  WRITES.test(up) ||
+  falseRemark(sql) ||
+  /\b(INTO|COMMIT|ROLLBACK|(BEGIN|SAVE) TRAN(SACTION)?|DENY|BACKUP|RESTORE|KILL|SHUTDOWN|DBCC|RECONFIGURE|WRITETEXT|UPDATETEXT|RECEIVE|CONVERSATION|(ENABLE|DISABLE) TRIGGER|ADD (SENSITIVITY|SIGNATURE|COUNTER))\b/.test(
+    up
+  )
+/** Whether nothing is lost when a statement is ended as soon as enough of its rows are there. What stands behind them would not run any more. */
+export function endsEarly(sql: string, kind: DbKind): boolean {
+  if (familyOf(kind) !== 'mssql') return classify(sql, kind).read
+  const up = codeOnly(sql, kind).toUpperCase().replace(/\s+/g, ' '),
+    after = /\bSELECT\b.*/.exec(up)?.[0]
+  // A batch may begin with the name of a procedure alone.
+  return (
+    after !== undefined &&
+    (/^(SELECT|WITH|DECLARE)$/.test(firstWord(up, 'mssql')) || /^[\s(;]*SET @/.test(up)) &&
+    !changesTsql(sql, up) &&
+    !/\b(SET(?! @)|USE(?! (HINT|PLAN)\b))\b/.test(after)
+  )
+}
+/** Whether a transaction around a statement holds all it does. A procedure may commit on its way, and so may what is not known here. */
+export function holds(sql: string, kind: DbKind): boolean {
+  const family = familyOf(kind)
+  // Nothing can commit there but a COMMIT by itself.
+  if (family === 'pg' || family === 'sqlite') return true
+  const up = codeOnly(sql, kind).toUpperCase(),
+    first = firstWord(up, family)
+  return (
+    (/^(INSERT|UPDATE|DELETE|MERGE|SELECT|WITH|REPLACE|UPSERT|VALUES)$/.test(first) ||
+      (family === 'mssql' && /^(DECLARE|SET|IF|WHILE|BEGIN|CREATE|ALTER|DROP|TRUNCATE)$/.test(first))) &&
+    !/\b(COMMIT|ROLLBACK|CALL|EXEC|EXECUTE)\b/.test(up)
+  )
+}
 export function classify(sql: string, kind: DbKind): Classified {
   const family = familyOf(kind)
   const code = codeOnly(sql, kind).trim()
@@ -501,24 +552,22 @@ export function classify(sql: string, kind: DbKind): Classified {
     }
   }
   const up = code.toUpperCase().replace(/\s+/g, ' ')
-  const first = /^\(*\s*([A-Z]+)/.exec(up)?.[1] ?? ''
+  const first = firstWord(up, family)
   if (first === 'DROP') return { read: false, danger: 'drop' }
   if (first === 'TRUNCATE') return { read: false, danger: 'truncate' }
-  const writes = /\b(INSERT|UPDATE|DELETE|MERGE|UPSERT|DROP|TRUNCATE|ALTER|CREATE|GRANT|REVOKE|EXEC|EXECUTE)\b/
+  const writes = WRITES
   // A CTE can end in DELETE or UPDATE, so look at the whole statement, not its first word.
   const body = first === 'WITH' ? up : first
   if (/\bDELETE\b/.test(body) && !/\bWHERE\b/.test(up) && !/\bDELETE (\w+ )?FROM .* USING\b/.test(up))
     return { read: false, danger: 'delete-all' }
   if (/^(UPDATE)$/.test(first) && !/\bWHERE\b/.test(up)) return { read: false, danger: 'update-all' }
+  // PostgreSQL makes the table of a SELECT INTO below EXPLAIN ANALYZE even where it is told to only read.
+  const reads = !/\bINTO\b/.test(up) && !/\bFOR (UPDATE|SHARE|NO KEY|KEY)\b/.test(up) && !(family === 'pg' && /set_config|\bu&"/i.test(sql))
   let read = false
   if (/^(SELECT|VALUES|TABLE|WITH)$/.test(first)) {
-    read =
-      !(first === 'WITH' && writes.test(up)) &&
-      !/\bINTO\b/.test(up) &&
-      !/\bFOR (UPDATE|SHARE|NO KEY|KEY)\b/.test(up) &&
-      !(family === 'pg' && /set_config|\bu&"/i.test(sql))
+    read = reads && !(first === 'WITH' && writes.test(up))
   } else if (/^(SHOW|DESCRIBE|DESC|USE)$/.test(first) || (family === 'cql' && /^(LIST|CONSISTENCY)$/.test(first))) read = true
-  else if (first === 'EXPLAIN') read = !/\bANALY[SZ]E\b/.test(up) ? family !== 'oracle' : !writes.test(up)
+  else if (first === 'EXPLAIN') read = !/\bANALY[SZ]E\b/.test(up) ? family !== 'oracle' : reads && !writes.test(up)
   else if (first === 'PRAGMA')
     read =
       !/=/.test(up) &&
@@ -526,15 +575,7 @@ export function classify(sql: string, kind: DbKind): Classified {
         up
       )
   // T-SQL needs no separator, so a batch can hold a write after anything that reads.
-  if (
-    family === 'mssql' &&
-    (writes.test(up) ||
-      falseRemark(sql) ||
-      /\b(INTO|DENY|BACKUP|RESTORE|KILL|SHUTDOWN|DBCC|RECONFIGURE|WRITETEXT|UPDATETEXT|RECEIVE|CONVERSATION|(ENABLE|DISABLE) TRIGGER|ADD (SENSITIVITY|SIGNATURE|COUNTER))\b/.test(
-        up
-      ))
-  )
-    read = false
+  if (family === 'mssql' && changesTsql(sql, up)) read = false
   const danger = read ? undefined : changesRows(sql, up, first, kind)
   return { read, ...(danger ? { danger } : {}) }
 }

@@ -1,10 +1,13 @@
 import { randomUUID } from 'node:crypto'
+import { join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { Project } from '../shared/types.ts'
 import { type RpcReply, type RpcRequest, splitParts } from '../shared/rpc.ts'
 import { theirsOf } from './drivers/base.ts'
+import { cacheDir } from './drivers/jdbc.ts'
 import { machineOf } from './machine.ts'
 import { type Host, Service } from './service.ts'
+import { sweep } from './transfer.ts'
 
 let service: Service | undefined
 
@@ -38,6 +41,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       orca.host.call('statusBar.update', { id: 'connections', text, tone }).catch(() => {})
     },
     log: (m) => orca.log(m),
+    // Tests have a home of their own.
+    structures: join(process.env['ODBT_HOME'] || cacheDir(), 'structure'),
     notify: (title, body) => {
       orca.host.call('notifications.show', { title, body }).catch(() => {})
     },
@@ -100,6 +105,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   // A driver's background task that fails must not end every other session with it.
   process.on('unhandledRejection', (e) => orca.log(`Background error: ${(e as Error)?.message ?? e}`))
   const s = (service = new Service(host))
+  void sweep().catch(() => {})
   const ready = s.start()
   ready.then(
     () => s.agents.start(),
@@ -139,13 +145,43 @@ export async function deactivate(): Promise<void> {
 }
 
 /** Answers one envelope at a time; long parameters and answers arrive in parts. */
-export function createRpc(s: Service, ready: Promise<void>, log: (m: string) => void): (r: RpcRequest) => Promise<RpcReply> {
+export function createRpc(
+  s: Service,
+  ready: Promise<void>,
+  log: (m: string) => void,
+  /** Orca gives up a request after two minutes, and a save can wait longer than that for the lock of another. */ patience = 50_000
+): (r: RpcRequest) => Promise<RpcReply> {
   const inbox = new Map<string, { parts: string[]; at: number }>(),
-    outbox = new Map<string, { parts: string[]; at: number }>()
+    outbox = new Map<string, { parts: string[]; at: number }>(),
+    late = new Map<string, Promise<RpcReply>>()
   const expire = (m: typeof inbox) => {
     for (const [k, v] of m) if (Date.now() - v.at > 5 * 60_000) m.delete(k)
   }
+  /** The answer, or the name to ask for it by. */
+  const soon = async (id: string, work: Promise<RpcReply>): Promise<RpcReply> => {
+    let t: NodeJS.Timeout | undefined
+    const r = await Promise.race([
+      work,
+      new Promise<void>((ok) => {
+        t = setTimeout(ok, patience)
+      })
+    ])
+    clearTimeout(t)
+    if (r) return r
+    if (!late.has(id)) {
+      late.set(id, work)
+      void work.then(() => setTimeout(() => late.delete(id), 5 * 60_000).unref())
+    }
+    return { wait: id }
+  }
   return async (r) => {
+    if (r.wait) {
+      const work = late.get(r.wait)
+      return work ? soon(r.wait, work) : { error: { message: 'This answer has expired' } }
+    }
+    return soon(randomUUID(), answer(r))
+  }
+  async function answer(r: RpcRequest): Promise<RpcReply> {
     try {
       if (r.put) {
         expire(inbox)

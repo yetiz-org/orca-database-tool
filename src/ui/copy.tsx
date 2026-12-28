@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'preact/hooks'
-import { DIALECTS } from '../shared/dialects.ts'
+import { DIALECTS, written } from '../shared/dialects.ts'
 import { PARTS, type Part, copyParts, createSchema } from '../shared/sqlgen.ts'
 import type { ColumnMap, DataSource, DbKind, ObjRef } from '../shared/types.ts'
 import { call, copyText, runJob } from './api.ts'
-import { num, t } from './i18n.ts'
+import { num, said, t } from './i18n.ts'
 import { Btn, Dlg, Hint, Icon, Picks, Spin, byName, confirmBox, openDialog } from './kit.tsx'
-import { openConsole, sourceOf, toast } from './store.ts'
+import { failed, openConsole, sourceOf, stopJob, toast } from './store.ts'
 import { Pick, type Side } from './tools.tsx'
 import { readBack, startExport } from './transfer.tsx'
 
@@ -209,7 +209,7 @@ function Mapping({ plan: p, kind, rows, set }: { plan: Plan; kind: DbKind; rows:
   return (
     <div class="list" style={{ maxHeight: 300, marginTop: 8 }}>
       <datalist id="copy-types">
-        {[...new Set([...p.columns.map((c) => c.near), ...DIALECTS[kind].types])].map((x) => (
+        {[...new Set([...p.columns.map((c) => c.near), ...DIALECTS[written(kind)].types])].map((x) => (
           <option key={x} value={x} />
         ))}
       </datalist>
@@ -401,7 +401,7 @@ function CopyTable({ ds, from, close }: { ds: DataSource; from: ObjRef; close: (
             kind="line"
             label={t('取消', 'Cancel')}
             onClick={() => {
-              if (busy && job) void call('job.cancel', { id: job })
+              if (busy && job) stopJob(job).catch(failed)
               else close()
             }}
           />
@@ -570,7 +570,7 @@ function CopySchema({ ds, from, tables, close }: { ds: DataSource; from: Place; 
             kind="line"
             label={t('取消', 'Cancel')}
             onClick={() => {
-              if (busy && job) void call('job.cancel', { id: job })
+              if (busy && job) stopJob(job).catch(failed)
               else close()
             }}
           />
@@ -666,7 +666,7 @@ function Failed({ list }: { list: string[] }) {
     <>
       <p class="warn-t">{t('這些敘述沒有成功，已略過：', 'These statements failed and were passed over:')}</p>
       <div class="note" style={{ maxHeight: 260, overflow: 'auto' }}>
-        <pre class="code">{list.join('\n\n')}</pre>
+        <pre class="code">{list.map((x) => x.replace(/^Line \d+: /, (m) => said(m))).join('\n\n')}</pre>
       </div>
     </>
   ) : null
@@ -745,7 +745,7 @@ function RunFile({ ds, at, close }: { ds: DataSource; at: { catalog?: string; sc
             label={state.done ? t('關閉', 'Close') : t('取消', 'Cancel')}
             onClick={() => {
               stop.now = true
-              if (state.busy && state.job) void call('job.cancel', { id: state.job })
+              if (state.busy && state.job) stopJob(state.job).catch(failed)
               else if (!state.busy) close(state.ran)
             }}
           />

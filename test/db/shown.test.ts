@@ -45,8 +45,8 @@ const KINDS: Record<string, { source: object; schema: string; types: Record<stri
     }
   },
   mysql: {
-    source: { ...at('mysql', 3306), user: 'root', database: 'test' },
-    schema: 'test',
+    source: { ...at('mysql', 3306), user: 'root', database: 'app' },
+    schema: 'app',
     types: {
       float: ['0.1', '0.2'],
       double: ['0.1', '0.2'],

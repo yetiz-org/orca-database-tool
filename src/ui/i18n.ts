@@ -54,10 +54,16 @@ export function t(chinese: string, english: string, ...values: unknown[]): strin
     s = now === 'zh-Hant' ? chinese : (words?.[`${english} | ${chinese}`] ?? words?.[english] ?? english)
   return values.length ? s.replace(/\{(\d)\}/g, (_, i) => String(values[i])) : s
 }
+/** Ours stands on a line before it or behind it. A short text can be in ours by chance. */
+function placeOf(theirs: string, m: string): number {
+  for (let i = m.indexOf(theirs); i >= 0; i = m.indexOf(theirs, i + 1))
+    if (/^$|\s/.test(m.slice(Math.max(i - 1, 0), i)) && /^$|\n/.test(m.slice(i + theirs.length, i + theirs.length + 1))) return i
+  return m.indexOf(theirs)
+}
 /** What the worker says, in the language of the interface; `theirs` is what the database said in it, and stays as it is. */
 export function said(m: string, theirs?: string): string {
   if (now === 'en') return m
-  const at = theirs ? m.indexOf(theirs) : -1
+  const at = theirs ? placeOf(theirs, m) : -1
   if (at >= 0) return said(m.slice(0, at)) + theirs + said(m.slice(at + theirs!.length))
   return SAID.reduce((s, [a, c, e]) => s.replace(a, (...found) => t(c, e).replace(/\$(\d)/g, (_, i) => found[i] ?? '')), m)
 }
