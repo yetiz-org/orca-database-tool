@@ -13,6 +13,7 @@ import { num, t, tag } from './i18n.ts'
 import { Btn, Elapsed, Icon, type MenuItem, Spin, confirmBox, mac, mod, openMenu, promptBox } from './kit.tsx'
 import { failed, keep, openConsole, openData, opened, patchTab, resolveDs, saving, setDirty, sources, type Tab, toast, useCell, useReader } from './store.ts'
 import { PanelButton, RowPanel, panel, togglePanel } from './rowpanel.tsx'
+import { QueryLine } from './suggest.tsx'
 import { exportDialog, exportSelection, importDialog } from './transfer.tsx'
 import { valueDialog } from './value.tsx'
 
@@ -255,11 +256,9 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
       on = false
     }
   }, [typed, ds?.id])
-  const onEnter = (e: KeyboardEvent) => {
-    if (e.key !== 'Enter' || e.isComposing) return
-    e.stopPropagation()
-    void go({ where, orderBy: order, offset: 0 })
-  }
+  const apply = () => void go({ where, orderBy: order, offset: 0 }),
+    // Some are not among the rows, such as those a table leaves out of `SELECT *`.
+    names = useMemo(() => [...new Set([...(page?.columns ?? []), ...(page?.table?.columns ?? [])].map((c) => c.name))], [page])
   // Skips a beat while there are edits, a hidden tab or a running load.
   const [every, setEvery] = useState(0),
     pane = useRef<HTMLDivElement>(null),
@@ -860,14 +859,15 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
         <div class="filter">
           <label>
             {mongo ? 'filter' : 'WHERE'}
-            <input
+            <QueryLine
+              kind={ds.kind}
+              table={tab.ref.name}
+              part="where"
+              columns={names}
               value={where}
-              spellcheck={false}
-              onInput={(e) => setWhere(e.currentTarget.value)}
-              onKeyDown={(e) => {
-                if (e.key !== 'ArrowDown' || !look.past?.length) return onEnter(e)
-                pastMenu(e, e.currentTarget.parentElement!)
-              }}
+              set={setWhere}
+              run={apply}
+              onDown={look.past?.length ? (e) => pastMenu(e, (e.currentTarget as HTMLElement).closest('label')!) : undefined}
             />
             {(where || tab.where) && (
               <Btn
@@ -886,7 +886,7 @@ export function Data({ tab, kept }: { tab: DataTab; kept: Record<string, any> })
           </label>
           <label>
             {mongo ? 'sort' : 'ORDER BY'}
-            <input value={order} spellcheck={false} onInput={(e) => setOrder(e.currentTarget.value)} onKeyDown={onEnter} />
+            <QueryLine kind={ds.kind} table={tab.ref.name} part="order" columns={names} value={order} set={setOrder} run={apply} />
           </label>
         </div>
       )}

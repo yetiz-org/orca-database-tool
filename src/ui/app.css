@@ -1356,6 +1356,7 @@ pre.code {
   white-space: nowrap;
 }
 .filter {
+  position: relative;
   display: flex;
   border-bottom: 1px solid var(--line);
   flex: none;
@@ -1373,6 +1374,13 @@ pre.code {
 .filter label + label {
   border-left: 1px solid var(--line);
 }
+.filter .line {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+}
 .filter input {
   flex: 1;
   min-width: 0;
@@ -1382,6 +1390,27 @@ pre.code {
   font: 12px var(--mono);
   color: var(--fg);
   outline: none;
+}
+.filter .edpop {
+  top: 100%;
+  color: var(--pop-fg);
+}
+.filter .edlist > div {
+  font-family: var(--mono);
+}
+.filter .said {
+  padding: 4px 9px;
+  overflow-wrap: anywhere;
+}
+.filter .mark {
+  position: absolute;
+  bottom: 4px;
+  height: 0;
+  border-bottom: 2px dotted var(--warn);
+  pointer-events: none;
+}
+.filter .mark.bad {
+  border-color: var(--bad);
 }
 .chk {
   display: inline-flex;

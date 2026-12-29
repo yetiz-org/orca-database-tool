@@ -26,6 +26,24 @@ test('hostile names and values stay inside their quotes', () => {
   assert.equal(prettyId('postgres', 'users'), 'users')
   assert.equal(prettyId('mysql', 'order'), '`order`')
 })
+test('a name gets quotes where the database would read something else', () => {
+  // What each database really refuses is tried in test/db/reserved.test.ts.
+  for (const [kinds, quoted, plain] of [
+    ['postgres cockroachdb redshift greenplum jdbcpg', 'collation array authorization only both current_date current_user session_user localtime', 'comment file name status type groups interval system'],
+    ['mysql mariadb', 'interval condition change groups system schema usage current_date current_user utc_time returning', 'comment name status type file plan'],
+    ['sqlserver', 'plan percent file open close function schema public current_timestamp session_user label', 'comment name status type groups interval'],
+    ['oracle', 'ACCESS COMMENT FILE RESOURCE SHARE INITIAL SYSDATE CURRENT_DATE ROWNUM SYSTIMESTAMP', 'NAME STATUS TYPE GROUPS PLAN'],
+    ['jdbcms', 'PLAN PERCENT', 'STATUS'],
+    ['jdbcora', 'COMMENT SYSDATE', 'STATUS'],
+    ['cassandra keyspaces', 'token schema entries', 'comment name type'],
+    ['sqlite', 'transaction current_date', 'comment token'],
+    ['cockroachdb', 'family', '']
+  ] as const)
+    for (const kind of kinds.split(' ') as DbKind[]) {
+      for (const x of quoted.split(' ')) assert.equal(prettyId(kind, x), quoteId(kind, x), `${kind} ${x}`)
+      for (const x of plain.split(' ').filter(Boolean)) assert.equal(prettyId(kind, x), x, `${kind} ${x}`)
+    }
+})
 test('row changes bind values and need a key', () => {
   const ref = { schema: 's', name: 't', kind: 'table' as const }
   assert.deepEqual(

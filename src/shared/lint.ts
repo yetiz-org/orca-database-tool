@@ -1,5 +1,5 @@
 import type { DbKind, TableInfo } from './types.ts'
-import { DIALECTS, prettyId } from './dialects.ts'
+import { DIALECTS, isCql, prettyId, quoteId } from './dialects.ts'
 import { familyOf, skipToken, splitStatements } from './split.ts'
 
 export interface Finding {
@@ -632,4 +632,66 @@ export function scopeAt(sql: string, pos: number, kind: DbKind): Scope | undefin
   if (/^(LIMIT|OFFSET|FETCH|VALUES|FOR|WITH|WINDOW|)$/.test(clause)) return undefined
   if (/^(GROUP|ORDER|PARTITION|DUPLICATE)$/.test(prev)) return { want: 'word', tables }
   return { want: whole ? 'word' : 'value', tables }
+}
+
+/** What the queries of the table view call the table, where that is not its name. */
+export const viewAlias = (kind: DbKind): string | undefined =>
+  (({ sqlserver: 't', oracle: 't', couchbase: 'd' }) as Partial<Record<DbKind, string>>)[kind]
+/** What stands before the filter or the order of the table view. */
+export const viewHead = (kind: DbKind, table: string, part: 'where' | 'order'): string =>
+  `SELECT * FROM ${quoteId(kind, table)} ${viewAlias(kind) ?? ''} ${part === 'where' ? 'WHERE' : 'ORDER BY'} `
+/** Words that stand where a column could, and what databases have besides the columns of a table. */
+const NO_COLUMN =
+    /^(_.*|[@#$:].*|current_.*|local(time|timestamp)|utc_.*|null|true|false|unknown|default|exists|array|row|sysdate|systimestamp|(session|db)timezone|user|(session|system)_user|uid|level|prior|rownum|rowid|ora_rowscn|ctid|[xc](min|max)|oid|tableoid|gp_segment_id|crdb_internal.*|nan|inf(inity)?|maxvalue|binary)$/i,
+  AFTER_VALUE = /^(AND|OR|XOR|IS|IN|NOT|LIKE|ILIKE|RLIKE|REGEXP|SIMILAR|GLOB|BETWEEN|COLLATE|ESCAPE|ASC|DESC|NULLS|WHEN|THEN|ELSE|END|AT|DIV|MOD)$/,
+  /** Brackets behind these hold values of the query itself, and not what a function makes of them. */
+  BEFORE_GROUP = /^(WHERE|BY|AND|OR|XOR|NOT|IN|BETWEEN|LIKE|CASE|WHEN|THEN|ELSE)$/
+/** Likely mistakes in the filter or the order of the table view, by their place in the text. `columns`: all of the table, or none while they are not known. */
+export function lintPart(kind: DbKind, table: string, columns: string[], part: 'where' | 'order', text: string): Finding[] {
+  if (!text.trim() || text.length > 20_000) return []
+  const head = viewHead(kind, table, part),
+    sql = head + text,
+    model: TableInfo = {
+      name: table,
+      kind: 'table',
+      columns: columns.map((name) => ({ name, type: '', nullable: true })),
+      indexes: [],
+      foreignKeys: []
+    },
+    // Of other tables nothing is known here.
+    out = lint(sql, kind, [model]).filter((f) => f.from >= head.length && f.rule !== 'unknown-table')
+  if (columns.length && !/^(mongodb|couchbase|dynamodb|jdbc|jdbcticks)$/.test(kind) && !out.some((f) => /^(unclosed|paren)$/.test(f.rule))) {
+    const L = tokens(sql, kind, 0).list,
+      same = (s: string) => (caseCounts(kind) ? s : s.toLowerCase()),
+      names = new Set(columns.map(same)),
+      sure = [true]
+    // Each takes a look at the whole text, and nobody reads more of them.
+    let looks = 30
+    for (const [i, x] of L.entries()) {
+      const prev = L[i - 1],
+        next = L[i + 1]
+      if (/^[([{]$/.test(x.k))
+        sure.push(x.k === '(' && sure.at(-1)! && (prev?.t === 'op' || BEFORE_GROUP.test(prev?.k ?? '')) && !/^(SELECT|WITH)$/.test(next?.k ?? ''))
+      else if (/^[)\]}]$/.test(x.k)) sure.pop()
+      if (
+        x.from >= head.length &&
+        x.t === 'id' &&
+        sure.at(-1) &&
+        !names.has(same(taken(x, kind))) &&
+        !/^(\.|:|::)$/.test(prev?.k ?? '') &&
+        // Some databases ask more behind IS than others: JSON, NORMALIZED, INFINITE.
+        prev?.k !== 'IS' &&
+        !(prev?.k === 'NOT' && L[i - 2]?.k === 'IS') &&
+        (!next || (next.t === 'op' ? !/^[.([{]$/.test(next.k) : AFTER_VALUE.test(next.k))) &&
+        // A UUID of CQL has no quotes.
+        !(isCql(kind) && (prev?.k === '-' || next?.k === '-')) &&
+        // Without a column of that name SQLite reads it as a text.
+        (x.k ? !NO_COLUMN.test(x.v) && ![VALUES, CLAUSE, AFTER_VALUE].some((r) => r.test(x.k)) : kind !== 'sqlite') &&
+        looks-- > 0 &&
+        scopeAt(sql, x.from, kind)?.want === 'value'
+      )
+        out.push({ rule: 'unknown-column', from: x.from, to: x.to, names: [x.v, table], serious: false })
+    }
+  }
+  return out.map((f) => ({ ...f, from: f.from - head.length, to: f.to - head.length })).sort((a, b) => a.from - b.from)
 }

@@ -98,6 +98,8 @@ To look for a text in the rows of a whole schema, use **Search data…** in the 
 
 - A table shows 1000 rows at a time unless you choose another number. A query that takes long can be stopped (Cassandra and Amazon Keyspaces may finish theirs in the background).
 - **Filter** by operator, by the values of a column, or with WHERE and ORDER BY; `↓` lists the filters used before.
+- The columns of the table are offered while you type in WHERE and ORDER BY, and the fields in the filter and sort of MongoDB. `Tab` takes the first, a click takes any, and `↓` and `↑` choose one for `Tab` or `Enter` to take. `Esc` closes the list, and `Ctrl+Space` opens it without typing. As long as you have not chosen one with the arrows, `Enter` runs the query exactly as you typed it.
+- What you type there is checked: quotes and brackets that are not closed, comparisons with NULL, and columns the table does not have. Mistakes are underlined and explained, and `Enter` still runs the query. MongoDB, DynamoDB and Couchbase are not checked, and columns are not where the kind of a JDBC database is unknown.
 - The menu on a column header sorts, filters, freezes, hides and sets the width. How you leave a table is kept on this computer.
 - Follow foreign keys both ways, transpose, refresh automatically, and see spatial data on a map.
 - `Ctrl+F` finds in the rows that were read. In tables it looks only at the first 2000 characters of a value; a `*` beside the count says so.

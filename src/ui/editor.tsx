@@ -106,7 +106,7 @@ const marks = StateField.define<DecorationSet>({
   provide: (f) => EditorView.decorations.from(f)
 })
 
-const SAY: Record<Finding['rule'], (n: string[]) => string> = {
+export const SAY: Record<Finding['rule'], (n: string[]) => string> = {
   'unknown-table': ([a]) => t('目前的 schema 沒有「{0}」', 'There is no {0} in the current schema', a),
   'unknown-column': ([a, b]) => t('「{0}」沒有「{1}」這個欄位', '{0} has no column {1}', b, a),
   'null-compare': ([a]) => t('與 NULL 比較永遠不成立，請改用 {0}', 'A comparison with NULL is never true; use {0}', a),
